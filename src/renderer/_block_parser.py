@@ -2463,6 +2463,10 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             lower_check = stripped.lower().lstrip()
             if lower_check.startswith('</details') or lower_check.startswith('</summary'):
                 return False
+            if self._is_stray_html_close(stripped):
+                # 孤立闭合标签（无对应开块）：静默消费——修复前被当作 HTML 块
+                # 起始，后续内容全部吞进伪块。
+                return True
             if self._try_details_open(stripped):
                 self._flush_paragraph(tokens)
                 self._emit_blockquote_close(tokens)
@@ -2476,6 +2480,10 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                     # HTML 水平分隔线 → 分隔线 Token（修复前渲染为 ``▸ <hr>``
                     # 标签行 + 空行，与 Markdown ``---`` 呈现不一致）。
                     tokens.append(Token(TokenType.HR))
+                    # ★ 同行标签后的剩余文本（``<hr> 后文``）回灌，不再丢弃。
+                    tail = _after_open_tag_text(stripped)
+                    if tail:
+                        self._emit_html_rest(tail, tokens)
                     return True
                 self._start_html_block(tag, tokens, stripped)
                 return True
@@ -4322,8 +4330,56 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 self._block_lines.append(body)
         if close_pos >= 0:
             self._emit_details_close(tokens)
+            # ★ 同行闭合标签之后的剩余文本（``<details>…</details> 后文``）
+            #   回灌 NORMAL——修复前整行只用于折叠块，其后文本丢弃。
+            rest = stripped[close_pos + len('</details>'):]
+            if rest.strip():
+                self._emit_html_rest(rest, tokens)
 
     # ── HTML 块 ──────────────────────────────────────────
+
+    @staticmethod
+    def _is_stray_html_close(line: str) -> bool:
+        """整行是否为**孤立的 HTML 闭合标签**（``</div>`` / ``</table>``）。
+
+        闭合标签没有对应的开块（NORMAL 状态下遇到）时不能开启 HTML 块——修复
+        前 ``</div>`` 被 ``_try_block_html`` 当作块起始，后续文档全部被吞进伪
+        HTML 块（显示一个 ``▸ <div 区块>`` 头行 + 其余内容缩进错位）。此类行
+        本身没有可见语义，调用方应静默消费。
+        """
+        s = (line or "").strip()
+        if len(s) < 4 or not s.startswith("</") or not s.endswith(">"):
+            return False
+        inner = s[2:-1].strip()
+        if not inner:
+            return False
+        tag = inner.split(None, 1)[0]
+        if not tag:
+            return False
+        for ch in tag:
+            if not (ch.isalnum() or ch in "-:_"):
+                return False
+        return True
+
+    def _emit_html_rest(self, rest: str, tokens: list[Token]) -> None:
+        """HTML 块闭合标签**之后**的剩余文本 → 回灌 NORMAL 解析。
+
+        HTML 行允许块内联文本：``<div>a</div> 后续段落``、``<p>a</p><p>b</p>``、
+        ``</ol> 后文``。修复前这些「闭合标签之后的文本」被整行丢弃（内容
+        静默丢失）。此处去掉可能的多余闭合标签后交回普通行解析，保证内容与
+        后续 Markdown 结构（段落/列表/新 HTML 块）不被吞。
+
+        多余闭合标签（``</div></div>``）本身无可见语义，逐个剥除；剥除后仍有
+        文本才回灌，避免空行/孤立闭合标签进入段落。
+        """
+        text = (rest or "").strip()
+        while text.startswith("</"):
+            gt = text.find(">")
+            if gt < 0:
+                return
+            text = text[gt + 1:].lstrip()
+        if text:
+            self._parse_normal_line(text + "\n", tokens)
 
     def _try_block_html(self, stripped: str) -> str | None:
         lower = stripped.lower()
@@ -4398,9 +4454,21 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             # （嵌套列表的层数依赖起始 ``<ul>``/``<ol>`` 入栈），整块收集后
             # 尝试解析为结构化 Token，失败则逐行回退（内容不丢）。
             self._html_lines.append(line_text)
+            # ★ 起始行标签后的说明文本（``<table>表格说明`` / ``<ul>列表``）：
+            #   不属于结构数据，以内容行立即输出——修复前被结构化解析静默丢弃
+            #   （整行只参与 ``<tr>``/``<li>`` 提取，标签外文本消失）。含结构
+            #   标签（``<ul><li>a</li>``）时交给结构化解析，避免重复显示。
+            tail_text = _after_open_tag_text(line_content)
+            if tail_text and '<' not in tail_text:
+                tokens.append(Token(TokenType.HTML_BLOCK_LINE, tail_text,
+                                    {"tag": tag}))
             if close_tag in lower_line:
                 if self._emit_html_structured(tokens):
                     self._state = _State.NORMAL
+                    # ★ 闭合标签之后的剩余文本（``<ul>…</ul> 后文``）回灌
+                    #   NORMAL——修复前整行被结构化解析消费，后文丢失。
+                    _before, rest = _html_close_split(line_text, tag)
+                    self._emit_html_rest(rest, tokens)
                     return
                 for raw in self._html_lines:
                     tokens.append(Token(TokenType.HTML_BLOCK_LINE, raw,
@@ -4426,6 +4494,19 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                     tokens.append(Token(TokenType.HTML_BLOCK_CLOSE, "",
                                         {"tag": tag}))
                     self._state = _State.NORMAL
+                    # ★ 单行闭合后的剩余文本（``<div>a</div> 后文`` /
+                    #   ``<div>a</div><div>b</div>``）回灌——修复前只取首个
+                    #   闭合标签之前的内容，其后文本整段丢失。
+                    self._emit_html_rest(inner[close_pos + len(close_tag):],
+                                         tokens)
+                    return
+        # ★ 开标签同行文本（多行块，如 ``<div>开头\n中间\n结束</div>``）：作为
+        #   内容行输出——修复前 ``_start_html_block`` 只把整行用于结构化收集，
+        #   非结构化标签的同行文本被静默丢弃（``<div>`` 块内容整块消失）。
+        tail_text = _after_open_tag_text(line_content)
+        if tail_text:
+            tokens.append(Token(TokenType.HTML_BLOCK_LINE, tail_text,
+                                {"tag": tag}))
 
     #: 需要收集原始行整体解析的 HTML 块标签（``<table>`` → 框线表格；
     #: ``<ul>``/``<ol>`` → 嵌套列表项；``<dl>`` → 定义列表）
@@ -4433,15 +4514,20 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
 
     def _feed_html_paragraph_line(self, stripped: str,
                                   tokens: list[Token]) -> None:
-        """``<p>`` HTML 块内行 → PARAGRAPH（闭合行只取其前的文本）。"""
+        """``<p>`` HTML 块内行 → PARAGRAPH（闭合行只取其前的文本）。
+
+        闭合标签之后的文本回灌 NORMAL（``<p>a</p> 后文`` / 闭合行同行的
+        ``<p>b</p>`` 不再随闭合标签丢失）。
+        """
         text = stripped
-        low = text.lower()
+        rest = ""
         if self._html_depth <= 0:
             self._state = _State.NORMAL
-            close = low.find('</p>')
-            text = text[:close] if close > 0 else ''
+            text, rest = _html_close_split(text, 'p')
         if text.strip():
             tokens.append(Token(TokenType.PARAGRAPH, text.strip()))
+        if rest:
+            self._emit_html_rest(rest, tokens)
 
     def _start_html_heading(self, tokens: list[Token],
                             line_content: str, level: int) -> None:
@@ -4461,6 +4547,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 if content:
                     tokens.append(Token(TokenType.HEADING, content,
                                         {"level": level}))
+                # ★ 闭合标签后的剩余文本（``<h2>标题</h2> 后文``）回灌。
+                self._emit_html_rest(inner[close + len(close_tag):], tokens)
                 return
             content = inner.strip()
             if content:
@@ -4469,21 +4557,27 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             return
         if low.startswith(f'</h{level}'):
             self._state = _State.NORMAL
+            gt = text.find('>')
+            self._emit_html_rest(text[gt + 1:] if gt >= 0 else '', tokens)
             return
         tokens.append(Token(TokenType.HEADING, text, {"level": level}))
 
     def _feed_html_heading_line(self, stripped: str, tokens: list[Token],
                                 level: int) -> None:
-        """``<h1>``~``<h6>`` 块内行 → HEADING（闭合行只取其前文本）。"""
-        close_tag = f'</h{level}>'
+        """``<h1>``~``<h6>`` 块内行 → HEADING（闭合行只取其前文本）。
+
+        闭合标签之后的文本回灌 NORMAL（``<h2>标题</h2> 后文`` 不再丢失）。
+        """
         text = stripped
+        rest = ""
         if self._html_depth <= 0:
             self._state = _State.NORMAL
-            close = text.lower().find(close_tag)
-            text = text[:close] if close > 0 else ''
+            text, rest = _html_close_split(text, f'h{level}')
         if text.strip():
             tokens.append(Token(TokenType.HEADING, text.strip(),
                                 {"level": level}))
+        if rest:
+            self._emit_html_rest(rest, tokens)
 
     def _start_html_pre(self, tokens: list[Token],
                         line_content: str) -> None:
@@ -4502,6 +4596,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             if close >= 0:
                 self._state = _State.NORMAL
                 self._emit_html_pre_lines([inner[:close]], tokens)
+                # ★ 闭合标签后的剩余文本（``<pre>代码</pre> 后文``）回灌。
+                self._emit_html_rest(inner[close + len('</pre>'):], tokens)
                 return
             self._html_lines.append(inner)
             return
@@ -4512,11 +4608,14 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         line = raw_line.rstrip('\n')
         if self._html_depth <= 0:
             self._state = _State.NORMAL
-            close = line.lower().find('</pre>')
-            if close > 0:
-                self._html_lines.append(line[:close])
+            before, rest = _html_close_split(line, 'pre')
+            if before:
+                self._html_lines.append(before)
             self._emit_html_pre_lines(self._html_lines, tokens)
             self._html_lines = []
+            # ★ 闭合标签后的剩余文本（``</pre> 后文``）回灌，不再随块关闭丢弃。
+            if rest:
+                self._emit_html_rest(rest, tokens)
             return
         self._html_lines.append(line)
 
@@ -4563,6 +4662,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 if content:
                     tokens.append(Token(TokenType.BLOCKQUOTE_LINE, content,
                                         {"depth": 1}))
+                # ★ 闭合标签后的剩余文本（``</blockquote> 后文``）回灌。
+                self._emit_html_rest(
+                    inner[close + len('</blockquote>'):], tokens)
                 return
             if inner.strip():
                 tokens.append(Token(TokenType.BLOCKQUOTE_LINE, inner.strip(),
@@ -4570,19 +4672,27 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             return
         if low.startswith('</blockquote'):
             self._state = _State.NORMAL
+            # 孤立闭合行之后的文本同属普通内容，不得随闭合标签丢弃。
+            gt = text.find('>')
+            self._emit_html_rest(text[gt + 1:] if gt >= 0 else '', tokens)
             return
         tokens.append(Token(TokenType.BLOCKQUOTE_LINE, text, {"depth": 1}))
 
     def _feed_html_blockquote_line(self, stripped: str,
                                    tokens: list[Token]) -> None:
-        """``<blockquote>`` 块内行 → 引用行（闭合行只取其前文本）。"""
+        """``<blockquote>`` 块内行 → 引用行（闭合行只取其前文本）。
+
+        闭合标签之后的文本回灌 NORMAL（``</blockquote> 后文`` 不再丢失）。
+        """
         if self._html_depth <= 0:
             self._state = _State.NORMAL
-            close = stripped.lower().find('</blockquote>')
-            text = stripped[:close].strip() if close > 0 else ''
+            before, rest = _html_close_split(stripped, 'blockquote')
+            text = before.strip()
             if text:
                 tokens.append(Token(TokenType.BLOCKQUOTE_LINE, text,
                                     {"depth": 1}))
+            if rest:
+                self._emit_html_rest(rest, tokens)
             return
         if stripped.strip():
             tokens.append(Token(TokenType.BLOCKQUOTE_LINE, stripped.strip(),
@@ -4609,6 +4719,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 if content:
                     tokens.append(Token(TokenType.PARAGRAPH, content))
                 self._state = _State.NORMAL
+                # ★ 闭合标签后的剩余文本（``<p>a</p><p>b</p>`` / ``…</p> 后文``）
+                #   回灌——修复前整段丢弃。
+                self._emit_html_rest(inner[close + len('</p>'):], tokens)
                 return
             content = inner.strip()
             if content:
@@ -4616,6 +4729,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             return
         if lower.startswith('</p'):
             self._state = _State.NORMAL
+            # 孤立闭合行之后的文本同属普通内容，不得随闭合标签丢弃。
+            gt = text.find('>')
+            self._emit_html_rest(text[gt + 1:] if gt >= 0 else '', tokens)
             return
         tokens.append(Token(TokenType.PARAGRAPH, text))
 
@@ -5505,6 +5621,7 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
 from ._block_html import (  # noqa: E402
     _HTML_LIST_STRUCT_TAGS,
     _after_open_tag_text,
+    _html_close_split,
     _extract_html_cell_aligns,
     _extract_html_cells,
     _extract_html_tag_text,
@@ -5530,6 +5647,7 @@ __all__ = [
     "_layout_html_table_rows",
     "_html_pre_language",
     "_after_open_tag_text",
+    "_html_close_split",
     "_strip_inline_code_tags",
     "_html_int_attr",
     "_parse_html_dl_items",

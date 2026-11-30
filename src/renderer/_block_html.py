@@ -204,6 +204,43 @@ def _after_open_tag_text(line: str) -> str:
     return s[gt + 1:].strip()
 
 
+def _html_close_split(line: str, tag: str) -> tuple[str, str]:
+    """把含闭合标签 ``</tag>`` 的行拆成「闭合前文本」与「闭合后剩余文本」。
+
+    用于 HTML 块内行的内容保全：``内容</div>`` 的 ``内容`` 属于可见文本
+    （修复前被整行丢弃），``</div>`` 之后的 ``后续`` 也不属于本块（须回灌
+    NORMAL 解析）。
+
+    以**最后一个** ``</tag>`` 为界（嵌套同名标签闭合时，前面的闭合标签属于
+    内层内容，由渲染层按行内标签处理）；行内无 ``</tag>`` 时返回
+    ``(line 原样, "")``。
+
+    Args:
+        line: 原始行（可含行尾换行，调用方可自行 rstrip）。
+        tag: 标签名（小写比较）。
+
+    Returns:
+        ``(before, after)``——闭合标签之前的文本、其后（``>`` 之后）的文本；
+        两者均保持原样（不去空白，由调用方决定是否 strip）。
+    """
+    s = line or ""
+    low = s.lower()
+    marker = f"</{tag}"
+    pos = low.rfind(marker)
+    while pos >= 0:
+        after = pos + len(marker)
+        # 标签名边界：``</divx>`` / ``</division>`` 不是 ``</div>``
+        if after >= len(low) or not (low[after].isalnum() or low[after] in "-:_"):
+            break
+        pos = low.rfind(marker, 0, pos)
+    if pos < 0:
+        return s, ""
+    gt = s.find(">", pos)
+    if gt < 0:
+        return s[:pos], ""
+    return s[:pos], s[gt + 1:]
+
+
 def _strip_inline_code_tags(text: str) -> str:
     """剥离 ``<pre>`` 内容中的行内 ``<code ...>`` / ``</code>`` 标签。
 
@@ -422,6 +459,7 @@ __all__ = [
     "_layout_html_table_rows",
     "_html_pre_language",
     "_after_open_tag_text",
+    "_html_close_split",
     "_strip_inline_code_tags",
     "_html_int_attr",
     "_parse_html_dl_items",

@@ -407,9 +407,21 @@ def _with_stream_indicator(styled: list, width: int, sp: str) -> list:
         #   正常渲染 width>0 恒有截断基准）。
         return styled
     from src.tui.ink.helpers import truncate_runs
-    budget = max(1, width - 1)
+    sp_run = StyledRun(sp, Style(fg=45, bold=True))
+    sp_w = max(0, int(getattr(sp_run, "width", 0) or 0))
+    budget = max(1, width - sp_w)
+    total = 0
+    for r in styled:
+        total += int(getattr(r, "width", 0) or 0)
+    if total > budget:
+        # ★ 满宽行（内容宽 + spinner 宽 > 布局宽度）：**不截断内容**——修复前
+        #   无条件 ``truncate_runs(budget=width-1)`` 再追加 spinner，行满宽时
+        #   截掉行末 1 列：CJK 字符宽 2 被整字删除，流式期间「最后写出的字」
+        #   被 spinner 顶掉（用户看到行末少字/字被替换）。内容优先：本帧只
+        #   显示原行（spinner 暂不显示），内容换行后 spinner 自然恢复。
+        return styled
     runs = list(truncate_runs(styled, budget))
-    runs.append(StyledRun(sp, Style(fg=45, bold=True)))
+    runs.append(sp_run)
     return runs
 
 

@@ -26,7 +26,7 @@ from ._block_helpers import (
     _get_fence_lang, _rstrip_trailing_hashes,
     _LANG_BLACKLIST, _VOID_HTML_TAGS,
 )
-from ._block_html import _after_open_tag_text
+from ._block_html import _after_open_tag_text, _html_close_split
 from ._html_attrs import parse_open_tag
 
 _logger = logging.getLogger(__name__)
@@ -339,15 +339,37 @@ class _BlockParserStreamMixin:
                 self._feed_html_blockquote_line(stripped, tokens)
                 return
             if self._html_depth <= 0:
-                self._collect_html_line(line)
-                if not self._emit_html_structured(tokens):
-                    for raw in self._html_lines:
-                        tokens.append(Token(TokenType.HTML_BLOCK_LINE, raw,
-                                            {"tag": self._block_html_tag}))
+                tag = self._block_html_tag
+                raw = line.rstrip('\n')
+                collected = self._collect_html_line(line)
+                structured = self._emit_html_structured(tokens)
+                # 闭合行拆成「闭合前文本」「闭合后剩余文本」：前者是本块内容
+                # （非结构化标签），后者不属于本块（回灌 NORMAL）。
+                before, after = _html_close_split(raw, tag)
+                if not structured:
+                    if not collected:
+                        # ★ 闭合行同行文本（``内容</div>``）：先作为内容行输出
+                        #   ——修复前闭合行只用于深度判定/关闭块，闭合标签之前
+                        #   的文本整段丢弃（``<div>a\nb</div>`` 的 ``b`` 消失）。
+                        if before.strip():
+                            tokens.append(Token(TokenType.HTML_BLOCK_LINE,
+                                                before, {"tag": tag}))
+                    else:
+                        # 结构化解析失败时整行（含闭合标签后文本）已作为内容
+                        # 行回退输出，不再重复回灌。
+                        after = ""
+                    for raw_line in self._html_lines:
+                        tokens.append(Token(TokenType.HTML_BLOCK_LINE, raw_line,
+                                            {"tag": tag}))
                     self._html_lines = []
                     tokens.append(Token(TokenType.HTML_BLOCK_CLOSE, "",
-                                        {"tag": self._block_html_tag}))
+                                        {"tag": tag}))
                 self._state = _State.NORMAL
+                if after:
+                    # ★ 闭合标签之后的剩余文本（``</table> 后文`` /
+                    #   ``结尾</div> 后文``）回灌 NORMAL——修复前整行只用于
+                    #   结构化解析或块关闭，其后文本丢失。
+                    self._emit_html_rest(after, tokens)
             elif self._collect_html_line(line):
                 pass
             else:
@@ -558,6 +580,11 @@ class _BlockParserStreamMixin:
                 self._block_lines.append(stripped)
                 return
             self._emit_details_close(tokens)
+            # ★ 闭合标签之后的剩余文本（``</details> 后文``）回灌 NORMAL——
+            #   修复前整行只用于关闭折叠块，其后文本丢失。
+            _before, rest = _html_close_split(stripped, 'details')
+            if rest:
+                self._emit_html_rest(rest, tokens)
             return
         if lower.startswith('<details'):
             self._details_depth += 1
