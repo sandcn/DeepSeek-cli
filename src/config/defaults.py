@@ -545,14 +545,15 @@ CONFIG_KEYS = {
         "default": True,
         "cacheable": True,
     },
-    # ★ 2026-11-30（ui 渲染审查修复）：底栏固定区局部滚动（DECSTBM）开关。
-    #   默认 False：增长/缩短走**整屏滚动**，滚出屏幕的历史进入终端
-    #   scrollback（可回滚查看）；True：启用固定底栏局部滚动优化，代价是
-    #   部分终端下滚动区内的滚出内容不进入 scrollback（历史不可回看）。
+    # ★ 2026-12-01（用户报障「/load 后向上滚动历史中夹着状态栏/输入行」）：
+    #   默认 True——底栏固定、内容区局部滚动，状态栏/输入区不随内容滚动、
+    #   不会进入终端 scrollback；mintty 等主流终端仍把内容区滚出的历史写入
+    #   scrollback（实测通过）。不支持该特性的终端可显式置 False 回退整屏
+    #   滚动（滚出内容保证进 scrollback，但底栏行会出现在历史中）。
     "TUI_FIXED_BOTTOM_ROWS": {
         "rc_path": ("tui_fixed_bottom_rows",),
         "type": bool,
-        "default": False,
+        "default": True,
         "cacheable": True,
     },
     # 空闲帧复用的最长时长（秒）——静态界面超过该时长强制重建一帧，

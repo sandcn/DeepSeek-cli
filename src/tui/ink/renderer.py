@@ -41,11 +41,13 @@ PERF-4 / 增量细化：
     而增量路径此时正是「写必须显示的新增行」，重写量本就与输出量同阶，
     清屏全量只会更慢、更闪。
 
-不切换备用屏幕；**默认不使用 DECSTBM**——内容自然流入 scrollback。固定
-底栏局部滚动（DECSTBM）是可选优化（RC ``tui_fixed_bottom_rows=true``，
-见 ``_scroll_grow_reserved`` / ``_insert_shrink_reserved``）：滚动区小于
-整屏时部分终端不把滚出区域的行写入 scrollback（历史不可回看），因此默认
-关闭、以整屏滚动为准。
+不切换备用屏幕；**默认使用底栏固定区局部滚动**（DECSTBM，2026-12-01 起
+默认开启）：状态栏/输入区等文档末尾固定区不参与滚动，因此不会进入终端
+scrollback（向上回滚历史时不会出现旧状态栏/输入行）；内容区滚出的历史仍
+正常进入 scrollback（mintty 等主流终端实测通过）。不支持该特性的终端可经
+RC ``tui_fixed_bottom_rows=false`` 回退整屏滚动（滚出内容保证进 scrollback，
+但底栏行会出现在历史中），见 ``_scroll_grow_reserved`` /
+``_insert_shrink_reserved``。
 
 **非 resize 均增量（需求）**：全量写入（``_write_full``）**仅**出现在：
   - 首帧（``_prev is None``，无前一帧可 diff）；
@@ -1307,23 +1309,38 @@ class InkRenderer(_RendererContentMixin):
         #    物理缓冲同步增长 delta（文档底部恒贴屏幕底部）。
         #    ★ 先 ``\\r`` 归位：满宽行光标停在 wrap 边界时直接 ``\\n`` 会额外
         #    下移一行（同 ``_write_row`` 的满宽行修复）。
-        buf.write("\r\n" * delta)
+        #    ★ 修复（/load 回放后向上回滚内容截断）：预滚行数钳到一屏。
+        #    修复前预滚 ``delta`` 行——delta 超过屏幕高度时，把屏幕内容滚光
+        #    之后多出的滚动滚出的全是**空白行**（scrollback 出现一屏空白）；
+        #    而新增行中位于屏幕上方的前段又被下方位移区的 ``vis_start`` 钳制
+        #    跳过、从未写入终端，向上回滚时表现为「前面一段截断」。钳到一屏
+        #    后：旧内容恰好全部滚出可见区，新增行前段由位移区从 ``prev_h``
+        #    起写入（其换行自然完成剩余滚动，总滚动次数仍为 delta）。
+        pre_scroll = delta if delta < height else height
+        buf.write("\r\n" * pre_scroll)
         self._buf_h += delta
         # 3) 新布局映射（offset 与滚动前一致：buf_h/doc_h 同步 +delta）
-        vis_start = self._screen_offset(new_h)
-        anchor = self._find_tail_anchor(prev, frame, delta)
-        shift_start = max(anchor, vis_start)
         head_runs: list[tuple[int, int]] = []
-        if first_diff >= 0 and first_diff < anchor:
-            for rs, re_ in self._diff_runs(
-                prev, frame, min(prev_h, new_h), start=first_diff,
-            ):
-                if rs >= anchor:
-                    break  # 锚点之后的差异由位移区覆盖
-                rs = max(rs, vis_start)
-                re_ = min(re_, anchor)
-                if re_ > rs:
-                    head_runs.append((rs, re_))
+        if delta >= height:
+            # 新增行数达到/超过一屏：旧内容已全部滚出可见区。新增行前段
+            # ``[prev_h, vis_start)`` 位于屏幕上方，必须写入终端（写入时的
+            # 换行把它滚入 scrollback）——修复前位移区从 ``vis_start`` 起，
+            # 这段行从未写出，向上回滚时是空白/内容缺失。旧行不再重写。
+            shift_start = prev_h
+        else:
+            vis_start = self._screen_offset(new_h)
+            anchor = self._find_tail_anchor(prev, frame, delta)
+            shift_start = max(anchor, vis_start)
+            if first_diff >= 0 and first_diff < anchor:
+                for rs, re_ in self._diff_runs(
+                    prev, frame, min(prev_h, new_h), start=first_diff,
+                ):
+                    if rs >= anchor:
+                        break  # 锚点之后的差异由位移区覆盖
+                    rs = max(rs, vis_start)
+                    re_ = min(re_, anchor)
+                    if re_ > rs:
+                        head_runs.append((rs, re_))
         for start, end in head_runs:
             target_row = self._clamp(self._to_screen(start + 1, new_h))
             if current_row > target_row:
@@ -1417,11 +1434,19 @@ class InkRenderer(_RendererContentMixin):
         buf.write(set_scroll_region(1, content_h))
         buf.write(cursor_goto(content_h, 1))
         current_row = content_h
-        # 2) 内容区滚动 delta 行（底栏不在区域内，位置/内容都不变）。
-        buf.write("\r\n" * delta)
+        # 2) 内容区滚动（底栏不在区域内，位置/内容都不变）。
+        #    ★ 修复（/load 回放后向上回滚内容截断）：与 ``_scroll_grow``
+        #    同一根因——预滚行数钳到内容区高度。修复前预滚 ``delta`` 行，
+        #    delta 超过内容区高度时多出的滚动滚出的全是空白行；新增行的
+        #    屏幕外前段则由下方从内容区首行写全部新增行补齐。
+        #    ★ 2026-12-01（历史中出现状态栏/输入行）：底栏在滚动区域之外，
+        #    预滚只滚内容区，底栏（状态栏/输入区）永不进入 scrollback。
+        pre_scroll = delta if delta < content_h else content_h
+        buf.write("\r\n" * pre_scroll)
         self._buf_h += delta
         # 3) 内容区差异行 + 位移区（固定区之前的文档行）
         vis_start = self._screen_offset(new_h)
+        shift_row: int | None = None
         if delta >= content_h:
             # ★ 2026-10-23（固定区含浮窗后的整段滚出边界）：滚动量 >= 内容区
             #   高度时旧内容被**整段滚出**、区域全是空白——物理行不再对应
@@ -1429,7 +1454,16 @@ class InkRenderer(_RendererContentMixin):
             #   比较会把「内容恰好相同」的行误判为未变化，残留空白。此时
             #   直接整段重写内容区。
             head_runs: list[tuple[int, int]] = []
-            shift_start = vis_start
+            if delta > content_h:
+                # ★ 新增行数超过内容区：新增段起点 = 旧文档固定区起点
+                #   ``prev_h - bottom``（纯追加时新增行恰好从这里开始），
+                #   写入时的换行把它滚入 scrollback——修复前位移区从
+                #   ``vis_start`` 起，屏幕外的新增行从未写出，向上回滚时
+                #   是空白/内容缺失。内容区已滚空，从内容区首行开始写。
+                shift_start = max(0, prev_h - bottom)
+                shift_row = 1
+            else:
+                shift_start = vis_start
         else:
             anchor = self._find_tail_anchor(prev, frame, delta)
             shift_start = max(anchor, vis_start)
@@ -1455,7 +1489,10 @@ class InkRenderer(_RendererContentMixin):
                 if self._write_row(buf, frame, idx, end - 1):
                     current_row = self._advance_row(current_row)
         if shift_start < content_end:
-            target_row = self._clamp(self._to_screen(shift_start + 1, new_h))
+            if shift_row is not None:
+                target_row = shift_row
+            else:
+                target_row = self._clamp(self._to_screen(shift_start + 1, new_h))
             if current_row > target_row:
                 buf.write(cursor_up(current_row - target_row))
             elif current_row < target_row:

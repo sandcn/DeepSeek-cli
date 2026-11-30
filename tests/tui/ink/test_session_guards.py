@@ -5,8 +5,9 @@
      并存会清屏/光标/输入路由串台）；
   2. 空闲复用兜底：静态界面超过 ``idle_rebuild_interval`` 强制重建一帧
      （防读取外部状态的插件组件永久冻结）；
-  3. 固定底栏局部滚动默认关闭：``_fixed_bottom_rows`` 不再注入 DECSTBM
-     保留区（滚出内容进入终端 scrollback），开启配置后才返回固定区行数。
+  3. 固定底栏局部滚动默认开启（2026-12-01）：``_fixed_bottom_rows`` 默认
+     返回下屏行数（状态栏/输入区固定、不进入 scrollback）；显式置配置
+     ``fixed_bottom_rows=False`` 才回退整屏滚动。
 """
 
 from __future__ import annotations
@@ -91,12 +92,24 @@ def test_idle_reuse_expires_after_rebuild_interval() -> None:
     assert _SessionFrameMixin._should_reuse_idle_frame(dummy, True) is False
 
 
-def test_fixed_bottom_rows_disabled_by_default() -> None:
-    session = _make_session()
-    # 默认配置：不注入固定区（整屏滚动 → 滚出内容进入 scrollback）。
-    assert session._fixed_bottom_rows(20) == 0
+class _FakeBottomFiber:
+    """``_find_bottom_area_fiber`` 识别所需的最小下屏 fiber。"""
 
-    enabled = _make_session()
-    enabled._config = TuiConfig.defaults().with_overrides(fixed_bottom_rows=True)
-    # 无下屏 fiber → 固定区为 0（真实布局下由 test_float_scroll_reserved 覆盖）。
-    assert enabled._fixed_bottom_rows(20) == 0
+    deleted = False
+    props = {"dataFloatAnchor": "bottom_area"}
+
+    def __init__(self, y: int = 17) -> None:
+        self.layout_box = SimpleNamespace(y=y)
+
+
+def test_fixed_bottom_rows_enabled_by_default() -> None:
+    """固定底栏默认开启：下屏行数注入（状态栏/输入区不进 scrollback）。"""
+    session = _make_session()
+    session._bottom_area_fiber = _FakeBottomFiber(17)
+    assert session._fixed_bottom_rows(20) == 3
+
+    disabled = _make_session()
+    disabled._bottom_area_fiber = _FakeBottomFiber(17)
+    disabled._config = TuiConfig.defaults().with_overrides(fixed_bottom_rows=False)
+    # 显式关闭 → 回退整屏滚动（滚出内容进 scrollback，底栏行会出现在历史中）。
+    assert disabled._fixed_bottom_rows(20) == 0

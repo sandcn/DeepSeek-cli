@@ -118,8 +118,10 @@ def _rc_mouse() -> bool:
 def _rc_fixed_bottom_rows() -> bool:
     """读取 RC 配置 ``tui_fixed_bottom_rows``（底栏固定区 DECSTBM 开关）。
 
-    ★ 2026-11-30：默认 False——整屏滚动保证滚出内容进入 scrollback；
-    显式开启后固定状态栏/输入区（部分终端下滚出内容不进 scrollback）。
+    ★ 2026-12-01：默认 True——底栏固定、内容区局部滚动，状态栏/输入区不随
+    内容滚动、不会进入终端 scrollback（用户报障「/load 后向上滚动历史中夹
+    着状态栏/输入行」）。不支持 DECSTBM 滚出写入 scrollback 的终端可显式
+    置 False 回退整屏滚动。
     """
     from src.tui._config import TuiConfig
     try:

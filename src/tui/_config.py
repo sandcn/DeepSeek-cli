@@ -146,12 +146,15 @@ class TuiConfig(ConfigBase):
     mouse: bool = True
 
     # ── 底栏固定区（DECSTBM 局部滚动）────────────────────────────────
-    # ★ 2026-11-30（ui 渲染审查修复）：默认 False——增长/缩短走整屏滚动，
-    #   滚出屏幕的内容进入终端 scrollback（用户可回滚查看历史）。True 时
-    #   启用「固定底栏局部滚动」优化（状态栏/输入区不随内容滚动），但部分
-    #   终端的滚动区滚出不进入 scrollback（历史不可回看），且依赖终端
-    #   DECSTBM 完整性。可通过 RC 键 ``tui_fixed_bottom_rows`` 开启。
-    fixed_bottom_rows: bool = False
+    # ★ 2026-12-01（用户报障「/load 后向上滚动历史中夹着状态栏/输入行」）：
+    #   默认 True——增长/缩短时把滚动区域限制在内容区，状态栏/输入区固定
+    #   在屏幕底部、不随内容滚动，因此**不会滚进 terminal scrollback**（向上
+    #   回滚历史时不再出现旧状态栏/输入行的副本）。mintty 等主流终端把
+    #   DECSTBM 滚动区滚出的内容正常写入 scrollback（实测通过），历史仍可
+    #   回滚；不支持该特性的终端可显式置 False 回退整屏滚动（滚出内容保证
+    #   进 scrollback，但底栏行会出现在历史中）。可通过 RC 键
+    #   ``tui_fixed_bottom_rows`` 覆盖。
+    fixed_bottom_rows: bool = True
 
     # ── 空闲帧复用兜底 ───────────────────────────────────────────────
     # ★ 2026-11-30（ui 渲染审查修复）：静态界面最多连续复用该时长（秒），

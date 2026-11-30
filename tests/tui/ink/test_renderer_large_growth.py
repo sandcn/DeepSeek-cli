@@ -76,12 +76,13 @@ def test_large_growth_does_not_clear_or_rewrite_whole_document() -> None:
     data = _feed(stream, parser, screen)
 
     # 核心断言：不再清屏、不再整篇重写（修复前会写 700+ 行）。
-    # ★ 2026-10-23（底部滚动快路径）：大增量帧现在先滚动 delta 行、再只重写
-    #   可见区变化行——写入行数上限 = 屏幕高度（20），不再与新增行数同阶。
+    # ★ 2026-12-01（/load 回滚截断修复）：新增行超过一屏时，屏幕外的新增行
+    #   必须写入终端才能进入 scrollback（此前被丢弃 → 向上回滚缺失内容）；
+    #   写入量因此与「新增行数」同阶，而不是恒为可见区高度。仍不得整篇重写。
     assert "\x1b[2J" not in data
     rows = data.count("\x1b[K")
-    assert rows <= height, (
-        f"大增量帧重写行数异常：{rows}（应不超过可见区 {height} 行）"
+    assert rows < len(grown), (
+        f"大增量帧发生整篇重写：{rows}（文档 {len(grown)} 行）"
     )
 
     # 屏幕内容 == 新帧最后 height 行（pyte 逐行核对）。
@@ -90,12 +91,28 @@ def test_large_growth_does_not_clear_or_rewrite_whole_document() -> None:
     assert renderer._buf_h == len(grown)
 
 
+def _history_lines(screen) -> list[str]:
+    """pyte HistoryScreen 的 scrollback 行（自上而下）。"""
+    rows = []
+    for row in screen.history.top:
+        if not row:
+            rows.append("")
+            continue
+        rows.append("".join(row[i].data for i in range(max(row) + 1)).rstrip())
+    return rows
+
+
 def test_large_tail_append_stays_incremental() -> None:
-    """纯尾部大追加：滚动 + 只重写可见区（不清屏、不重复历史）。"""
+    """纯尾部大追加：滚动 + 写入全部新增行（不清屏、不重复历史）。
+
+    ★ 2026-12-01（/load 回滚截断修复）：新增行超过一屏时，屏幕外的新增行
+    必须写入终端（写入时的换行滚入 scrollback）——修复前预滚 delta 行滚出
+    一段空白、位移区只写可见区，新增行前段从未上屏，向上回滚时内容截断。
+    """
     pyte = pytest.importorskip("pyte")
     height = 20
     stream = io.StringIO()
-    screen = pyte.Screen(40, height)
+    screen = pyte.HistoryScreen(40, height, history=2000)
     parser = pyte.Stream(screen)
     renderer = InkRenderer(stream=stream, height=height)
 
@@ -109,9 +126,12 @@ def test_large_tail_append_stays_incremental() -> None:
     data = _feed(stream, parser, screen)
 
     assert "\x1b[2J" not in data
-    # 滚动 250 行由终端原生完成；内容只重写可见区 20 行。
-    assert data.count("\x1b[K") <= height
+    # 写入量 = 新增行数（屏幕外前段必须写入），不得整篇重写。
+    assert data.count("\x1b[K") < len(grown)
     assert _screen_lines(screen) == [t.rstrip() for t in grown[-height:]]
+    # scrollback 连续记录「旧文档 + 新增行前段」，无空白/缺失。
+    history = _history_lines(screen)
+    assert history == [t.rstrip() for t in grown[: len(grown) - height]]
     assert renderer._prev is frame
     assert renderer._buf_h == len(grown)
     assert renderer.cursor_row == height

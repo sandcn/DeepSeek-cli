@@ -1053,15 +1053,15 @@ class _SessionFrameMixin:
         Returns:
             固定区行数（0 = 不固定，回退整屏滚动）。
         """
-        # ★ 2026-11-30（ui 渲染审查修复）：固定底栏局部滚动（DECSTBM）默认
-        #   关闭——滚动区域小于整屏时，部分终端（xterm 系）不把滚出区域的
-        #   行写入 scrollback，流式输出滚出屏幕的历史将无法回滚查看。默认
-        #   整屏滚动保证历史完整；需要「底栏固定不随内容滚动」的用户可经
-        #   RC ``tui_fixed_bottom_rows=true`` 显式开启（接受上述可移植性
-        #   差异）。
+        # ★ 2026-12-01（用户报障「/load 后向上滚动历史中夹着状态栏/输入行」）：
+        #   固定底栏局部滚动（DECSTBM）默认开启——状态栏/输入区固定在屏幕
+        #   底部、不随内容滚动，因此不会进入终端 scrollback；mintty 等主流
+        #   终端仍把内容区滚出的历史写入 scrollback（实测通过）。不支持该
+        #   特性的终端可显式置 RC ``tui_fixed_bottom_rows=false`` 回退整屏
+        #   滚动（滚出内容保证进 scrollback，但底栏行会出现在历史中）。
         config = getattr(self, "_config", None)
         if config is not None and not bool(
-            getattr(config, "fixed_bottom_rows", False)
+            getattr(config, "fixed_bottom_rows", True)
         ):
             return 0
         bottom = self._find_bottom_area_fiber()
