@@ -9,18 +9,6 @@ from __future__ import annotations
 from enum import IntEnum
 
 
-# Mermaid 图表内容首行关键词（用于延迟 fence 后自动识别 mermaid 块）
-_MERMAID_KEYWORDS: frozenset[str] = frozenset({
-    "graph", "flowchart", "sequenceDiagram", "classDiagram",
-    "stateDiagram", "stateDiagram-v2", "erDiagram", "gantt",
-    "pie", "gitgraph", "mindmap", "timeline", "journey",
-    "block", "block-beta", "packet", "packet-beta",
-    "quadrantChart", "requirementDiagram",
-    "xychart", "xychart-beta", "sankey", "sankey-beta",
-    "C4Context", "C4Container", "C4Component", "C4Deployment",
-    "gitGraph",
-})
-
 # Setext 标题/HR 标记字符（避免每次调用创建元组）
 _SETEXT_HR_CHARS: frozenset[str] = frozenset({'-', '=', '*', '_'})
 
@@ -88,5 +76,5 @@ _ADMONITION_TYPES: frozenset[str] = frozenset({
 })
 
 
-__all__ = ["_State", "_MERMAID_KEYWORDS", "_SETEXT_HR_CHARS", "_ADMONITION_TYPES",
+__all__ = ["_State", "_SETEXT_HR_CHARS", "_ADMONITION_TYPES",
            "_HTML_HEADING_LEVELS", "_DISPLAY_MATH_ENVS"]

@@ -2,7 +2,7 @@
 
 承载非 NORMAL 状态下的行处理（代码 fence / 数学 / Mermaid / Details /
 缩进代码 / HTML / 表格活动）与块级语法尝试（标题 / 代码 fence 起始 /
-Setext / 延迟 fence）方法群。``RegexFreeBlockParser`` 继承本 mixin。
+Setext）方法群。``RegexFreeBlockParser`` 继承本 mixin。
 
 拆分目的：降低 ``_block_parser.py`` 单文件体量，保持行为与调用关系不变
 （方法间通过 ``self`` 分派，跨 mixin 正常）。
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 import logging
 
 from ._block_parser_state import (
-    _State, _MERMAID_KEYWORDS, _SETEXT_HR_CHARS, _HTML_HEADING_LEVELS,
+    _State, _SETEXT_HR_CHARS, _HTML_HEADING_LEVELS,
 )
 from ._utils import _COMMON_LANGUAGES, _get_fence_info
 from .types import Token, TokenType
@@ -143,7 +143,6 @@ class _BlockParserStreamMixin:
         _details_open_emitted: Any
         _indented_code_pending_blanks: Any
         _preview_code_lines: Any
-        _deferred_fence: Any
 
         def _emit_code_line(self, *args: Any, **kwargs: Any) -> Any: ...
 
@@ -923,7 +922,6 @@ class _BlockParserStreamMixin:
                 'lang': lang if lang else None,
                 'attrs': attrs,
                 'title': title,
-                'deferred': not lang,
                 'extra': extra,
             }
         except Exception:
@@ -952,68 +950,6 @@ class _BlockParserStreamMixin:
             tokens.append(Token(TokenType.CODE_FENCE_OPEN, "", {
                 "lang": lang, "attrs": info['attrs'], "title": info['title'],
             }))
-
-    def _handle_deferred_fence(self, stripped: str, tokens: list[Token]):
-        fence = self._deferred_fence
-        self._deferred_fence = None
-
-        if self._bq_active and stripped and stripped[0] == '>':
-            s = stripped
-            while s.startswith('>'):
-                s = _strip_blockquote_prefix(s)
-            stripped = s
-
-        if _is_empty_line(stripped):
-            self._start_code_fence(fence, tokens)
-            if fence.get('extra'):
-                if self._state == _State.MERMAID_BLOCK:
-                    tokens.append(Token(TokenType.MERMAID_LINE, fence['extra']))
-                else:
-                    self._emit_code_line(fence['extra'], tokens)
-            self._emit_code_line("", tokens)
-            return
-        if stripped and stripped[0] in ('`', '~'):
-            fchar, flen, _ = _get_fence_info(stripped)
-            if fchar and flen >= fence['fence_len'] and fchar == fence['fence_char']:
-                self._start_code_fence(fence, tokens)
-                if fence.get('extra'):
-                    if self._state == _State.MERMAID_BLOCK:
-                        tokens.append(Token(TokenType.MERMAID_LINE, fence['extra']))
-                    else:
-                        self._emit_code_line(fence['extra'], tokens)
-                self._feed_code_fence_line(stripped + '\n', stripped, tokens)
-                return
-        lang = _get_fence_lang(stripped)
-        # ★ 修复（内容丢失）：仅当整行就是语言标识（无附加内容）时才把该行
-        #   当作语言名——修复前 ``_get_fence_lang`` 只取前缀（``plain text``
-        #   → ``plain``），整行被当语言行吞掉，首行代码内容丢失。
-        is_pure_lang = bool(lang) and lang == stripped
-        if is_pure_lang and lang in _COMMON_LANGUAGES:
-            fence['lang'] = lang
-            self._start_code_fence(fence, tokens)
-            if fence.get('extra'):
-                if self._state == _State.MERMAID_BLOCK:
-                    tokens.append(Token(TokenType.MERMAID_LINE, fence['extra']))
-                else:
-                    self._emit_code_line(fence['extra'], tokens)
-            return
-        if is_pure_lang and lang in _MERMAID_KEYWORDS:
-            fence['lang'] = 'mermaid'
-            self._start_code_fence(fence, tokens)
-            if fence.get('extra'):
-                if self._state == _State.MERMAID_BLOCK:
-                    tokens.append(Token(TokenType.MERMAID_LINE, fence['extra']))
-                else:
-                    self._emit_code_line(fence['extra'], tokens)
-            self._block_lines.append(stripped)
-            return
-        self._start_code_fence(fence, tokens)
-        if fence.get('extra'):
-            if self._state == _State.MERMAID_BLOCK:
-                tokens.append(Token(TokenType.MERMAID_LINE, fence['extra']))
-            else:
-                tokens.append(Token(TokenType.CODE_LINE, fence['extra']))
-        self._feed_code_fence_line(stripped + '\n', stripped, tokens)
 
 
 __all__ = ["_BlockParserStreamMixin"]

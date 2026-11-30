@@ -386,9 +386,6 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         self._pending_ref_def: str | None = None
         self._pending_ref_def_text: str = ""
 
-        # 延迟 fence（流式场景）
-        self._deferred_fence: dict | None = None
-
         # Details 块状态
         self._details_depth: int = 0
         self._details_summary: str = ''
@@ -684,12 +681,6 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             self._pending_lines.append(self._pending_ref_def_text)
             self._pending_ref_def_text = ""
             self._pending_ref_def = None
-
-        # ── 第1.5步：处理未解析的延迟 fence ──
-        if self._deferred_fence is not None:
-            fence = self._deferred_fence
-            self._deferred_fence = None
-            self._start_code_fence(fence, tokens)
 
         # ── 第2步：刷出非 NORMAL 状态的块 ──
         if self._state != _State.NORMAL:
@@ -1130,16 +1121,6 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             out.append(Token(TokenType.HR, "", {"preview": True}))
             if tail:
                 out.extend(self._preview_tokens_for_normal([], tail))
-            return out
-        if self._deferred_fence is not None:
-            fence = self._deferred_fence
-            # ★ 与 CODE_FENCE 状态同一预览构造（携带 ``meta["lines"]``）：渲染层
-            #   按行增量高亮 + 活动行尾部窗口化。修复前用 ``"\n".join(tail_lines)``
-            #   传内容字符串、不带 lines，渲染层每帧对整段内容 ``split`` 后重新
-            #   高亮（超长单行 minified JSON/base64 时单帧成本随内容增长）。
-            out.append(self._make_code_preview_token(
-                fence.get("lang") or "text", fence.get("attrs", ""),
-                fence.get("title", ""), tail))
             return out
 
         if self._bq_active:
@@ -1958,15 +1939,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         # 仅文档最开头（尚无任何内容行）且非引用块递归内识别；首行定界符
         # 先暂存，下一行非空才确认（空行时回退为分隔线/段落，避免把文档
         # 开头的 ``---`` 分隔线误判为 Front Matter）。
-        if (not self._doc_started and self._bq_in_recursion == 0
-                and self._deferred_fence is None):
+        if (not self._doc_started and self._bq_in_recursion == 0):
             if self._try_front_matter_line(line, stripped, tokens):
                 return
-
-        # ── 延迟 fence 处理 ──
-        if self._deferred_fence is not None:
-            self._handle_deferred_fence(stripped, tokens)
-            return
 
         # Empty
         if not stripped or _is_empty_line(stripped):
@@ -2182,38 +2157,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             #   续行降级为普通段落；改用实例级 ``_last_token_type``（跨 feed
             #   保留），且不再把续行拼进上一 Token（拼入的多行内容含 \n，
             #   渲染为字面换行破坏单行模型），统一产出独立续行 Token。
-            if (self._last_token_type is TokenType.LIST_ITEM
-                    and self._last_list_indent >= 0):
-                leading = 0
-                for ch in line:
-                    if ch in ' \t':
-                        leading += 1
-                    else:
-                        break
-                if leading >= self._last_list_content_col:
-                    tokens.append(Token(TokenType.LIST_ITEM, line.rstrip('\n'), {
-                        "continuation": True,
-                        "indent": self._last_list_indent,
-                        "depth": len(self._list_indents) or 1,
-                        "marker_width": self._last_list_marker_width,
-                    }))
-                    return
-                # ★ 懒续行（CommonMark lazy continuation）：紧凑列表项的段落续行
-                #   可省略（或不足）缩进——``- foo\nbar`` 中 ``bar`` 仍属列表项
-                #   内容（渲染 ``• foo`` / ``  bar``）。仅当上一行确实是列表项行
-                #   （``_prev_emitted_type``，空行/其它块会打断）且本行不是块起始
-                #   时成立，避免把列表后的普通段落误吞进列表项。
-                if (leading < self._last_list_content_col
-                        and self._prev_emitted_type is TokenType.LIST_ITEM
-                        and not self._starts_new_block(stripped)):
-                    tokens.append(Token(TokenType.LIST_ITEM, line.rstrip('\n'), {
-                        "continuation": True,
-                        "indent": self._last_list_indent,
-                        "depth": len(self._list_indents) or 1,
-                        "marker_width": self._last_list_marker_width,
-                        "lazy": True,
-                    }))
-                    return
+            if self._try_list_continuation(line, tokens):
+                return
 
             self._handle_paragraph_line(line, tokens)
             return
@@ -2315,6 +2260,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             return
 
         # 段落（fallback）
+        if self._try_list_continuation(line, tokens, require_prev_list_item=True):
+            return
         self._handle_paragraph_line(line, tokens)
 
     # ── Front Matter（文档头元信息块） ───────────────────
@@ -2484,9 +2431,6 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 if fence is not None:
                     self._flush_paragraph(tokens)
                     self._emit_blockquote_close(tokens)
-                    if fence['deferred']:
-                        self._deferred_fence = fence
-                        return True
                     self._start_code_fence(fence, tokens)
                     if fence.get('extra'):
                         if self._state == _State.MERMAID_BLOCK:
@@ -4090,6 +4034,62 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             # 支持 "1. " 和 "1) " 两种有序列表标记
             if j + 1 < len(stripped) and stripped[j] in ('.', ')') and stripped[j+1] == ' ':
                 return False
+            return True
+        return False
+
+    def _try_list_continuation(self, line: str, tokens: list[Token],
+                               require_prev_list_item: bool = False) -> bool:
+        """列表项续行判定：命中则产出续行 Token 并返回 True。
+
+        条件（与渲染层 ``list_content_prefix`` 同源）：上一 Token 是
+        ``LIST_ITEM``（实例级 ``_last_token_type``，跨 feed 保留）且本行缩进
+        达到列表内容列 → 产出续行 Token（渲染为对齐列表内容的缩进行）；缩进
+        不足时按 CommonMark 懒续行（上一行确为列表项行、且本行不是块起始）。
+
+        Args:
+            line: 原始行（含前导空白与行尾换行）。
+            tokens: 输出 token 列表。
+            require_prev_list_item: 是否要求「上一发射行是 LIST_ITEM」。段落
+                fallback 路径传 True——该路径上的行可能是列表块**结束**后的
+                独立缩进段落（空行打断列表），只凭 ``_last_token_type`` 会把
+                它误吞为续行；快速通道保持原语义（列表项行一定紧跟在前）。
+
+        ★ 修复（续行以行内格式开头时顺序错乱/标记泄漏）：续行判定此前只在
+        「字母 / 中文开头的段落快速通道」内执行——续行以反引号 / 引号 / ``*``
+        / ``[`` / ``<`` 等开头时（``  `code`…``、``  **粗体**…``、``  "引用"``）
+        掉到段落 fallback，整行当普通段落：该段内容排到后续续行**之后**
+        （顺序错乱）、列表内容缩进丢失、跨软换行的行内标记断裂（``**`` 泄漏
+        到输出）。fallback 路径复用同一判定后与快速通道行为一致。
+        """
+        if not (self._last_token_type is TokenType.LIST_ITEM
+                and self._last_list_indent >= 0):
+            return False
+        if require_prev_list_item and self._prev_emitted_type is not TokenType.LIST_ITEM:
+            return False
+        leading = 0
+        for ch in line:
+            if ch in ' \t':
+                leading += 1
+            else:
+                break
+        meta = {
+            "continuation": True,
+            "indent": self._last_list_indent,
+            "depth": len(self._list_indents) or 1,
+            "marker_width": self._last_list_marker_width,
+        }
+        if leading >= self._last_list_content_col:
+            tokens.append(Token(TokenType.LIST_ITEM, line.rstrip('\n'), meta))
+            return True
+        # ★ 懒续行（CommonMark lazy continuation）：紧凑列表项的段落续行可
+        #   省略（或不足）缩进——``- foo\nbar`` 中 ``bar`` 仍属列表项内容
+        #   （渲染 ``• foo`` / ``  bar``）。仅当上一行确实是列表项行
+        #   （``_prev_emitted_type``，空行/其它块会打断）且本行不是块起始时
+        #   成立，避免把列表后的普通段落误吞进列表项。
+        if (self._prev_emitted_type is TokenType.LIST_ITEM
+                and not self._starts_new_block(_strip_left(line).rstrip('\n'))):
+            meta["lazy"] = True
+            tokens.append(Token(TokenType.LIST_ITEM, line.rstrip('\n'), meta))
             return True
         return False
 

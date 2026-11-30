@@ -34,7 +34,6 @@ user/write_line/splash/parse_info；工具块为渲染期卡片
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 # ★ 状态类型与渲染辅助已拆分至同级模块（模块边界优化，2026-08-05）；
@@ -102,24 +101,9 @@ def _release_open_caches(block) -> None:
     block._open_children_cache = None
 
 
-#: 「前向引用」结构特征（块源文本 → 关闭时需按完整源整块重渲染）。
-#: 这些结构的内容取决于标记**之后**的文本，流式增量渲染只能看到标记处
-#: 已解析的部分（目录不完整 / 参考式链接未解析）：
-#:   - ``[TOC]`` 行标记（与解析器识别口径一致：整行 ``[TOC]``）；
-#:   - 参考式链接定义 ``[id]: url``（排除脚注 ``[^id]`` 与注释 ``[//]``）。
-#: 注：脚注 ``[^id]`` **不**在此列——编号按首次出现顺序（定义经预扫描先入
-#: 序）在流式期间即正确，文末附录在 ``close()`` 由 ``fn_map`` 生成；纳入只会
-#: 让代码块里的正则字符组 ``[^...]`` 触发无谓的整块重渲染。
-#: 容器前缀（引用块 ``>`` 序列）：前向引用结构可能出现在引用块内
-#: （``> > [TOC]``、``> [1]: url``）——修复前正则只认行首，引用块内的定义
-#: 不触发关闭重渲染，流式预览里的 ``[ref][1]`` 永久停留为 ``[?1]`` 占位
-#: （与一次性渲染不一致）。
-_CONTAINER_PREFIX = r"(?:[ \t]*>[ \t]*)*"
-_FORWARD_REF_RE = re.compile(
-    r"(?m)"
-    rf"^{_CONTAINER_PREFIX}[ \t]*\[\[?[Tt][Oo][Cc]\]\]?[ \t]*$"  # [TOC] / [[TOC]]（大小写不敏感）
-    rf"|^{_CONTAINER_PREFIX}[ \t]{{0,3}}\[(?!\^|//)[^\]]*\]:[ \t]*\S"  # 参考式链接定义
-)
+# 「前向引用」结构判据（块源文本 → 关闭时需按完整源整块重渲染）：
+# ``[TOC]`` 标记 / 参考式链接定义 / 容器前缀内的同类标记。与工具卡 markdown
+# 收尾重渲染共用同一真源，见 ``_forward_ref.needs_final_rerender``。
 
 
 class AppModel(_ToolOutputMixin):
@@ -827,11 +811,12 @@ class AppModel(_ToolOutputMixin):
         现状（重渲染会用截断源产出错误内容）。
         """
         from src.tui.app._source_buffer import join_source
+        from src.tui.app._forward_ref import needs_final_rerender
 
         source = join_source(block)
         if not source or block.extra.get("source_truncated"):
             return False
-        return bool(_FORWARD_REF_RE.search(source))
+        return needs_final_rerender(source)
 
     def _rerender_block_from_source(self, block) -> bool:
         """用块的完整源文本整块重渲染并回填（前向引用结构的一致性修复）。

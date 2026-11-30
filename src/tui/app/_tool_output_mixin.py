@@ -368,6 +368,14 @@ class _ToolOutputMixin:
         主内容通道关闭同语义：``close()`` 让解析器 flush 残差（未闭合段落/
         代码块尾部）并渲染为行，随后追加进 ``_tool_md_lines``。无 markdown
         输出（未走 ``append_tool_markdown``）时零成本跳过。
+
+        ★ 前向引用收尾重渲染：``[TOC]`` / 参考式链接定义的内容取决于其**之后**
+        的文本——流式增量渲染在标记（或引用）出现时就已产出该处行，未解析的
+        参考式链接停留为 ``[?id]`` 占位。主内容通道由
+        ``AppModel._needs_final_rerender`` 在块关闭时整块重渲染修正；工具卡
+        正文此前没有对应处理（正文永久停留占位）。此处按完整源文本重渲染并
+        替换行缓冲，使工具卡与一次性渲染一致（判据共用
+        ``_forward_ref.needs_final_rerender``）。
         """
         renderer = block.extra.get("_tool_md_renderer")
         if renderer is None:
@@ -378,6 +386,36 @@ class _ToolOutputMixin:
             _logger.debug("工具卡 markdown 渲染器关闭异常", exc_info=True)
         self._sync_tool_md_lines(block)
         block.extra.pop("_tool_md_renderer", None)
+        self._rerender_tool_md_for_forward_refs(block)
+
+    def _rerender_tool_md_for_forward_refs(self, block) -> None:
+        """工具卡 markdown 正文按完整源文本重渲染（仅前向引用结构）。
+
+        命中判据见 ``_forward_ref.needs_final_rerender``；未命中零成本返回
+        （绝大多数工具输出不含 ``[TOC]`` / 参考式链接定义）。重渲染失败保留
+        流式缓冲（守卫同 ``toolcard._tool_md_body_lines``）。
+        """
+        from src.tui.app._forward_ref import needs_final_rerender
+
+        source = block.extra.get("_tool_md_source") or ""
+        if not needs_final_rerender(source):
+            return
+        width = block.extra.get("_tool_md_render_width")
+        if not width:
+            width = _tool_md_content_width(getattr(self, "width", 0))
+        try:
+            from src.renderer.ansi import AnsiStreamRenderer
+
+            renderer = AnsiStreamRenderer(width=width)
+            renderer.write(source)
+            renderer.close()
+            new_lines = list(renderer.take_lines())
+        except Exception:
+            _logger.debug("工具卡 markdown 前向引用重渲染异常", exc_info=True)
+            return
+        block.extra["_tool_md_lines"] = new_lines
+        block.extra["_tool_md_preview"] = []
+        block.extra["_tool_md_version"] = block.extra.get("_tool_md_version", 0) + 1
 
     def _drop_tool_body_cache(self, block, line) -> None:
         """从工具卡内容行缓存中移除行键（trim 删除行后同步清理，P1-1）。
