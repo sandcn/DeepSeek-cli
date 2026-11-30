@@ -219,23 +219,29 @@ def test_tall_document_growth_after_middle_shrink_correct() -> None:
     h.assert_screen(doc)
 
 
-# ── 3. 顶部对齐路径不受影响（回归守卫） ──────────────
+# ── 3. 空帧后首帧底部锚定（不再走顶部对齐平移快路径） ──────────
 
+def test_empty_frame_then_full_render_is_bottom_anchored() -> None:
+    """清屏（空帧）后首帧全量底部锚定，增长仍走增量路径。
 
-def test_top_aligned_growth_path_unchanged() -> None:
-    """顶部对齐（无漂移高文档）增长仍走原路径，屏幕与记账一致。"""
+    ★ 2026-11-30（ui 渲染审查修复）：修复前 ``full_clear`` 后 ``_prev`` 为
+    空帧，下一帧不满足 ``_prev is None`` → 走增量「平移快路径」，文档从
+    屏幕第 1 行开始（失去底部锚定，Ctrl+L 后底栏悬空）。现空帧与「未渲染」
+    等价：首帧全量写入并按底部锚定落位。
+    """
     h = _Harness(height=30)
     doc = [f"L{i:02d}" for i in range(120)]
     h.init(doc)
-    # 首帧底部锚定 → 底部对齐；软重置后首帧为顶部对齐路径（清屏重建场景）。
+    # 首帧底部锚定 → 底部对齐；清屏（空帧）后首帧仍必须底部锚定。
     h.renderer.full_clear()
     h.init(doc)
-    assert h.renderer._top_aligned is True
+    assert h.renderer._top_aligned is False
+    assert h.lines() == _expected_screen(doc, 30)
 
     grown = doc + ["tail"]
     rows, _ = h.render(grown)
     assert rows <= 3
-    # 顶部对齐 + 无漂移：物理缓冲 = 文档行数。
+    # 无漂移：物理缓冲 = 文档行数。
     assert h.renderer._buf_h == len(grown)
     assert h.renderer.cursor_row == 30
     # 屏幕显示文档末 30 行（底部对齐可见区语义）。

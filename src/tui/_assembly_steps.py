@@ -51,7 +51,23 @@ def create_shared():
         drop_path_normalize=_rc_drop_path_normalize(),
         bracketed_paste=_rc_bracketed_paste(),
         mouse=_rc_mouse(),
+        fixed_bottom_rows=_rc_fixed_bottom_rows(),
+        idle_rebuild_interval=_rc_idle_rebuild_interval(),
+        ambiguous_width=_rc_ambiguous_width(),
+        vs16_wide=_rc_vs16_wide(),
     )
+    # ★ 2026-11-30（ui 渲染审查修复）：字符宽度策略全局生效（布局/绘制/
+    #   截断/光标共用同一 ``_text_width`` 真源）——终端把 East Asian
+    #   Ambiguous 字符按 2 列渲染时，宽度低估会让满宽行超宽 wrap。配置
+    #   "auto" 按 libc wcwidth 探测（探测不到/非宽语义时保持 1 列）。
+    try:
+        from src._text_width import configure_width_policy
+
+        configure_width_policy(
+            tui_config.ambiguous_width, vs16=tui_config.vs16_wide,
+        )
+    except Exception:
+        _logger.debug("配置字符宽度策略失败（保持默认 1 列）", exc_info=True)
     model = AppModel()
     return tui_config, model
 
@@ -97,6 +113,56 @@ def _rc_mouse() -> bool:
     except Exception:
         _logger.debug("读取 tui_mouse 失败，使用默认值", exc_info=True)
         return TuiConfig.defaults().mouse
+
+
+def _rc_fixed_bottom_rows() -> bool:
+    """读取 RC 配置 ``tui_fixed_bottom_rows``（底栏固定区 DECSTBM 开关）。
+
+    ★ 2026-11-30：默认 False——整屏滚动保证滚出内容进入 scrollback；
+    显式开启后固定状态栏/输入区（部分终端下滚出内容不进 scrollback）。
+    """
+    from src.tui._config import TuiConfig
+    try:
+        from src.config import TUI_FIXED_BOTTOM_ROWS
+        return bool(TUI_FIXED_BOTTOM_ROWS)
+    except Exception:
+        _logger.debug("读取 tui_fixed_bottom_rows 失败，使用默认值", exc_info=True)
+        return TuiConfig.defaults().fixed_bottom_rows
+
+
+def _rc_idle_rebuild_interval() -> float:
+    """读取 RC 配置 ``tui_idle_rebuild_interval``（空闲复用最长时长，秒）。"""
+    from src.tui._config import TuiConfig
+    default = TuiConfig.defaults().idle_rebuild_interval
+    try:
+        from src.config import TUI_IDLE_REBUILD_INTERVAL
+        return float(TUI_IDLE_REBUILD_INTERVAL)
+    except Exception:
+        _logger.debug("读取 tui_idle_rebuild_interval 失败，使用默认值", exc_info=True)
+        return default
+
+
+def _rc_ambiguous_width() -> str:
+    """读取 RC 配置 ``tui_ambiguous_width``（ambiguous 字符宽度策略）。"""
+    from src.tui._config import TuiConfig
+    default = TuiConfig.defaults().ambiguous_width
+    try:
+        from src.config import TUI_AMBIGUOUS_WIDTH
+        return str(TUI_AMBIGUOUS_WIDTH or default)
+    except Exception:
+        _logger.debug("读取 tui_ambiguous_width 失败，使用默认值", exc_info=True)
+        return default
+
+
+def _rc_vs16_wide() -> bool:
+    """读取 RC 配置 ``tui_vs16_wide``（VS16 emoji 呈现宽度开关）。"""
+    from src.tui._config import TuiConfig
+    try:
+        from src.config import TUI_VS16_WIDE
+        return bool(TUI_VS16_WIDE)
+    except Exception:
+        _logger.debug("读取 tui_vs16_wide 失败，使用默认值", exc_info=True)
+        return TuiConfig.defaults().vs16_wide
 
 
 def create_chat_domain():

@@ -810,7 +810,8 @@ def _drive_task(root_gen):
     生成器 ``yield`` 子任务元组：
       - ``("m", fiber, x, y, avail_w, fill, percent_base)`` — 测量子节点；
       - ``("s", children, used_w, target_w, spacing, inner_x, inner_y)`` — row 收缩；
-      - ``("w", fiber, x, y, ...)`` — wrap 行测量。
+      - ``("w", fiber, x, y, ...)`` — row flexWrap 行测量；
+      - ``("wc", fiber, x, y, ...)`` — column flexWrap 列测量。
     子生成器完成后其返回值经 ``send`` 回传父生成器。
     """
     stack = [root_gen]
@@ -828,8 +829,12 @@ def _drive_task(root_gen):
             stack.append(_measure_gen(*task[1:]))
         elif kind == "s":
             stack.append(_shrink_row_children_gen(*task[1:]))
-        else:
+        elif kind == "w":
             stack.append(_measure_wrap_row_gen(*task[1:]))
+        elif kind == "wc":
+            stack.append(_measure_wrap_column_gen(*task[1:]))
+        else:
+            raise ValueError(f"未知布局任务类型: {kind!r}")
         result = None
     return result
 
@@ -936,6 +941,28 @@ def _measure_gen(
             _f = _f.return_
     if has_abs:
         children = [c for c in children if c.props.get("position") != "absolute"]
+    # ── order（完善 react ink flexbox）──────────────────────────────
+    # ★ 2026-11-30（ui 渲染审查修复）：CSS flexbox ``order``——普通流子节点
+    #   按 order 升序排列（默认 0；同值保持文档顺序，稳定排序）。此前该属性
+    #   被忽略（docs 标注未实现），声明了 order 的视图/插件布局顺序错误。
+    #   在 reverse 归一化之前排序：``row-reverse`` 再整体反转，与 CSS 一致。
+    if children:
+        orders = []
+        has_order = False
+        for child in children:
+            try:
+                value = int(child.props.get("order", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                value = 0
+            orders.append(value)
+            if value:
+                has_order = True
+        if has_order:
+            children = [
+                child for _, child in sorted(
+                    zip(orders, children), key=lambda item: item[0],
+                )
+            ]
     # ── 父可用高度传播（height="50%" 百分比解析）──
     # 容器自身显式数字 height 时，子节点百分比 height 可相对它解析；
     # 父高度未知（内容驱动/百分比）时不传播（子节点百分比回退内容高度）。
@@ -993,6 +1020,16 @@ def _measure_gen(
     if direction == "row" and flex_wrap and children:
         return (yield (
             "w", fiber, x, y, avail_w, explicit_w, children, inner_x, inner_y,
+            pad_h, pad_v, border, col_gap, row_gap, flex_wrap_reverse,
+            percent_base,
+        ))
+    # ★ 2026-11-30（ui 渲染审查修复）：flexWrap + flexDirection="column"——
+    #   按纵向主轴填列、超出行高换到下一列（React Ink/Yoga flex-wrap 语义）。
+    #   修复前 column 方向 wrap 被忽略（按普通 column 无限向下堆叠，声明
+    #   flexWrap 的容器高度失控/内容溢出）。
+    if direction == "column" and flex_wrap and children:
+        return (yield (
+            "wc", fiber, x, y, avail_w, explicit_w, children, inner_x, inner_y,
             pad_h, pad_v, border, col_gap, row_gap, flex_wrap_reverse,
             percent_base,
         ))
@@ -1610,6 +1647,292 @@ def _measure_wrap_row(
             percent_base,
         ),
     )
+
+
+def _measure_wrap_column(
+    fiber, x, y, avail_w, explicit_w, children, inner_x, inner_y,
+    pad_h, pad_v, border, col_gap, row_gap, flex_wrap_reverse,
+    percent_base=None,
+) -> LayoutBox:
+    """同步包装：flexDirection="column" + flexWrap（供外部/测试调用）。"""
+    return _drive_task(
+        _measure_wrap_column_gen(
+            fiber, x, y, avail_w, explicit_w, children, inner_x, inner_y,
+            pad_h, pad_v, border, col_gap, row_gap, flex_wrap_reverse,
+            percent_base,
+        ),
+    )
+
+
+def _measure_wrap_column_gen(
+    fiber: Fiber, x: int, y: int, avail_w: int, explicit_w, children: list,
+    inner_x: int, inner_y: int, pad_h: int, pad_v: int, border: int,
+    col_gap: int, row_gap: int, flex_wrap_reverse: bool,
+    percent_base: int | None = None,
+):
+    """flexDirection="column" + flexWrap 测量（2026-11-30 补齐）。
+
+    主轴纵向：子节点从上到下排列，超过容器可用高度换到**下一列**（右侧）；
+    每列宽 = 该列子节点最大外宽 + 列间距；容器高 = 各列高最大值。
+
+    能力：
+      - ``flexBasis``（主轴=高度，初始高度覆盖）；
+      - ``alignItems`` / ``alignSelf``（交叉轴=水平：center/flex-end/
+        flex-start；默认 stretch **不拉伸**——见下）；
+      - ``alignContent``（多列水平分布：flex-start/flex-end/center/
+        space-between/space-around/space-evenly/stretch）；
+      - ``justifyContent``（列内纵向剩余高度分布：center/flex-end/
+        space-*）；
+      - ``wrap-reverse``（列序反转，首列在最右）；
+      - ``columnGap``（列间距）/ ``rowGap``（列内子项间距）。
+
+    ★ 与 CSS 的已知差异（终端文本布局简化，文档注明）：默认
+      ``alignItems="stretch"`` 时子节点**按内容自然宽**测量而非拉伸到列宽
+      ——终端文本没有字体归一化宽度，拉伸语义会让每个子节点占满内宽、
+      列数恒为 1（wrap 失效）。需要「子节点填满列宽」时显式设 ``width``。
+    """
+    if explicit_w is not None:
+        width = _resolve_width(fiber, avail_w, percent_base)
+    else:
+        # column 默认 fill：占满可用宽度（列宽由内容决定，容器宽仍取可用宽
+        # ——alignContent 才有分布空间；内容更窄时保留可用宽）。
+        width = _resolve_width(fiber, avail_w, percent_base)
+    inner_w = max(0, width - (pad_h + 2 * border))
+
+    # 显式高度 → 每列可用主轴高度（决定何时换列）；未显式/百分比 → 单列。
+    explicit_h = fiber.props.get("height")
+    avail_h: int | None = None
+    if explicit_h is not None and not (
+        isinstance(explicit_h, str) and explicit_h.endswith("%")
+    ):
+        try:
+            avail_h = max(0, int(explicit_h) - (pad_v + 2 * border))
+        except (TypeError, ValueError, OverflowError):
+            avail_h = None
+
+    # 1) 测量全部子节点（自然宽，fill=False）——换列只依赖高度。
+    measured: list[tuple] = []
+    for child in children:
+        m_l, m_r, m_t, m_b = _resolve_margin(child)
+        cbox = yield (
+            "m", child, inner_x + m_l, inner_y + m_t,
+            max(0, inner_w - m_l - m_r), False, inner_w,
+        )
+        # flexBasis（主轴=高度）：初始高度覆盖（与普通 column 分支一致）。
+        fb = child.props.get("flexBasis")
+        if fb is not None:
+            try:
+                fb_h = max(0, int(fb))
+            except (TypeError, ValueError, OverflowError):
+                fb_h = 0
+            if fb_h > 0 and fb_h != cbox.h:
+                cbox.h = fb_h
+                child.layout_box = cbox
+        measured.append((child, cbox, m_l, m_r, m_t, m_b))
+
+    # 2) 内容超宽（自然宽 > 内宽）的子节点重新按 fill=True 测量（内部
+    #    wrap/截断），保证行宽不变量（E-OVERFLOW-GUARD）与高度准确。
+    for idx, (child, cbox, m_l, m_r, m_t, m_b) in enumerate(measured):
+        if m_l + cbox.w + m_r > inner_w:
+            cbox = yield (
+                "m", child, inner_x + m_l, inner_y + m_t,
+                max(0, inner_w - m_l - m_r), True, inner_w,
+            )
+            # flexBasis 在重测后重新应用（主轴=高度；重测可能改变内容高）。
+            fb = child.props.get("flexBasis")
+            if fb is not None:
+                try:
+                    fb_h = max(0, int(fb))
+                except (TypeError, ValueError, OverflowError):
+                    fb_h = 0
+                if fb_h > 0 and fb_h != cbox.h:
+                    cbox.h = fb_h
+                    child.layout_box = cbox
+            measured[idx] = (child, cbox, m_l, m_r, m_t, m_b)
+
+    # 3) 分行（列）：按主轴高度累加，超过 avail_h 换列。
+    lines: list[list[tuple]] = [[]]
+    line_heights: list[int] = []
+    cur_h = 0
+    for item in measured:
+        child, cbox, m_l, m_r, m_t, m_b = item
+        item_h = m_t + cbox.h + m_b
+        need = item_h + (row_gap if lines[-1] else 0)
+        if avail_h is not None and lines[-1] and cur_h + need > avail_h:
+            line_heights.append(cur_h)
+            lines.append([])
+            cur_h = 0
+            need = item_h
+        lines[-1].append(item)
+        cur_h += need
+    line_heights.append(cur_h)
+
+    # 4) 列宽/内容尺寸。
+    line_widths: list[int] = []
+    for line in lines:
+        lw = 0
+        for _child, cbox, m_l, m_r, _m_t, _m_b in line:
+            lw = max(lw, m_l + cbox.w + m_r)
+        line_widths.append(lw)
+    content_w = sum(line_widths) + col_gap * max(0, len(lines) - 1)
+    content_h = max(line_heights, default=0)
+
+    # 5) 列序（wrap-reverse：首列在最右）与 alignContent 水平分布。
+    align_content = fiber.props.get("alignContent", "flex-start")
+    n_lines = len(lines)
+    extra_w = max(0, inner_w - content_w)
+    # 基础逐列位置（flex-start：从左到右，列间距 col_gap）。
+    base_x: list[int] = []
+    cx = inner_x
+    for i in range(n_lines):
+        base_x.append(cx)
+        cx += line_widths[i] + col_gap
+    line_x: list[int] = list(base_x)
+    if n_lines and extra_w > 0:
+        if align_content == "flex-end":
+            line_x = [bx + extra_w for bx in base_x]
+        elif align_content == "center":
+            line_x = [bx + extra_w // 2 for bx in base_x]
+        elif align_content in ("space-between", "space-around", "space-evenly"):
+            if align_content == "space-between" and n_lines > 1:
+                per = extra_w // (n_lines - 1)
+                rem = extra_w % (n_lines - 1)
+                cx = inner_x
+                for i in range(n_lines):
+                    line_x[i] = cx
+                    cx += line_widths[i] + col_gap
+                    if i < n_lines - 1:
+                        cx += per + (1 if i < rem else 0)
+            elif align_content == "space-evenly":
+                slots = n_lines + 1
+                per = extra_w // slots
+                rem = extra_w % slots
+                gaps = [per] * slots
+                for i in range(rem):
+                    gaps[i] += 1
+                cx = inner_x + gaps[0]
+                for i in range(n_lines):
+                    line_x[i] = cx
+                    cx += line_widths[i] + col_gap + gaps[i + 1]
+            else:  # space-around
+                half_units = 2 * n_lines
+                per = extra_w // half_units
+                rem = extra_w % half_units
+                gaps = [per if i in (0, n_lines) else per * 2 for i in range(n_lines + 1)]
+                for i in range(rem):
+                    gaps[i % (n_lines + 1)] += 1
+                cx = inner_x + gaps[0]
+                for i in range(n_lines):
+                    line_x[i] = cx
+                    cx += line_widths[i] + col_gap + gaps[i + 1]
+        elif align_content == "stretch":
+            # 列宽均分剩余（视觉与 CSS stretch 一致：列间无空隙、等宽扩充）。
+            per = extra_w // n_lines
+            rem = extra_w % n_lines
+            cx = inner_x
+            for i in range(n_lines):
+                line_x[i] = cx
+                grow = per + (1 if i < rem else 0)
+                cx += line_widths[i] + grow + col_gap
+    if flex_wrap_reverse and n_lines:
+        # wrap-reverse：首列放到最右（视觉顺序反转）。按**原列序**从右往左
+        # 放置：首列（原列 0）在最右，末列在最左。
+        cx = inner_x + content_w
+        for i in range(n_lines):
+            cx -= line_widths[i]
+            line_x[i] = cx
+            if i < n_lines - 1:
+                cx -= col_gap
+
+    # 6) 列内：justifyContent（纵向剩余高度分布）+ alignItems（水平偏移）。
+    justify = fiber.props.get("justifyContent", "flex-start")
+    align = fiber.props.get("alignItems", "stretch")
+    for i, line in enumerate(lines):
+        # 列高：显式可用高度时列占满（便于 justify/alignContent），否则内容高。
+        lane_h = avail_h if avail_h is not None else line_heights[i]
+        used_h = line_heights[i]
+        remaining = max(0, lane_h - used_h)
+        offsets: list[int] = []
+        gaps: list[int] = []
+        if justify == "center":
+            offsets = [remaining // 2] * len(line)
+            gaps = [0] * len(line)
+        elif justify == "flex-end":
+            offsets = [remaining] * len(line)
+            gaps = [0] * len(line)
+        elif justify == "space-between" and len(line) > 1:
+            per = remaining // (len(line) - 1)
+            rem = remaining % (len(line) - 1)
+            offsets = [0] * len(line)
+            gaps = [per + (1 if k < rem else 0) for k in range(len(line) - 1)] + [0]
+        elif justify == "space-evenly" and line:
+            slots = len(line) + 1
+            per = remaining // slots
+            rem = remaining % slots
+            g = [per] * slots
+            for k in range(rem):
+                g[k] += 1
+            offsets = [g[0]] * len(line)
+            gaps = [g[k + 1] for k in range(len(line))]
+        elif justify == "space-around" and line:
+            units = 2 * len(line)
+            per = remaining // units
+            rem = remaining % units
+            g = [per if k in (0, len(line)) else per * 2 for k in range(len(line) + 1)]
+            for k in range(rem):
+                g[k % (len(line) + 1)] += 1
+            offsets = [g[0]] * len(line)
+            gaps = [g[k + 1] for k in range(len(line))]
+        else:
+            offsets = [0] * len(line)
+            gaps = [0] * len(line)
+        cur_y = inner_y + (offsets[0] if offsets else 0)
+        lane_w = line_widths[i]
+        for k, (child, cbox, m_l, m_r, m_t, m_b) in enumerate(line):
+            target_y = cur_y + m_t
+            # 水平：alignSelf 覆盖父 alignItems（交叉轴）。
+            self_align = child.props.get("alignSelf")
+            eff_align = self_align if self_align in (
+                "center", "flex-end", "flex-start",
+            ) else align
+            target_x = inner_x + m_l
+            if eff_align == "center":
+                target_x += max(0, (lane_w - (m_l + cbox.w + m_r)) // 2)
+            elif eff_align == "flex-end":
+                target_x += max(0, lane_w - (m_l + cbox.w + m_r))
+            # 列 x 偏移（含 alignContent 分布）。
+            target_x += line_x[i] - inner_x
+            dx = target_x - cbox.x
+            dy = target_y - cbox.y
+            if dx or dy:
+                if dx:
+                    _translate_subtree_x(child, dx)
+                if dy:
+                    _translate_subtree_y(child, dy)
+            else:
+                cbox.x = target_x
+                cbox.y = target_y
+                child.layout_box = cbox
+            cur_y = target_y + cbox.h + m_b + (gaps[k] if k < len(gaps) else 0)
+            cur_y += row_gap if k < len(line) - 1 else 0
+
+    # 7) 收尾：宽度用容器宽（fill 语义）；高度 = 列高 + padding（显式 height 覆盖）。
+    content_h = max(line_heights, default=0)
+    if avail_h is not None:
+        content_h = max(content_h, avail_h)
+    return _wrap_col_box(fiber, x, y, width, content_h, pad_v, border)
+
+
+def _wrap_col_box(
+    fiber: Fiber, x: int, y: int, width: int, content_h: int, pad_v: int, border: int,
+) -> LayoutBox:
+    """column wrap 收尾：内容高 → 容器高 → aspectRatio → LayoutBox。"""
+    h = content_h + (pad_v + 2 * border)
+    h = _resolve_height(fiber, h)
+    width, h = _apply_aspect_ratio(fiber, width, h)
+    box = LayoutBox(x, y, width, h)
+    fiber.layout_box = box
+    return box
 
 
 def _wrap_box(

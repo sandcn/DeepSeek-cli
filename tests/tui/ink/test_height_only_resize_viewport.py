@@ -1,11 +1,15 @@
-"""终端行数单独变化（宽度不变）时只重绘可见视口，不整篇全量刷新。
+"""终端尺寸变化（宽度/高度）时只重绘可见视口，不整篇全量刷新。
 
-需求（2026-11-02）：终端**行数变化、宽度不变**时，TUI 不做整篇文档的全量
-重写——只清屏并写入文档末尾 ``height`` 行（可见视口），历史行保留在终端
-scrollback 不重复写入；宽度变化仍整篇全量重写（终端按新宽度重排旧行，必须
-逐行覆盖）。
+需求（2026-11-02 行数单独变化；2026-11-30 扩展到宽度变化）：终端尺寸变化
+时，TUI 不做整篇文档的全量重写——只清屏并写入文档末尾 ``height`` 行
+（可见视口），历史行保留在终端 scrollback 不重复写入。
 
-验证口径（不依赖 resize 前的屏幕内容）：行数变化那一帧的输出喂给**新建的**
+宽度变化同样只重绘可见视口：修复前宽度变化走整篇全量重写（ED2 + 全部
+历史行），长会话 resize 一次会在 scrollback 中产生旧/新宽度两份历史副本，
+且写入量 O(文档行数)。行宽未变的历史行留在 scrollback 即可；可见区按新
+宽度重排后重绘。
+
+验证口径（不依赖 resize 前的屏幕内容）：尺寸变化那一帧的输出喂给**新建的**
 pyte 屏幕（新尺寸）后，屏幕内容必须与「文档末 height 行底部对齐」完全一致
 ——视口重绘必须自足，不得依赖旧屏幕残留。
 """
@@ -152,18 +156,20 @@ def test_short_document_height_resize_keeps_bottom_anchor() -> None:
     assert visible == _expected_screen(_doc(5), 24), "文档底部须贴新视口底部"
 
 
-# ── 4. 宽度变化仍整篇全量重写（对照） ────────────────────
+# ── 4. 宽度变化同样只重绘可见视口（不再整篇重写） ──────────
 
 
-def test_width_change_still_rewrites_whole_document() -> None:
+def test_width_change_repaints_viewport_only() -> None:
     h_ = _Harness(doc_lines=30, width=40, height=20)
 
     data, visible = h_.resize(width=20)
 
     assert "\x1b[2J" in data
-    # 整篇 30 行都写（宽度变化后终端可能重排旧行，必须整篇覆盖）。
-    assert data.count("\n") == 29, f"宽度变化应写整篇 30 行，实际 {data.count(chr(10)) + 1}"
-    assert "L00" in data
+    # 只写文档末 20 行；宽度变化不再整篇（30 行）重写。
+    assert data.count("\n") == 19, (
+        f"宽度变化应只写可见视口 20 行，实际 {data.count(chr(10)) + 1}"
+    )
+    assert "L00" not in data, "视口外的历史行不得重写（scrollback 保留原副本）"
     assert visible == _expected_screen(_doc(30), 20)
 
 

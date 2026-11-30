@@ -430,11 +430,14 @@ def test_small_screen_cropped_window_stable() -> None:
     assert session._frame_bottom_pad == 1
     # 浮窗顶部边框位置稳定（即使可见高度被裁剪）
     assert _rows_with(with_parse, "╭") == _rows_with(without_parse, "╭")
-    # 非浮窗行（左侧内容区）逐行稳定；浮窗行由合成层承载，位置由上一条断言守护
+    # 非浮窗行（左侧内容区）逐行稳定；浮窗行由合成层承载，位置由上一条断言守护。
+    # ★ 2026-11-30：输入区占位符的流式动画点（``AI 生成中.`` 的 0-3 个点）
+    #   按时间桶推进，两帧恰好跨桶时点数不同——属时间驱动动画，不是位置/
+    #   内容错乱，比较时去掉行尾动画点（保留其余文本严格相等）。
     for row, (left, right) in enumerate(zip(with_parse, without_parse)):
         if "Edit" in left or "╭" in left or "│" in left or "╰" in left:
             continue
-        assert left == right, row
+        assert left.rstrip(".") == right.rstrip("."), row
 
 
 # ── 6. 补白帧浮窗几何重算（2026-10-23 用户报障：流式输出时浮窗抖动） ──

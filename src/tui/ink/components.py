@@ -863,6 +863,32 @@ def _merge_window_row(base_line, rowdata, win_x: int, win_w: int,
     return merged
 
 
+def _pad_line_cached(
+    prev_cache: dict, new_cache: dict, line: "Line", width: int,
+) -> "Line":
+    """把行补满到 ``width`` 列（跨帧复用缓存，本帧实际使用项写回新缓存）。
+
+    ★ 2026-11-30（ui 渲染审查修复）：浮窗矩形内的行补白是为避免 EL 闪烁
+    （见 ``_overlay_floating``），但每帧新建 padded Line 会让行级 diff 身份
+    短路失效、覆盖区域每帧整行重写。缓存 key = ``(id(line), width)``，
+    值内保留原 Line 强引用校验 ``is``（防对象回收后 id 复用误命中）。
+    ``new_cache`` 只记录本帧实际使用的行 → 自动修剪旧条目。
+    """
+    key = (id(line), width)
+    cached = prev_cache.get(key)
+    if (
+        cached is not None
+        and cached[0] is line
+        and cached[1].width == width
+    ):
+        padded = cached[1]
+    else:
+        padded = line.clone()
+        padded.append(" " * (width - line.width))
+    new_cache[key] = (line, padded)
+    return padded
+
+
 def _overlay_floating(root: Fiber, frame: Frame, width: int) -> Frame:
     """把浮窗层合成到最终帧（覆盖 committed 前缀复用区域）。
 
@@ -886,6 +912,14 @@ def _overlay_floating(root: Fiber, frame: Frame, width: int) -> Frame:
     """
     if not _has_floating_layer(root):
         return frame
+    # ★ 2026-11-30（ui 渲染审查修复）：补白行跨帧复用缓存。窗口矩形内的
+    #   行补满宽度是为避免 EL 闪烁（见下），但每帧新建 padded Line 会让
+    #   行级 diff 身份短路失效、浮窗覆盖区域每帧整行重写。命中「同一底层
+    #   Line 对象 + 同宽度」时复用上一帧的 padded Line（内容相同 → diff
+    #   零写入）；key 带 id + 值内强引用校验，防对象回收后 id 复用误命中。
+    prev_pad_cache = getattr(root, "_overlay_pad_cache", None) or {}
+    # 本帧只记录实际使用的行（旧条目自动丢弃 → 内存/扫描量有界）。
+    new_pad_cache: dict = {}
     # ★ 每帧只做一次浮窗收集（2026-10-21 性能优化）：``render_frame`` 内的
     #   ``_apply_float_positions`` 刚刚完成同一遍 DFS（``apply_floating_layout``
     #   的 ``_collect_float_fibers(include_hidden=True)``）并把结果写回
@@ -971,10 +1005,15 @@ def _overlay_floating(root: Fiber, frame: Frame, width: int) -> Frame:
             #   空格只追加在行内容之后（该区域本就无底层内容，视觉不变）。
             current = lines[row]
             if current.width < width:
-                padded = current.clone()
-                padded.append(" " * (width - current.width))
+                padded = _pad_line_cached(
+                    prev_pad_cache, new_pad_cache, current, width,
+                )
                 lines[row] = padded
                 touched.append(row)
+    # 缓存写回（每帧重建 → 自动修剪；上限防御异常长文档/大量浮窗）。
+    if len(new_pad_cache) > 4096:
+        new_pad_cache = dict(list(new_pad_cache.items())[-2048:])
+    root._overlay_pad_cache = new_pad_cache
     if not touched:
         return frame
     prefix = frame._stable_prefix

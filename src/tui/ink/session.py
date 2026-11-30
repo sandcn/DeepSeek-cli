@@ -296,6 +296,10 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
         #   上方（滚动区）的行跳过重写（头部动画不再引发整帧重写）。
         self._ink_renderer = InkRenderer(
             stream=stream, height=self._width_cache.get_height(),
+            # ★ 2026-11-30（ui 渲染审查修复）：渲染器写终端段与
+            #   OutputConsumer 直写共用同一把输出锁（render_lock），
+            #   防止外来行插入帧序列中间（撕裂/错位）。
+            write_lock=self._output_lock,
         )
 
         # ── 队列 / 线程 ──
@@ -1325,6 +1329,30 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
         if self._render_running:
             _logger.warning("start() 被重复调用，render 线程仍在运行，跳过")
             return
+        # ★ 2026-11-30（ui 渲染审查修复）：**单会话强制**——两个 InkSession
+        #   同时 start 时，表现层数据表 / 应用侧活跃 consumer / 终端写入仍为
+        #   进程级单例（见 docs/architecture/tui.md §7），并存会互相清屏、
+        #   光标/输入路由串台，且静默 warning 不足以阻止错误使用。这里在
+        #   启动第二个会话时显式拒绝（构造但未 start 的会话/独立 render()
+        #   仍允许），把「部分支持」的隐性风险变为确定的行为契约。
+        try:
+            active = [
+                session for session in _LIVE_SESSIONS
+                if session is not self
+                and getattr(session, "_render_running", False)
+                and (
+                    getattr(session, "_render_thread", None) is None
+                    or session._render_thread.is_alive()
+                )
+            ]
+        except Exception:
+            active = []
+        if active:
+            raise RuntimeError(
+                "检测到另一个活跃的 InkSession：本框架仅支持单会话并存"
+                "（表现层数据表/活跃 consumer/终端写入为进程级单例）。"
+                "请先停止已有会话（stop()）再启动新会话。"
+            )
         if self._render_thread is not None:
             if self._render_thread.is_alive():
                 _logger.warning("start() 被重复调用，render 线程仍在运行，跳过")

@@ -71,6 +71,62 @@ FULLWIDTH_RANGES: tuple[tuple[int, int], ...] = (
     (0xFFE0, 0xFFE6),    # Fullwidth Signs
 )
 
+#: East Asian Ambiguous（东亚宽度「不确定」）区间。
+#: ★ 2026-11-30（ui 渲染审查修复）：这类字符在**部分终端 / CJK locale 配置**下
+#:   按 2 列渲染（mintty Ambiguous-width=Wide、部分 xterm/Windows Terminal
+#:   设置、Termux 的 WcWidth），而本项目此前一律按 1 列计算——「恰好填满
+#:   终端列宽」的行（模式行/分隔线/状态栏）会实际超宽 1..N 列，终端自动
+#:   wrap 后渲染器「一行 = 一物理行」的记账整体错位（残影/行号漂移）。
+#:   是否按 2 列计算由 ``set_ambiguous_width`` / 自动探测决定（默认 1，
+#:   保持既有行为；终端宽度语义确认后开启）。
+#:   区间表取自 jquast/wcwidth 的 ``WIDE_EASTASIAN``（East_Asian_Width=A）。
+AMBIGUOUS_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00A1, 0x00A1), (0x00A4, 0x00A4), (0x00A7, 0x00A8), (0x00AA, 0x00AA),
+    (0x00AD, 0x00AE), (0x00B0, 0x00B4), (0x00B6, 0x00BA), (0x00BC, 0x00BF),
+    (0x00C6, 0x00C6), (0x00D0, 0x00D0), (0x00D7, 0x00D8), (0x00DE, 0x00E1),
+    (0x00E6, 0x00E6), (0x00E8, 0x00EA), (0x00EC, 0x00ED), (0x00F0, 0x00F0),
+    (0x00F2, 0x00F3), (0x00F7, 0x00FA), (0x00FC, 0x00FC), (0x00FE, 0x00FE),
+    (0x0101, 0x0101), (0x0111, 0x0111), (0x0113, 0x0113), (0x011B, 0x011B),
+    (0x0126, 0x0127), (0x012B, 0x012B), (0x0131, 0x0133), (0x0138, 0x0138),
+    (0x013F, 0x0142), (0x0144, 0x0144), (0x0148, 0x014B), (0x014D, 0x014D),
+    (0x0152, 0x0153), (0x0166, 0x0167), (0x016B, 0x016B), (0x01CE, 0x01CE),
+    (0x01D0, 0x01D0), (0x01D2, 0x01D2), (0x01D4, 0x01D4), (0x01D6, 0x01D6),
+    (0x01D8, 0x01D8), (0x01DA, 0x01DA), (0x01DC, 0x01DC), (0x0251, 0x0251),
+    (0x0261, 0x0261), (0x02C4, 0x02C4), (0x02C7, 0x02C7), (0x02C9, 0x02CB),
+    (0x02CD, 0x02CD), (0x02D0, 0x02D0), (0x02D8, 0x02DB), (0x02DD, 0x02DD),
+    (0x02DF, 0x02DF), (0x0391, 0x03A1), (0x03A3, 0x03A9), (0x03B1, 0x03C1),
+    (0x03C3, 0x03C9), (0x0401, 0x0401), (0x0410, 0x044F), (0x0451, 0x0451),
+    (0x2010, 0x2010), (0x2013, 0x2016), (0x2018, 0x2019), (0x201C, 0x201D),
+    (0x2020, 0x2022), (0x2024, 0x2027), (0x2030, 0x2030), (0x2032, 0x2033),
+    (0x2035, 0x2035), (0x203B, 0x203B), (0x203E, 0x203E), (0x2074, 0x2074),
+    (0x207F, 0x207F), (0x2081, 0x2084), (0x20AC, 0x20AC), (0x2103, 0x2103),
+    (0x2105, 0x2105), (0x2109, 0x2109), (0x2113, 0x2113), (0x2116, 0x2116),
+    (0x2121, 0x2122), (0x2126, 0x2126), (0x212B, 0x212B), (0x2153, 0x2154),
+    (0x215B, 0x215E), (0x2160, 0x216B), (0x2170, 0x2179), (0x2189, 0x2189),
+    (0x2190, 0x2199), (0x21B8, 0x21B9), (0x21D2, 0x21D2), (0x21D4, 0x21D4),
+    (0x21E7, 0x21E7), (0x2200, 0x2200), (0x2202, 0x2203), (0x2207, 0x2208),
+    (0x220B, 0x220B), (0x220F, 0x220F), (0x2211, 0x2211), (0x2215, 0x2215),
+    (0x221A, 0x221A), (0x221D, 0x2220), (0x2223, 0x2223), (0x2225, 0x2225),
+    (0x2227, 0x222C), (0x222E, 0x222E), (0x2234, 0x2237), (0x223C, 0x223D),
+    (0x2248, 0x2248), (0x224C, 0x224C), (0x2252, 0x2252), (0x2260, 0x2261),
+    (0x2264, 0x2267), (0x226A, 0x226B), (0x226E, 0x226F), (0x2282, 0x2283),
+    (0x2286, 0x2287), (0x2295, 0x2295), (0x2299, 0x2299), (0x22A5, 0x22A5),
+    (0x22BF, 0x22BF), (0x2312, 0x2312), (0x2460, 0x24E9), (0x24EB, 0x254B),
+    (0x2550, 0x2573), (0x2580, 0x258F), (0x2592, 0x2595), (0x25A0, 0x25A1),
+    (0x25A3, 0x25A9), (0x25B2, 0x25B3), (0x25B6, 0x25B7), (0x25BC, 0x25BD),
+    (0x25C0, 0x25C1), (0x25C6, 0x25C8), (0x25CB, 0x25CB), (0x25CE, 0x25D1),
+    (0x25E2, 0x25E5), (0x25EF, 0x25EF), (0x2605, 0x2606), (0x2609, 0x2609),
+    (0x260E, 0x260F), (0x261C, 0x261C), (0x261E, 0x261E), (0x2640, 0x2640),
+    (0x2642, 0x2642), (0x2660, 0x2661), (0x2663, 0x2665), (0x2667, 0x266A),
+    (0x266C, 0x266D), (0x266F, 0x266F), (0x269E, 0x269F), (0x26BF, 0x26BF),
+    (0x26C6, 0x26CD), (0x26CF, 0x26D3), (0x26D5, 0x26E1), (0x26E3, 0x26E3),
+    (0x26E8, 0x26EB), (0x26F4, 0x26F4), (0x26F6, 0x26F9), (0x26FB, 0x26FC),
+    (0x26FE, 0x26FF), (0x273D, 0x273D), (0x2776, 0x277F), (0x2B56, 0x2B59),
+    (0x3248, 0x324F), (0xE000, 0xF8FF), (0xFE00, 0xFE0F), (0xFFFD, 0xFFFD),
+    (0x1F100, 0x1F10A), (0x1F110, 0x1F12D), (0x1F130, 0x1F169),
+    (0x1F170, 0x1F19A),
+)
+
 #: Emoji 宽符号区间（终端以 2 列渲染）。
 #: ⚠ 不含 ✔✎⚙✕ 等文本呈现符号（宽度 1）——误计为 2 会导致表格/布局错位。
 #: Regional Indicator（RI，0x1F1E6-0x1F1FF，国旗字母）排除在外：单 RI 计 1、
@@ -162,6 +218,145 @@ CJK_FLAT: list[int] = _build_flat_ranges(CJK_RANGES)
 FULLWIDTH_FLAT: list[int] = _build_flat_ranges(FULLWIDTH_RANGES)
 EMOJI_WIDE_FLAT: list[int] = _build_flat_ranges(EMOJI_WIDE_RANGES)
 ZERO_WIDTH_FLAT: list[int] = _build_flat_ranges(ZERO_WIDTH_RANGES)
+AMBIGUOUS_FLAT: list[int] = _build_flat_ranges(AMBIGUOUS_RANGES)
+
+#: East Asian Ambiguous 字符的显示宽度（1 或 2）。
+#: ★ 2026-11-30（ui 渲染审查修复）：默认 1（与多数终端/Cygwin wcwidth 一致，
+#: 保持既有行为）；终端确认按 2 列渲染时经 ``set_ambiguous_width(2)`` 或
+#: ``configure_width_policy("2"/"auto")`` 开启。模块级单值：宽度语义必须
+#: 全进程一致（布局/绘制/光标/截断共用），故不做 per-call 参数。
+_ambiguous_width: int = 1
+
+#: VS16（U+FE0F）是否把 emoji 基字符提升为 2 列。
+#: ★ 2026-11-30（ui 渲染审查修复）：``❤️`` / ``⚠️`` 等「文本基字符 + VS16」
+#:   在部分终端按 emoji 呈现（2 列），而 jquast/wcwidth（Termux）按 1 列。
+#:   默认 False（保持既有 1 列口径，见 ``cluster_width`` 历史注释）；终端
+#:   确认按 2 列渲染时经 ``set_vs16_wide(True)`` / RC ``tui_vs16_wide`` 开启。
+_vs16_wide: bool = False
+
+
+def _in_ambiguous(cp: int) -> bool:
+    """码点是否落在 East Asian Ambiguous 区间。"""
+    return _in_ranges_bisect(cp, AMBIGUOUS_FLAT)
+
+
+def _clear_width_cache() -> None:
+    """清空单字符宽度缓存（宽度策略切换后必须失效）。"""
+    _CHAR_WIDTH_CACHE.clear()
+
+
+def set_ambiguous_width(width: int) -> None:
+    """设置 East Asian Ambiguous 字符宽度（1 或 2）。
+
+    Args:
+        width: 1（默认，多数终端）/ 2（CJK locale 或终端把 ambiguous 视为宽）。
+            非法值回退 1（不抛异常——配置错误不应中断渲染）。
+
+    ★ 缓存：切换后清空 ``_CHAR_WIDTH_CACHE``（旧宽度不可复用）。
+    """
+    global _ambiguous_width
+    try:
+        value = int(width)
+    except (TypeError, ValueError, OverflowError):
+        value = 1
+    if value not in (1, 2):
+        value = 1
+    if value == _ambiguous_width:
+        return
+    _ambiguous_width = value
+    _clear_width_cache()
+
+
+def get_ambiguous_width() -> int:
+    """当前 East Asian Ambiguous 宽度策略（1/2）。"""
+    return _ambiguous_width
+
+
+def set_vs16_wide(enabled: bool) -> None:
+    """设置 VS16（U+FE0F）emoji 呈现是否按 2 列计算。
+
+    Args:
+        enabled: True = ``❤️``/``⚠️`` 等基字符 + VS16 按 2 列；False（默认）
+            = 按基字符宽度（1 列，与 jquast/wcwidth 一致）。
+
+    ★ 切换后清空单字符宽度缓存（簇路径不缓存，但保持一致）。
+    """
+    global _vs16_wide
+    value = bool(enabled)
+    if value == _vs16_wide:
+        return
+    _vs16_wide = value
+    _clear_width_cache()
+
+
+def get_vs16_wide() -> bool:
+    """当前 VS16 宽度策略。"""
+    return _vs16_wide
+
+
+def detect_ambiguous_width() -> int:
+    """按运行终端/平台的 wcwidth 语义探测 Ambiguous 宽度（1 或 2）。
+
+    仅在 ``configure_width_policy("auto")`` 或显式探测时使用。探测方式：
+    POSIX/Cygwin 下调用 libc ``wcwidth`` 对代表性 ambiguous 字符测宽
+    （``·``/``◇``/``█``）——全部返回 2 才判定为 2；libc 不可用（原生
+    Windows）或任一返回非 2 时回退 1（安全侧：与既有行为一致）。
+
+    ★ 注意：终端自身的宽度表不一定等于 libc wcwidth（mintty 有独立设置与
+      可配置项）。自动探测是「最佳猜测」，配置 ``tui_ambiguous_width``
+      可显式覆盖。
+    """
+    import ctypes
+    import sys
+
+    if not sys.platform.startswith(("linux", "cygwin", "msys", "darwin")):
+        return 1
+    try:
+        libc = ctypes.CDLL(None)
+        wcwidth = libc.wcwidth
+        wcwidth.argtypes = [ctypes.c_wchar]
+        wcwidth.restype = ctypes.c_int
+    except Exception:
+        return 1
+    samples = ("\u00b7", "\u25c7", "\u2588")  # · ◇ █
+    try:
+        widths = [int(wcwidth(ch)) for ch in samples]
+    except Exception:
+        return 1
+    return 2 if widths and all(w == 2 for w in widths) else 1
+
+
+def configure_width_policy(
+    ambiguous: "int | str" = "auto",
+    vs16: "bool | None" = None,
+) -> int:
+    """按配置值设置字符宽度策略，返回生效的 Ambiguous 宽度（1/2）。
+
+    Args:
+        ambiguous: ``"auto"``（按 libc wcwidth 探测）/ ``"1"`` / ``"2"`` /
+            整数 1/2。非法值按 ``"auto"`` 处理（配置错误不中断渲染）。
+        vs16: True/False 设置 VS16 emoji 呈现宽度；None 不修改。
+
+    Returns:
+        生效的 Ambiguous 宽度（1 或 2）。
+    """
+    if isinstance(ambiguous, str):
+        raw = ambiguous.strip().lower()
+        if raw in ("1", "narrow", "off", "false"):
+            value = 1
+        elif raw in ("2", "wide", "on", "true"):
+            value = 2
+        else:
+            value = detect_ambiguous_width()
+    else:
+        try:
+            value = detect_ambiguous_width() if ambiguous is None else int(ambiguous)
+        except (TypeError, ValueError, OverflowError):
+            value = detect_ambiguous_width()
+    set_ambiguous_width(value)
+    if vs16 is not None:
+        set_vs16_wide(bool(vs16))
+    return get_ambiguous_width()
 
 #: ASCII 可打印连续段正则（``string_width`` 多字符路径快速跳过——C 实现
 #: 扫描比逐字符 Python ``ord()`` + 比较快 ~2x；混合文本热路径收益明显）。
@@ -237,6 +432,10 @@ def codepoint_width(cp: int) -> int:
         return 2
     if _in_ranges_bisect(cp, ZERO_WIDTH_FLAT):
         return 0
+    # ★ 2026-11-30（ui 渲染审查修复）：East Asian Ambiguous 宽度策略——
+    #   零宽判定之后（组合标记/VS 恒 0），策略=2 时按宽字符计。
+    if _ambiguous_width == 2 and _in_ambiguous(cp):
+        return 2
     return 1
 
 
@@ -398,8 +597,10 @@ def needs_grapheme_clusters(text: str) -> bool:
     供换行/截断/绘制等布局路径选择「逐字符」快路径或「字形簇」原子路径：
     ZWJ 序列、keycap、肤色修饰符、标签序列必须原子处理；不满足时逐字符
     宽度求和与字形簇宽度一致（组合标记宽 0、国旗 RI 单字符宽 1 成对宽 2）。
+    ★ 2026-11-30：VS16 策略开启时，含 U+FE0F 的文本同样按簇处理（emoji
+    呈现宽度由 ``cluster_width`` 决定）。
     """
-    return _has_grapheme_special(text)
+    return _has_grapheme_special(text) or (_vs16_wide and "\ufe0f" in text)
 
 
 def grapheme_spans(text: str):
@@ -446,6 +647,10 @@ def cluster_width(cluster: str) -> int:
         return 2
     if any(0x1F1E6 <= cp <= 0x1F1FF for cp in cps):
         return 2
+    # ★ 2026-11-30（ui 渲染审查修复）：VS16 emoji 呈现——基字符为 emoji 基
+    #   字符且文本含 VS16 时，部分终端渲染为 2 列（策略开关，默认关闭）。
+    if _vs16_wide and 0xFE0F in cps and _is_emoji_base_cp(cps[0]):
+        return 2
     first = char_width(cluster[0])
     if first:
         return first
@@ -482,9 +687,10 @@ def string_width(text: str) -> int:
         # C 实现单趟扫描（比逐字符 Python 循环快数倍）——纯 ASCII 可打印
         # 文本宽度 == 字符数（无 ANSI/控制/零宽/宽字符）。
         return len(text)
-    if _has_grapheme_special(text):
-        # ZWJ / 肤色 / keycap / 标签序列：按字形簇测宽（终端把组合 emoji
-        # 渲染为一个字形；逐码点求和会高估 2~8 倍，导致布局错位/提前换行）。
+    if needs_grapheme_clusters(text):
+        # ZWJ / 肤色 / keycap / 标签序列 / （策略开启时）VS16：按字形簇测宽
+        # （终端把组合 emoji 渲染为一个字形；逐码点求和会高估 2~8 倍，导致
+        # 布局错位/提前换行）。
         # 含 ANSI 时按转义序列切段，各段独立按簇测宽（修复前整串回退逐
         # 字符路径 → 组合 emoji 被高估，如 ``\x1b[31m👨‍👩‍👧\x1b[0m`` 计 6 列）。
         if "\x1b" not in text:
@@ -630,10 +836,12 @@ __all__ = [
     "ZERO_WIDTH_RANGES",
     "FULLWIDTH_RANGES",
     "EMOJI_WIDE_RANGES",
+    "AMBIGUOUS_RANGES",
     "CJK_FLAT",
     "FULLWIDTH_FLAT",
     "EMOJI_WIDE_FLAT",
     "ZERO_WIDTH_FLAT",
+    "AMBIGUOUS_FLAT",
     "_build_flat_ranges",
     "_in_ranges_bisect",
     "_ASCII_RUN_RE",
@@ -647,4 +855,10 @@ __all__ = [
     "cluster_width",
     "zero_width_codepoints",
     "expand_tabs",
+    "set_ambiguous_width",
+    "get_ambiguous_width",
+    "detect_ambiguous_width",
+    "configure_width_policy",
+    "set_vs16_wide",
+    "get_vs16_wide",
 ]

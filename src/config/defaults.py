@@ -545,6 +545,40 @@ CONFIG_KEYS = {
         "default": True,
         "cacheable": True,
     },
+    # ★ 2026-11-30（ui 渲染审查修复）：底栏固定区局部滚动（DECSTBM）开关。
+    #   默认 False：增长/缩短走**整屏滚动**，滚出屏幕的历史进入终端
+    #   scrollback（可回滚查看）；True：启用固定底栏局部滚动优化，代价是
+    #   部分终端下滚动区内的滚出内容不进入 scrollback（历史不可回看）。
+    "TUI_FIXED_BOTTOM_ROWS": {
+        "rc_path": ("tui_fixed_bottom_rows",),
+        "type": bool,
+        "default": False,
+        "cacheable": True,
+    },
+    # 空闲帧复用的最长时长（秒）——静态界面超过该时长强制重建一帧，
+    # 防止读取外部状态但未置脏的组件永久冻结（默认 2s，与系统统计刷新一致）。
+    "TUI_IDLE_REBUILD_INTERVAL": {
+        "rc_path": ("tui_idle_rebuild_interval",),
+        "type": float,
+        "default": 2.0,
+        "cacheable": True,
+    },
+    # East Asian Ambiguous 字符宽度策略："auto"（按 libc wcwidth 探测）/ "1" / "2"。
+    # 默认 auto：探测到终端语义为宽（2 列）时启用，否则保持 1 列（既有行为）。
+    "TUI_AMBIGUOUS_WIDTH": {
+        "rc_path": ("tui_ambiguous_width",),
+        "type": str,
+        "default": "auto",
+        "cacheable": True,
+    },
+    # VS16（U+FE0F）emoji 呈现宽度：True 时 ``❤️``/``⚠️`` 等按 2 列计算。
+    # 默认 False（与 jquast/wcwidth / Termux 口径一致，保持既有行为）。
+    "TUI_VS16_WIDE": {
+        "rc_path": ("tui_vs16_wide",),
+        "type": bool,
+        "default": False,
+        "cacheable": True,
+    },
     # ---- HTTP 性能配置（嵌套路径） ----
     "HTTP_CONNECT_TIMEOUT": {
         "rc_path": ("performance", "http_client", "connect_timeout"),

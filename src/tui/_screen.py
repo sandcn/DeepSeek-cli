@@ -71,6 +71,13 @@ _logger = logging.getLogger(__name__)
 # 终端尺寸查询
 # ═══════════════════════════════════════════════════════════
 
+#: 最近一次终端尺寸查询是否走了兜底（80×24）。
+#: ★ 2026-11-30（ui 渲染审查修复）：兜底尺寸与真实终端不一致时，整屏布局/
+#:   截断都会按 80×24 计算（用户看到错位/截断且无提示）。记录来源供 UI 层
+#:   输出一次性可见警告/日志，便于定位「无 TTY / ioctl 不可用」环境。
+_last_size_fallback: bool = False
+
+
 def _get_terminal_size() -> tuple[int, int]:
     """获取终端尺寸 (宽度, 高度)。
 
@@ -85,6 +92,7 @@ def _get_terminal_size() -> tuple[int, int]:
     Returns:
         (cols, rows) 终端宽度和高度。
     """
+    global _last_size_fallback
     # ★ P3-2（review 方向）：把 ioctl/TIOCGWINSZ 先取出为局部引用——
     #   ``fcntl``/``termios`` 是 POSIX 专有模块，纯 Windows 上导入失败置 None；
     #   取引用后下方仅需判一次 None（同时让静态检查明确非 None 收窄）。
@@ -108,6 +116,7 @@ def _get_terminal_size() -> tuple[int, int]:
                 buf = fcntl_ioctl(fd, tiocgwinsz, struct.pack("HHHH", 0, 0, 0, 0))
                 rows, cols, _, _ = struct.unpack("HHHH", buf)
                 if rows > 0 and cols > 0:
+                    _last_size_fallback = False
                     return (cols, rows)
             except (OSError, struct.error):
                 continue
@@ -116,11 +125,13 @@ def _get_terminal_size() -> tuple[int, int]:
     try:
         ts = os.get_terminal_size()
         if ts.columns > 0 and ts.lines > 0:
+            _last_size_fallback = False
             return (ts.columns, ts.lines)
     except (OSError, ValueError):
         _logger.debug("os.get_terminal_size 失败，回退 (80, 24)", exc_info=True)
 
     # 最终兜底
+    _last_size_fallback = True
     return (80, 24)
 
 
@@ -658,6 +669,10 @@ class TerminalWidthCache:
         #   交错更新读到宽/高来自不同 ioctl 的组合（渲染线程与 SIGWINCH
         #   处理线程并发查询）。
         self._lock = threading.Lock()
+        # ★ 2026-11-30（ui 渲染审查修复）：最近一次探测是否走 80×24 兜底
+        #   （供会话首帧输出一次性可见警告：无 TTY/ioctl 不可用时布局宽度
+        #   与真实终端不一致，用户需要知道原因）。
+        self._using_fallback: bool = False
         self._fetch()
 
     def set_dimensions(
@@ -683,6 +698,8 @@ class TerminalWidthCache:
             if height is not None:
                 self._height = max(0, int(height))
             self._override = True
+            # 显式尺寸不是兜底（调用方明确指定，语义与真实探测等价）。
+            self._using_fallback = False
             now = time.monotonic()
             self._last_width_fetch = now
             self._last_height_fetch = now
@@ -714,6 +731,8 @@ class TerminalWidthCache:
                 w, h = _get_terminal_size()
             except Exception:
                 w, h = 80, 24
+            # ★ 2026-11-30：记录本次尺寸来源（兜底时 UI 层可给出可见提示）。
+            self._using_fallback = bool(_last_size_fallback)
             self._width = w
             self._height = h
             now = time.monotonic()
@@ -723,6 +742,11 @@ class TerminalWidthCache:
     def _is_expired(self, last_fetch: float) -> bool:
         """检查缓存是否过期（超过 TTL）。"""
         return (time.monotonic() - last_fetch) > self._ttl
+
+    @property
+    def using_fallback(self) -> bool:
+        """最近一次尺寸探测是否走 80×24 兜底（无 TTY / ioctl 不可用）。"""
+        return bool(getattr(self, "_using_fallback", False))
 
     def get_width(self) -> int:
         """获取终端宽度（TTL 缓存）。

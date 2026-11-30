@@ -88,24 +88,46 @@ L0  src/_text_width、src/_ansi_text、src/_compat
 - 视图注册表的点分引用只允许指向可 import 的模块属性（元测试守护）；
 - 覆盖率门槛随测试补齐分阶段上调（见 `pyproject.toml` 注释）。
 
-## 7. 多会话契约（2026-10-24）
+## 7. 多会话契约（2026-11-30 更新）
 
-**当前状态：hooks + 表现层数据表按会话隔离；应用侧活跃 consumer 仍是单例。**
+**当前状态：单会话强制。** 表现层数据表、应用侧活跃 consumer、终端写入
+仍为进程级单例，两个 InkSession 并存会互相清屏、光标/输入路由串台。因此
+`InkSession.start()` 在检测到另一个活跃会话时**显式抛出 `RuntimeError`**
+（构造但未 start 的会话、独立 `render()` 会话不受影响）；修复前只记录
+warning，静默并存会破坏界面。
 
 - 已隔离：`HookContext`（每个 `Reconciler` 一个）——hooks 状态、focus、
   animation、window size、输入 router 回调；
 - 已隔离（2026-10-24）：`ink._data` 表现层数据表——`InkSession(data_provider=...)`
-  写入 `HookContext.data_provider`，`_data` 读取时**会话级优先**，未挂载会话
-  回退 `set_data_provider` 的模块级默认；
-- 仍未隔离：`src/tui/state/consumer_registry` 的「当前活跃 consumer」
-  （引用计数支持多实例注册，但 `get_active_chat_ui()` 仍返回单一活跃实例）、
-  `TuiConfig`。
-- `InkSession.__init__` 检测到另一个活跃会话时记录 warning（不阻断，诊断用）。
+  写入 `HookContext.data_provider`，`_data` 读取时**会话级优先**；
+- 未隔离（契约限制）：`src/tui/state/consumer_registry` 的「当前活跃
+  consumer」、`TuiConfig`——因此禁止并存。
 
 新增会话级状态时：**必须挂到 `HookContext` 或 `InkSession`**，不得新增模块级
-可变全局；否则请先补齐契约再宣称多会话。测试：
-`tests/tui/ink/test_hooks_fastpath.py`（上下文切换）、
-`tests/tui/ink/test_private_import_baseline.py`（跨层导入）。
+可变全局。测试：`tests/tui/ink/test_hooks_fastpath.py`（上下文切换）、
+`tests/tui/ink/test_private_import_baseline.py`（跨层导入）、
+`tests/tui/ink/test_session_guards.py`（单会话强制）。
+
+## 7.1 渲染正确性与终端契约（2026-11-30）
+
+- **整屏滚动为默认**：增长/缩短走整屏滚动，滚出屏幕的历史进入终端
+  scrollback（可回滚查看）。固定底栏局部滚动（DECSTBM）是可选优化
+  （RC `tui_fixed_bottom_rows=true`）——部分终端下滚动区内滚出的行不进入
+  scrollback，历史不可回看（`InkRenderer._scroll_grow_reserved` /
+  `_insert_shrink_reserved`）。
+- **尺寸变化只重绘可见视口**：宽度/高度变化均 `reset(viewport_only=True)`
+  ——清屏后只写文档末 `height` 行，不把整篇历史重复写进 scrollback。
+- **空帧后首帧全量底部锚定**：`full_clear` / `reset(full=False)` 后首帧走
+  全量写入（底部对齐），不再走增量平移快路径（修复 Ctrl+L 后底栏悬空）。
+- **字符宽度策略**：`tui_ambiguous_width`（`auto`/`1`/`2`）——East Asian
+  Ambiguous 字符在部分终端按 2 列渲染；`auto` 按 libc `wcwidth` 探测，
+  探测不到时保持 1 列（既有行为）。`tui_vs16_wide`（默认 `false`）——
+  `❤️`/`⚠️` 等「基字符 + VS16」在部分终端按 2 列渲染；默认保持 1 列
+  （与 jquast/wcwidth / Termux 口径一致）。
+- **终端尺寸兜底可观测**：无 TTY / ioctl 不可用时按 80×24 布局，并在首帧
+  向 stderr 输出一次性警告（此前完全静默）。
+- **写终端互斥**：渲染器所有写终端段与 `OutputConsumer` 直写共用
+  `render_lock`（`write_lock` 注入），防外来行插入帧序列中间。
 
 ## 8. 帧指标与性能回归（2026-10-24）
 
@@ -128,7 +150,15 @@ L0  src/_text_width、src/_ansi_text、src/_compat
 | `border` / `borderStyle` | 支持 | `_paint_border.py` |
 | `position="absolute"` | 支持 | 第二遍布局 `_layout_absolute.py` |
 | `aspectRatio` | 支持 | `_apply_aspect_ratio` |
-| `flexWrap` / `alignContent` / `order` / `flexBasis` | **未实现** | 使用会按普通 flex 处理（无换行/排序语义） |
+| `flexWrap` | 支持 | row（`_measure_wrap_row_gen`）/ column（`_measure_wrap_column_gen`）；`wrap-reverse` 支持 |
+| `alignContent` | 支持 | wrap 行/列分布（flex-start/end/center/space-*/stretch） |
+| `flexBasis` | 支持 | 主轴初始尺寸（row 宽 / column 高） |
+| `order` | 支持 | 普通流子节点稳定排序（2026-11-30 补齐） |
+
+已知简化（终端文本布局，不影响正确性）：row wrap 行内 `alignItems` 顶对齐
+（不做逐行交叉轴偏移）；column wrap 默认 `alignItems="stretch"` 不拉伸
+（按内容自然宽）——需要填满列宽时显式 `width`；row wrap 行内
+`justifyContent` 不适用（每行独立）。
 
 新增布局特性时：在 `_layout_measure` 的测量契约（`_measure_cache` 键）与
 paint 契约（`Line` 宽度）之间必须同时对齐，并补 golden-frame 测试。

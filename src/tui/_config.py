@@ -145,6 +145,32 @@ class TuiConfig(ConfigBase):
     # 点击交互）。可通过 RC 键 ``tui_mouse`` 关闭。
     mouse: bool = True
 
+    # ── 底栏固定区（DECSTBM 局部滚动）────────────────────────────────
+    # ★ 2026-11-30（ui 渲染审查修复）：默认 False——增长/缩短走整屏滚动，
+    #   滚出屏幕的内容进入终端 scrollback（用户可回滚查看历史）。True 时
+    #   启用「固定底栏局部滚动」优化（状态栏/输入区不随内容滚动），但部分
+    #   终端的滚动区滚出不进入 scrollback（历史不可回看），且依赖终端
+    #   DECSTBM 完整性。可通过 RC 键 ``tui_fixed_bottom_rows`` 开启。
+    fixed_bottom_rows: bool = False
+
+    # ── 空闲帧复用兜底 ───────────────────────────────────────────────
+    # ★ 2026-11-30（ui 渲染审查修复）：静态界面最多连续复用该时长（秒），
+    #   到期强制重建一帧——读取外部可变状态但未置脏的组件（插件/第三方）
+    #   最多冻结该时长，不会永久停留在旧内容。<=0 表示不设兜底（沿用旧的
+    #   无限复用语义，仅供测试/排障）。
+    idle_rebuild_interval: float = 2.0
+
+    # ── 字符宽度策略 ─────────────────────────────────────────────────
+    # East Asian Ambiguous 宽度："auto"（按 libc wcwidth 探测）/ "1" / "2"。
+    # ★ 2026-11-30：终端把 ambiguous 字符按 2 列渲染时，宽度低估会让
+    #   「恰好填满宽度」的行超宽 wrap（渲染器行号错位）。auto 仅在探测到
+    #   宽语义时启用（默认行为不变）。
+    ambiguous_width: str = "auto"
+
+    # VS16（U+FE0F）emoji 呈现宽度：True 时 ``❤️``/``⚠️`` 等按 2 列计算。
+    # 默认 False（与 jquast/wcwidth / Termux 口径一致）。
+    vs16_wide: bool = False
+
     def __post_init__(self) -> None:
         """校验渲染帧率配置（2026-10-23 支持显式配置）。
 
@@ -175,3 +201,22 @@ class TuiConfig(ConfigBase):
             idle_interval = 0.1
         if idle_interval != self.idle_render_interval:
             object.__setattr__(self, "idle_render_interval", idle_interval)
+        # ★ 2026-11-30（ui 渲染审查修复）：空闲复用兜底时长类型归一化——
+        #   非数字回退 2.0；负数/0 保留（调用方语义：<=0 不设兜底）。
+        try:
+            rebuild_interval = float(self.idle_rebuild_interval)
+        except (TypeError, ValueError, OverflowError):
+            rebuild_interval = 2.0
+        if not _math.isfinite(rebuild_interval):
+            rebuild_interval = 2.0
+        if rebuild_interval != self.idle_rebuild_interval:
+            object.__setattr__(self, "idle_rebuild_interval", rebuild_interval)
+        # Ambiguous 宽度策略规范化（非法值回退 auto，不中断启动）。
+        try:
+            amb = str(self.ambiguous_width).strip().lower()
+        except Exception:
+            amb = "auto"
+        if amb not in ("auto", "1", "2", "narrow", "wide", "on", "off", "true", "false"):
+            amb = "auto"
+        if amb != self.ambiguous_width:
+            object.__setattr__(self, "ambiguous_width", amb)

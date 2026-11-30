@@ -213,7 +213,7 @@ def _make_session(windows=None, *, width: int = 80, height: int = 24,
         apply_cmd=apply_cmd,
         build_tree=build_app_element,
         width_cache=cache,
-        config=TuiConfig.defaults(),
+        config=TuiConfig.defaults().with_overrides(fixed_bottom_rows=True),
         stream=stream,
     )
     screen = pyte.Screen(width, height)

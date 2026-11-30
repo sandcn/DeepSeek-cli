@@ -1,6 +1,6 @@
 """InkRenderer — 非全屏（随内容流动）帧差异渲染器。
 
-核心算法（Ink 默认模型，非 DECSTBM）：
+核心算法（Ink 默认模型；默认整屏滚动，不用 DECSTBM）：
   1. 渲染组件树 → 全量 Frame（行列表，每行 = StyledRun 序列）。
   2. 行级 diff：收集 prev 与 new 的**差异区间**（[start, end) 行号，
      连续差异行合并；身份短路——同 Line 对象恒相等）。
@@ -41,13 +41,18 @@ PERF-4 / 增量细化：
     而增量路径此时正是「写必须显示的新增行」，重写量本就与输出量同阶，
     清屏全量只会更慢、更闪。
 
-不切换备用屏幕、不用 DECSTBM——内容自然流入 scrollback。
+不切换备用屏幕；**默认不使用 DECSTBM**——内容自然流入 scrollback。固定
+底栏局部滚动（DECSTBM）是可选优化（RC ``tui_fixed_bottom_rows=true``，
+见 ``_scroll_grow_reserved`` / ``_insert_shrink_reserved``）：滚动区小于
+整屏时部分终端不把滚出区域的行写入 scrollback（历史不可回看），因此默认
+关闭、以整屏滚动为准。
 
-**非 resize 均增量（需求）**：全量写入（``_write_full``）**仅**出现在首帧
-（``_prev is None``，无前一帧可 diff）、``reset(full=True)``（**宽度**变化
-resize 后 ``_render_frame`` 消费 ``_resize_pending`` 置位）与
-``reset(viewport_only=True)``（终端**行数单独变化**、宽度不变——只重绘可见
-视口，即文档末 ``height`` 行，不重写整篇历史，见 ``_write_full``）；
+**非 resize 均增量（需求）**：全量写入（``_write_full``）**仅**出现在：
+  - 首帧（``_prev is None``，无前一帧可 diff）；
+  - **空帧后的首帧**（``_prev.height == 0``——``full_clear`` /
+    ``reset(full=False)`` 软重置后，必须重新执行底部锚定，不能走平移快路径）；
+  - ``reset(viewport_only=True)``（宽度/高度变化 resize 后——只重绘可见
+    视口，即文档末 ``height`` 行，不重写整篇历史，见 ``_write_full``）。
 **其余所有帧一律走行级 diff 增量路径**——包括 Ctrl+L 清屏后、suspend/resume
 （交互工具独占终端）后、文档高于屏幕的缩短/增长/等高
 （``_rewrite_drifted``/``_grow_drifted`` 物理映射）与缩短/增长/等高**进入屏幕内**
@@ -56,8 +61,9 @@ resize 后 ``_render_frame`` 消费 ``_resize_pending`` 置位）与
   1. ``_LARGE_REWRITE_WARN_ROWS`` 超限**只记限频告警**（见上），渲染仍走
      增量路径——不清屏、不整篇重写（清屏全量反而放大闪烁与 scrollback 冗余）；
   2. ``reset(full=False)`` / ``suspend()`` / ``full_clear()`` 使用空帧作为 prev
-     （Frame([]), height=0）——与空帧 diff 等价于逐行写入但不触发 clear_screen，
-     保持增量路径一致性；
+     （Frame([]), height=0）——渲染器把「空帧」视同「未渲染」：下一帧全量
+     写入并重新执行底部锚定（2026-11-30 修复前走平移快路径，文档从屏幕顶部
+     开始、底栏悬空）；``suspend()`` 本身**保留**真实 prev/布账，不置空帧。
   3. 终端无 delete-line/DECSTBM 语义，缩短后物理缓冲长度保持（清行不删行）——
      渲染器用 ``_buf_h``（物理缓冲行数）精确跟踪漂移：物理行 q 显示新文档行
      q-drift（drift = _buf_h - new_h），自底向上重写可见区变化行 + 清残留
@@ -80,6 +86,7 @@ import io
 import logging
 import sys
 import time
+from contextlib import nullcontext
 from typing import cast
 
 from .ansi import (
@@ -158,9 +165,16 @@ class InkRenderer(_RendererContentMixin):
             （测试用），保持文档坐标行为不变。
     """
 
-    def __init__(self, stream=None, line_callback=None, height=None):
+    def __init__(self, stream=None, line_callback=None, height=None, *, write_lock=None):
         self._stream = stream if stream is not None else sys.__stdout__
         self._line_callback = line_callback
+        # ★ 2026-11-30（ui 渲染审查修复）：终端写入锁（与外部输出消费者
+        #   共用同一把 render_lock）——OutputConsumer 直写 stdout 与渲染帧
+        #   写终端此前不互斥，帧写序列可能被外来行插入（撕裂/错位）。注入
+        #   ``_try_acquire_output_lock``（timeout 降级语义）后，所有写终端
+        #   段（帧写入/光标/清屏/错误行）经同一锁互斥。None = 独立使用
+        #   （测试/无并发场景）不加锁，保持既有行为。
+        self._write_lock = write_lock
         self._prev: Frame | None = None
         # 当前光标行（1-based；height=0 时=文档坐标，height>0 时=屏幕坐标已钳制）
         self._cursor_row: int = 0
@@ -357,6 +371,8 @@ class InkRenderer(_RendererContentMixin):
         self._height = int(height) if height else 0
         if self._height > 0:
             self._cursor_row = max(1, min(self._cursor_row, self._height))
+        # ★ 2026-11-30（ui 渲染审查修复）：坐标系变化——失效光标目标缓存。
+        self._placed_cursor = None
 
     def set_width(self, width: int) -> None:
         """设置终端屏幕宽度（resize 时更新）。
@@ -369,6 +385,9 @@ class InkRenderer(_RendererContentMixin):
         （测试用文档坐标模式零回归）。
         """
         self._width = int(width) if width else 0
+        # ★ 2026-11-30（ui 渲染审查修复）：列上限/坐标语义变化——失效光标
+        #   目标缓存（否则 resize 后目标与旧缓存相同会跳过真实定位）。
+        self._placed_cursor = None
 
     def set_bottom_reserved(self, rows: int) -> None:
         """设置文档末尾**固定区**行数（增长/缩短时局部滚动/插入的保留区）。
@@ -509,6 +528,23 @@ class InkRenderer(_RendererContentMixin):
             return self._height
         return row + 1
 
+    def _write_ctx(self):
+        """终端写入互斥上下文（未注入锁时为 no-op）。
+
+        ★ 2026-11-30（ui 渲染审查修复）：所有写终端段与 OutputConsumer 的
+        直写共用 ``render_lock``（见 ``src/renderer/locks.py``）——修复前
+        OutputConsumer 持锁写、渲染器不持锁写，两者并发时外来行可能插入帧
+        序列中间（撕裂/错位）。注入的锁工厂为 ``_try_acquire_output_lock``
+        （timeout 降级语义）；签名不兼容时回退无参调用（测试/自定义锁）。
+        """
+        lock = self._write_lock
+        if lock is None:
+            return nullcontext(True)
+        try:
+            return lock(name="ink_renderer.write", timeout=1.0)
+        except TypeError:
+            return lock()
+
     def _flush_frame_buf(self, buf) -> None:
         """把整帧缓冲作为**一次同步输出**写终端（DECSET 2026）。
 
@@ -526,13 +562,14 @@ class InkRenderer(_RendererContentMixin):
         data = buf.getvalue()
         if not data:
             return
-        try:
-            self._stream.write(_SYNC_BEGIN)
-            self._stream.write(data)
-        finally:
-            # 结束序列必须在任何情况下发出（否则支持的终端会一直挂起刷新）。
-            self._stream.write(_SYNC_END)
-            self._stream.flush()
+        with self._write_ctx():
+            try:
+                self._stream.write(_SYNC_BEGIN)
+                self._stream.write(data)
+            finally:
+                # 结束序列必须在任何情况下发出（否则支持的终端会一直挂起刷新）。
+                self._stream.write(_SYNC_END)
+                self._stream.flush()
 
     def _line_needs_clear(self, frame: Frame, idx: int) -> bool:
         """重写该行前是否需要 ``EL`` 清行（满宽行免清）。
@@ -709,8 +746,9 @@ class InkRenderer(_RendererContentMixin):
         if not text:
             return
         try:
-            self._stream.write("\r" + _CLEAR_EOL + text)
-            self._stream.flush()
+            with self._write_ctx():
+                self._stream.write("\r" + _CLEAR_EOL + text)
+                self._stream.flush()
         except (OSError, ValueError):
             _logger.debug("错误提示旁路写入失败", exc_info=True)
 
@@ -771,8 +809,15 @@ class InkRenderer(_RendererContentMixin):
         ``_position_cursor`` 决定是否显示（有输入区才定位并显示）。
         """
         self._assert_renderer_invariants()
-        if self._prev is None:
-            # 首帧 / resize 全量重写：写前隐藏（清屏 + 逐行写入期间光标不可见）
+        # ★ 2026-11-30（ui 渲染审查修复）：**空帧后的首帧**同样走全量写入。
+        #   修复前 ``_prev`` 为空帧（``full_clear`` / ``reset(full=False)`` /
+        #   空文档首帧）时不满足 ``_prev is None``，落入增量「平移快路径」：
+        #   文档从当前光标行（清屏后为第 1 行）逐行追加，**失去底部锚定**
+        #   ——Ctrl+L 后短文档停在屏幕顶部、底栏悬空，随后增长/缩短再切换到
+        #   底部对齐造成整屏跳动。空帧与「未渲染」等价，必须全量重写并由
+        #   ``_write_full`` 统一执行启动/底部锚定。
+        if self._prev is None or self._prev.height == 0:
+            # 首帧 / resize 全量重写 / 空帧后首帧：写前隐藏光标。
             self._hide_cursor_for_write()
             self._write_full(frame)
             self._prev = frame
@@ -2140,8 +2185,9 @@ class InkRenderer(_RendererContentMixin):
             #   末尾空行）——空帧后增长首行原地写（终端光标在行 1）。
             if clear_first:
                 try:
-                    self._stream.write(clear_screen())
-                    self._stream.flush()
+                    with self._write_ctx():
+                        self._stream.write(clear_screen())
+                        self._stream.flush()
                 except (OSError, ValueError):
                     _logger.debug("空帧全量清屏写入异常", exc_info=True)
                 self._start_row = None
@@ -2271,8 +2317,9 @@ class InkRenderer(_RendererContentMixin):
             return
         self._cursor_visible = visible
         try:
-            self._stream.write(cursor_show() if visible else cursor_hide())
-            self._stream.flush()
+            with self._write_ctx():
+                self._stream.write(cursor_show() if visible else cursor_hide())
+                self._stream.flush()
         except (OSError, ValueError):
             # ★ P3（review）：光标序列写失败留痕（不裸吞）——仅记 debug。
             _logger.debug(
@@ -2328,14 +2375,15 @@ class InkRenderer(_RendererContentMixin):
             return
         current_row = self._cursor_row
         n_up = current_row - target
-        if n_up > 0:
-            self._stream.write(cursor_up(n_up))
-        elif n_up < 0:
-            self._stream.write(cursor_down(-n_up))
-        self._stream.write("\r")
-        if col > 1:
-            self._stream.write(cursor_forward(col - 1))
-        self._stream.flush()
+        with self._write_ctx():
+            if n_up > 0:
+                self._stream.write(cursor_up(n_up))
+            elif n_up < 0:
+                self._stream.write(cursor_down(-n_up))
+            self._stream.write("\r")
+            if col > 1:
+                self._stream.write(cursor_forward(col - 1))
+            self._stream.flush()
         self._cursor_row = target
         self._placed_cursor = (target, col)
 
@@ -2370,9 +2418,14 @@ class InkRenderer(_RendererContentMixin):
             rows: 终端行号（1-based；内部钳制 >= 1）。
         """
         target = max(1, int(rows))
-        self._stream.write(cursor_goto(target, 1))
-        self._stream.flush()
+        with self._write_ctx():
+            self._stream.write(cursor_goto(target, 1))
+            self._stream.flush()
         self._cursor_row = max(1, min(target, self._height)) if self._height > 0 else target
+        # ★ 2026-11-30（ui 渲染审查修复）：真实光标被本方法移动——失效
+        #   ``_placed_cursor`` 缓存，否则下次 place_cursor 目标相同时会跳过
+        #   真实定位（光标停在屏幕底部，与记账脱节）。
+        self._placed_cursor = None
 
     def full_clear(self) -> None:
         """全帧清屏（Claude TUI parity 步骤 3.1，Ctrl+L 清屏）。
@@ -2389,14 +2442,18 @@ class InkRenderer(_RendererContentMixin):
         try:
             # ★ 2026-10-23：清屏同时重置滚动区域（局部滚动异常残留时，后续
             #   换行不被残留区域限制；未设置过时无副作用）。
-            self._stream.write(reset_scroll_region())
-            self._stream.write(clear_screen())
-            self._stream.flush()
+            with self._write_ctx():
+                self._stream.write(reset_scroll_region())
+                self._stream.write(clear_screen())
+                self._stream.flush()
         except Exception:
             _logger.debug("full_clear 写入异常", exc_info=True)
         # 软重置：空帧 → 增量 diff（仅 resize 走全量 _write_full）
         self._prev = Frame([])
         self._cursor_row = 1  # clear_screen 后光标在 (1,1)
+        # ★ 2026-11-30（ui 渲染审查修复）：真实光标已被清屏归位——失效
+        #   「上次 place_cursor 目标」缓存，下一次定位必须真实写终端。
+        self._placed_cursor = None
         # ★ 无末尾空行模型（2026-08-15）：软重置后物理缓冲 = 0（无虚拟空行）。
         self._buf_h = 0
         self._top_aligned = True
@@ -2490,15 +2547,20 @@ class InkRenderer(_RendererContentMixin):
 
         Args:
             full: True = 完全重置（``_prev=None``，下次 render 全量写入），
-                  **仅 resize 使用**；下一次全量写入前先清屏（清掉旧帧残留，
-                  见 ``_write_full``）；False = 软重置（``_prev=空帧``，下次
-                  render 走增量 diff），用于 Ctrl+L 等非 resize 场景。
+                  下一次全量写入前先清屏（清掉旧帧残留，见 ``_write_full``）；
+                  ★ 2026-11-30：会话的宽度/高度 resize **不再使用** full=True
+                  （改走 ``viewport_only``，避免整篇历史重复写入 scrollback），
+                  本参数保留给外部/测试的全量重建场景。
+                  False = 软重置（``_prev=空帧``）——下一帧渲染器视同「未渲染」
+                  执行全量写入并重新底部锚定（Ctrl+L 等场景；修复前走平移
+                  快路径导致底栏悬空）。
             viewport_only: True = 完全重置，但下次全量写入**只重绘可见视口**
                    （文档末尾 ``height`` 行，不重写整篇文档）。★ 2026-11-02：
-                   终端**行数变化、宽度不变**时由会话使用——行宽未变、无需按
-                   新宽度重排历史，整篇重写只会把全部历史重复写进 scrollback；
-                   屏幕内容（末 height 行 + 底部锚定）与整篇全量重写等价。
-                   与 ``full=True`` 同时传时以本参数为准（视口重绘）。
+                   终端行数变化时使用；★ 2026-11-30：宽度变化同样使用——
+                   行宽未变的历史行留在 scrollback 即可，整篇重写只会把全部
+                   历史重复写进 scrollback；屏幕内容（末 height 行 + 底部
+                   锚定）与整篇全量重写等价。与 ``full=True`` 同时传时以本
+                   参数为准（视口重绘）。
         """
         if full or viewport_only:
             self._prev = None
@@ -2514,9 +2576,14 @@ class InkRenderer(_RendererContentMixin):
             self._start_anchor_pending = False
             # ★ 2026-10-20：resize 全量重写前清屏（旧帧残留修复）。
             self._clear_before_full = True
-            # ★ 2026-11-02：高度单独变化 → 只重绘可见视口（不整篇重写）；
-            #   宽度变化/清屏消息仍整篇全量重写。
+            # ★ 2026-11-02：高度单独变化 → 只重绘可见视口（不整篇重写）。
+            # ★ 2026-11-30（ui 渲染审查修复）：宽度变化同样只重绘可见视口
+            #   ——修复前宽度变化走整篇全量重写（ED2 + 数千行），把整篇历史
+            #   重复写进 scrollback（旧、新宽度两份副本）且长会话卡顿；行宽
+            #   未变的历史行留在 scrollback，可见区按新宽度重排后重绘即可。
             self._viewport_only_full = bool(viewport_only)
+            # ★ 2026-11-30：坐标系/光标基准重置——失效光标目标缓存。
+            self._placed_cursor = None
         else:
             # 空帧 → 增量 diff（与空帧比较 = 所有行都变化 → 逐行写入，不清屏）
             self._prev = Frame([])
@@ -2527,6 +2594,8 @@ class InkRenderer(_RendererContentMixin):
             # ★ 2026-11-02：软重置不是 resize——清掉可能残留的视口重绘标志
             #   （否则下一次全量写入会被意外裁剪成只写末尾 height 行）。
             self._viewport_only_full = False
+            # ★ 2026-11-30：清屏后真实光标在 (1,1)——失效光标目标缓存。
+            self._placed_cursor = None
             # ★ 2026-10-22：软重置**不清屏**，保留会话写入范围（保守：不把
             #   首屏之前用户历史纳入可清理区域）。
             # ★ 2026-10-06：软重置（resume/清屏复用）退回既有锚定语义——

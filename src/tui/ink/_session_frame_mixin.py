@@ -358,7 +358,9 @@ class _SessionFrameMixin:
           3. 无待处理命令（``_cmd_queue`` 为空——命令应用会改模型且置脏）；
           4. 非脏（``_dirty``，输入/命令/系统统计等变更标记）；
           5. 无 resize 挂起、无底部重绘请求；
-          6. 无激活的 ``useAnimation`` 动画（动画需逐帧推进）。
+          6. 无激活的 ``useAnimation`` 动画（动画需逐帧推进）；
+          7. 距上次实际重建未超过 ``idle_rebuild_interval``（默认 2s——读取
+             外部可变状态但未置脏的插件组件最多冻结该时长，防永久陈旧）。
 
         ★ 2026-10-21（Ctrl+H 打开轨迹视图后 Esc 关闭界面不刷新修复）：条件 2
         的「上一帧也是静态态构建」是新增强制条件。静态预测只描述**当前**
@@ -415,6 +417,27 @@ class _SessionFrameMixin:
         except Exception:
             _logger.debug("has_active_animations 探测异常", exc_info=True)
             return False
+        # ★ 2026-11-30（ui 渲染审查修复）：空闲复用最长时长兜底——静态预测
+        #   只覆盖框架已知的时间驱动源；插件/第三方组件若在渲染期读取外部
+        #   可变状态（文件/网络/全局状态）且未置脏，静态态下会被永久冻结。
+        #   超过 ``idle_rebuild_interval``（默认 2s）强制重建一帧，保证外部
+        #   状态最多延迟该时长可见（<=0 表示不设兜底，仅供排障）。
+        try:
+            rebuild_interval = float(
+                getattr(
+                    getattr(self, "_config", None),
+                    "idle_rebuild_interval", 2.0,
+                )
+            )
+        except (TypeError, ValueError, OverflowError):
+            rebuild_interval = 2.0
+        if rebuild_interval > 0:
+            try:
+                built_at = float(getattr(self, "_last_frame_built_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                built_at = 0.0
+            if built_at > 0 and (time.monotonic() - built_at) >= rebuild_interval:
+                return False
         return True
 
     def _view_refresh_due(self) -> bool:
@@ -530,6 +553,24 @@ class _SessionFrameMixin:
             _logger.debug("帧指标记录异常", exc_info=True)
 
     def _render_frame_impl(self) -> None:
+        # ★ 2026-11-30（ui 渲染审查修复）：终端尺寸兜底可观测性——无 TTY /
+        #   ioctl 不可用时宽度缓存回退 80×24，布局与真实终端不一致（截断/
+        #   错位）且此前完全静默。首帧检测到兜底时输出一次性可见警告
+        #   （stderr），便于定位环境问题；不改变布局（无可用的真实尺寸）。
+        if not getattr(self, "_fallback_size_warned", False):
+            try:
+                fallback = bool(
+                    getattr(self._width_cache, "using_fallback", False)
+                )
+            except Exception:
+                fallback = False
+            if fallback:
+                self._fallback_size_warned = True
+                self._write_emergency(
+                    "[ChatUI] 终端尺寸不可用（无 TTY / ioctl 失败），"
+                    "按 80x24 布局——显示可能错位\n",
+                    stream="stderr",
+                )
         # ★ 2026-10-24（帧指标）：分段耗时采样（构建/调和/成帧/写屏）——
         #   debug 输出与测试断言用；time.monotonic 4 次/帧开销可忽略。
         frame_started_at = time.monotonic()
@@ -659,19 +700,21 @@ class _SessionFrameMixin:
                     _hooks._notify_window_size(ctx=getattr(self, "_hook_ctx", None))
                 except Exception:
                     _logger.debug("notify_window_size 异常", exc_info=True)
-        # ★ 方向3（resize 全量刷新消费）：尺寸变化后本帧即全量重建（不等待
-        #   下一帧 diff）——重置渲染器 prev（full=True），使 render() 走全量
-        #   写入路径（并在写入前清屏，清掉旧尺寸帧的残留）。宽度变化/清屏
-        #   消息走整篇 full=True；高度单独变化走视口重绘（2026-11-02，见下）。
-        #   其余路径均走增量 diff。
-        if getattr(self, "_resize_pending", False):
+        # ★ 2026-11-30（ui 渲染审查修复）：宽度变化与高度变化统一走**视口
+        #   重绘**（``reset(viewport_only=True)``）——清屏后只写文档末尾
+        #   ``height`` 行，屏幕内容与底部锚定等价，但不再把整篇历史（含全部
+        #   已提交消息）重复写进终端 scrollback。修复前宽度变化走
+        #   ``reset(full=True)`` 整篇重写：长会话 resize 一次产生旧/新宽度
+        #   两份历史副本，且写入量 O(文档行数)（卡顿）。
+        if getattr(self, "_resize_pending", False) or getattr(
+            self, "_viewport_repaint_pending", False
+        ):
             self._resize_pending = False
-            # 宽度变化 / 清屏消息优先：整篇全量重写（同帧的高度变化被覆盖）。
             self._viewport_repaint_pending = False
             # ★ 2026-10-23（流式高度锁定）：resize/清屏重建文档坐标系——
             #   重置高水位，避免按旧高度补出错误空白。
             lock_reset = True
-            self._ink_renderer.reset(full=True)
+            self._ink_renderer.reset(viewport_only=True)
             # ★ 2026-10-20（resize 布局不跟随修复）：本帧禁止空闲帧复用。
             #   修复前 ``_resize_pending`` 在此即被清除，下方
             #   ``_should_reuse_idle_frame`` 看不到 resize 标志；静态状态
@@ -680,19 +723,9 @@ class _SessionFrameMixin:
             #   脏事件（系统统计 ≤2s）才重建。置 ``_idle_ok=False`` 强制本帧
             #   按新尺寸重建组件树。
             self._idle_ok = False
-        elif getattr(self, "_viewport_repaint_pending", False):
-            # ★ 2026-11-02（高度单独变化）：只重绘可见视口——清屏后写入文档
-            #   末尾 height 行，屏幕内容/底部锚定与整篇全量重写等价，但不把
-            #   整篇历史重复写进终端（scrollback 保留原副本）。
-            self._viewport_repaint_pending = False
-            lock_reset = True
-            self._ink_renderer.reset(viewport_only=True)
-            # 同 resize：本帧禁止空闲帧复用（上一帧是旧视口布局）。
-            self._idle_ok = False
         # ★ 2026-10-20：首帧尺寸基准同步完成——本帧是首次渲染，尺寸已记录为
         #   基准（见上方 width/height 分支），此后尺寸变化按真实 resize 处理
-        #   （宽度：``reset(full=True)`` 整篇清屏重写；高度单独变化：
-        #   ``reset(viewport_only=True)`` 只重绘可见视口——2026-11-02）。
+        #   （宽度/高度均走视口重绘——2026-11-30）。
         if getattr(self, "_first_frame_pending", False):
             self._first_frame_pending = False
         # ★ 空闲帧复用（2026-10-07 性能优化，用户需求）：宿主声明的「静态
@@ -1020,6 +1053,17 @@ class _SessionFrameMixin:
         Returns:
             固定区行数（0 = 不固定，回退整屏滚动）。
         """
+        # ★ 2026-11-30（ui 渲染审查修复）：固定底栏局部滚动（DECSTBM）默认
+        #   关闭——滚动区域小于整屏时，部分终端（xterm 系）不把滚出区域的
+        #   行写入 scrollback，流式输出滚出屏幕的历史将无法回滚查看。默认
+        #   整屏滚动保证历史完整；需要「底栏固定不随内容滚动」的用户可经
+        #   RC ``tui_fixed_bottom_rows=true`` 显式开启（接受上述可移植性
+        #   差异）。
+        config = getattr(self, "_config", None)
+        if config is not None and not bool(
+            getattr(config, "fixed_bottom_rows", False)
+        ):
+            return 0
         bottom = self._find_bottom_area_fiber()
         box = getattr(bottom, "layout_box", None)
         if box is None:
