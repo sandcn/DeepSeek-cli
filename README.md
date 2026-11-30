@@ -80,6 +80,7 @@ pip install ".[dev]"
     "model_profiles": [
         {
             "provider": "deepseek",
+            "api_type": "completions",
             "model": "deepseek-v4-flash",
             "api_key": "sk-你的API密钥",
             "base_url": "https://api.deepseek.com/v1/chat/completions",
@@ -126,10 +127,18 @@ pip install ".[dev]"
 }
 ```
 
-- `model_profiles`：模型档案列表（每个档案含 `provider` / `model` / `api_key` /
-  `base_url` / `name`，以及可选的 `temperature`（0.0~2.0）与
+- `model_profiles`：模型档案列表（每个档案含 `provider` / `api_type` / `model` /
+  `api_key` / `base_url` / `name`，以及可选的 `temperature`（0.0~2.0）与
   `reasoning_effort`（low / medium / high / max）；`base_url` 留空则用提供商
   默认地址；生成参数留空则沿用全局 `temperature` / `reasoning_effort` 默认值）。
+- `api_type`：模型使用的 API 协议，`"completions"`（默认，`/chat/completions`）
+  或 `"responses"`（OpenAI **Responses API**，`/responses`）——在 `/models`
+  编辑界面的「API 类型」字段选择。`responses` 时请求体改用 `input` /
+  `instructions` 结构，流式解析 `response.*` 事件；缺失或非法值按
+  `"completions"` 处理（历史档案无需迁移）。**切换 API 类型时「接口地址」
+  字段同步联动**：`.../chat/completions` ↔ `.../responses` 互转（已是目标
+  端点时保持幂等，自定义根地址在切到 `responses` 时追加 `/responses`）。
+  Responses 端点同样按该档案的 `base_url` 推导。
 - `thinking_enabled`：思考模式开关（默认 `true`）。**Ctrl+T** 可随时切换并
   持久化；关闭时 DeepSeek V4 请求注入 `thinking.type=disabled`（官方默认
   enabled，必须显式关闭），状态栏模型名后显示 `[off]`。也可用
@@ -180,6 +189,13 @@ API 密钥 / 接口地址 / 模型名 / 提供商只能通过模型档案配置�
 > 官方最新模型更新，候选行标注「默认」与计费单价；`deepseek` / `anthropic` 为
 > 美元 / 百万 tokens，`glm` / `mimo` 以人民币计价故不内置单价）；候选之外仍可
 > 直接键入任意自定义模型名。
+>
+> **API 类型**：`/models` 表单的「API 类型」字段可选 `Completions API`
+> （默认）或 `Responses API`。选择 `Responses API` 后，该模型经
+> `/responses` 端点请求（消息转 `input` items + `instructions`、工具转扁平
+> `function` schema、`max_tokens` 映射 `max_output_tokens`、思考级别映射
+> `reasoning.effort`），流式解析 `response.output_text.delta` /
+> `response.function_call_arguments.delta` / `response.completed` 等事件。
 
 
 > 模型名以 `ollama` 开头时按 `OllamaAdapter` 路由（本地 Ollama 部署，默认

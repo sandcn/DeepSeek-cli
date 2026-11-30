@@ -98,7 +98,7 @@ COMMANDS_HELP = (
     f"  {TEAL}/retry{RESET}    重新生成上一条回答（或 {TEAL}/r{RESET}）\n"
     f"  {TEAL}/edit{RESET}     编辑并重新发送上一条输入\n"
     f"  {TEAL}/model{RESET}    切换模型\n"
-    f"  {TEAL}/models{RESET}   模型档案（新增/编辑：接口地址/密钥/温度/思考级别）\n"
+    f"  {TEAL}/models{RESET}   模型档案（新增/编辑：接口地址/密钥/API 类型/温度/思考级别）\n"
     f"  {TEAL}/usage{RESET}    右侧用量浮窗（token / 上下文 / 费用，再按一次关闭）\n"
     f"  {TEAL}/config{RESET}   显示/编辑配置（独立界面）: /config [show|get|set|reset]\n"
     f"  {TEAL}/plugin{RESET}   查看当前已加载的插件（独立界面）\n"

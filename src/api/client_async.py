@@ -316,6 +316,53 @@ async def chat_completions_async_anthropic(
     return _stream_iter_async(url, headers, payload, model)
 
 
+def _responses_url(base_url: str) -> str:
+    """由 Chat Completions 端点 / 服务根地址推导 Responses 端点 URL。
+
+    委托 ``config.model_profiles.base_url_for_api_type``（API 类型 ↔ 接口
+    地址的唯一真源）：``.../chat/completions`` → ``.../responses``；已以
+    ``/responses`` 结尾原样；其它地址（如 ``https://api.openai.com/v1``）
+    追加 ``/responses``；空地址返回空串（调用方给出明确错误提示）。
+    """
+    from ..config.model_profiles import base_url_for_api_type
+    return base_url_for_api_type(base_url, "responses")
+
+
+async def chat_completions_async_responses(
+    *, model: str, stream: bool = False, **fields: Any,
+) -> dict | AsyncIterator[dict]:
+    """异步调用 OpenAI Responses API（``/responses``）。
+
+    请求体直接由 ``BaseLLMAdapter.build_responses_request_kwargs`` 产出
+    （``input`` / ``instructions`` / ``tools`` / ``reasoning`` /
+    ``max_output_tokens`` 等）经 ``fields`` 透传。
+
+    非流式返回解析后的 JSON dict；流式返回 async generator，逐个 yield 原始
+    SSE 事件 dict（由 ``BaseLLMAdapter.parse_responses_stream_chunk`` 转换为
+    统一增量格式后再交给流式管线）。
+    """
+    payload: dict = {"model": model}
+    payload.update({k: v for k, v in fields.items() if k not in ("model", "stream")})
+    if stream:
+        payload["stream"] = True
+
+    from .. import config as _cfg
+    url = _responses_url(_cfg.BASE_URL)
+    if not url:
+        raise APIError(
+            400,
+            "未配置 Responses API 接口地址：请在 /models 中为该模型填写接口地址",
+        )
+    headers = _headers()
+
+    if not stream:
+        resp = await _call_with_recovery("post", url, headers=headers, json=payload)
+        _check_response(resp)
+        return resp.json()
+
+    return _stream_iter_async(url, headers, payload, model)
+
+
 async def _call_with_recovery(method: str, *args, **kwargs) -> httpx.Response:
     """发起 HTTP 调用，遇到连接错误时自动重置客户端并重试一次。"""
     client = await get_async_client()

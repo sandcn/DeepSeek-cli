@@ -125,7 +125,8 @@ TEMPERATURE_RANGE: tuple[float, float] = (0.0, 2.0)
 
 DEFAULTS = {
     # ── 模型档案（模型选择器：每个档案含 name/model/base_url/api_key/provider
-    #    以及可选的 temperature/reasoning_effort——按模型覆盖生成参数）──
+    #    以及可选的 api_type/temperature/reasoning_effort/multimodal——按模型
+    #    覆盖 API 类型与生成参数）──
     # **LLM 访问的唯一入口**：模型列表、API 密钥、接口地址、提供商与当前生效
     # 模型全部来自模型档案（``model_profiles`` + ``active_model_profile``）；
     # 环境变量 CHAT_API_KEY/CHAT_MODEL/CHAT_BASE_URL/CHAT_LOW_MODEL 与 RC 旧

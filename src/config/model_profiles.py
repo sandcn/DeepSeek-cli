@@ -9,6 +9,7 @@
 
     {
         "provider": "deepseek",       # 提供商（deepseek/anthropic/glm/mimo/custom）
+        "api_type": "completions",    # API 类型（"completions" 默认 / "responses"）
         "model": "deepseek-v4-pro",   # 必填（API 请求的 model 字段）
         "api_key": "sk-...",          # 可选（空 = 不带认证密钥，仅适用于无需鉴权的服务）
         "base_url": "https://...",    # 接口地址（新增时按提供商自动填好，一般无需改）
@@ -17,6 +18,18 @@
         "reasoning_effort": "high",   # 可选（空 = 沿用全局 reasoning_effort）
         "multimodal": "false",        # 是否支持多模态读图（"true"/"false"）
     }
+
+**API 类型**（2026-12-01 用户需求「支持 Responses api，/models 编辑时可选择
+API 类型，默认 Completions」）：每个档案可显式选择 ``api_type``：
+
+- ``"completions"``（默认）：OpenAI 兼容 ``/chat/completions`` 端点；
+- ``"responses"``：OpenAI **Responses API** ``/responses`` 端点（请求体用
+  ``input`` / ``instructions``，流式解析 ``response.*`` 事件）。
+
+缺失 / 非法值统一回退 ``"completions"``（历史档案零迁移）。请求层按**当前
+生效档案**的该字段选择端点与消息格式；``/models`` 切换 API 类型时接口地址
+同步联动（:func:`base_url_for_api_type`，``.../chat/completions`` ↔
+``.../responses`` 互转）。
 
 **按模型生成参数**（2026-10-17 用户需求「/models 支持设置对应的温度跟思考
 级别」）：每个档案可独立设置 ``temperature`` / ``reasoning_effort``，
@@ -56,6 +69,13 @@ __all__ = [
     "PROVIDER_LABELS",
     "REASONING_EFFORT_LEVELS",
     "TEMPERATURE_RANGE",
+    "API_TYPE_CHAT_COMPLETIONS",
+    "API_TYPE_RESPONSES",
+    "normalize_api_type",
+    "api_type_choices",
+    "profile_api_type",
+    "current_api_type",
+    "base_url_for_api_type",
     "field_by_key",
     "empty_profile",
     "normalize_profile",
@@ -99,14 +119,21 @@ __all__ = [
 ]
 
 from .defaults import REASONING_EFFORT_LEVELS, TEMPERATURE_RANGE
-from ._values import normalize_multimodal as _normalize_multimodal
+from ._values import (
+    API_TYPE_CHAT_COMPLETIONS,
+    API_TYPE_RESPONSES,
+    normalize_api_type,
+    normalize_multimodal as _normalize_multimodal,
+)
 
 #: 档案字段元数据（表单渲染顺序 + 标签 + 敏感 + 必填 + 提示 + 编辑界面类型）。
-#: 顺序即交互引导顺序：提供商 → 模型名 → API 密钥 → 接口地址 → 名称 →
-#: 温度 → 思考级别。
+#: 顺序即交互引导顺序：提供商 → API 类型 → 模型名 → API 密钥 → 接口地址 →
+#: 名称 → 温度 → 思考级别 → 多模态读图。
 PROFILE_FIELDS: tuple = (
     {"key": "provider", "label": "提供商", "sensitive": False, "required": False,
      "kind": "select", "hint": "先选提供商（接口地址将自动填好）"},
+    {"key": "api_type", "label": "API 类型", "sensitive": False, "required": False,
+     "kind": "select", "hint": "该模型使用的 API 协议：Completions（默认）/ Responses"},
     {"key": "model", "label": "模型名", "sensitive": False, "required": True,
      "kind": "input", "hint": "API 请求使用的模型名（Enter 进入后可按 ↑/↓ 选择该提供商内置模型）"},
     {"key": "api_key", "label": "API 密钥", "sensitive": True, "required": False,
@@ -138,6 +165,12 @@ _MULTIMODAL_DESCS: dict = {
     "false": "不支持——不加载 read_image 工具",
 }
 
+#: API 类型候选（completions = 默认 Chat Completions，responses = Responses API）。
+_API_TYPE_DESCS: dict = {
+    API_TYPE_CHAT_COMPLETIONS: "Completions API — /chat/completions（默认，兼容性最好）",
+    API_TYPE_RESPONSES: "Responses API — /responses（OpenAI Responses 协议）",
+}
+
 #: 档案字段键（顺序同 ``PROFILE_FIELDS``）。
 FIELD_KEYS: tuple = tuple(f["key"] for f in PROFILE_FIELDS)
 
@@ -160,9 +193,13 @@ def field_by_key(key: str) -> dict | None:
 
 
 def empty_profile() -> dict:
-    """空白档案（多模态读图默认 false，其余字段为空串）。"""
+    """空白档案（API 类型默认 completions、多模态读图默认 false，其余空串）。"""
     return {
-        k: ("false" if k == "multimodal" else "")
+        k: (
+            API_TYPE_CHAT_COMPLETIONS if k == "api_type"
+            else "false" if k == "multimodal"
+            else ""
+        )
         for k in FIELD_KEYS
     }
 
@@ -176,9 +213,66 @@ def normalize_profile(raw) -> dict:
         value = raw.get(k, "")
         if k == "multimodal":
             out[k] = _normalize_multimodal(value)
+        elif k == "api_type":
+            out[k] = normalize_api_type(value)
         else:
             out[k] = "" if value is None else str(value)
     return out
+
+
+def api_type_choices() -> list[tuple[str, str]]:
+    """API 类型候选 ``[(值, 说明)]``（表单「API 类型」字段的选择界面）。"""
+    return [
+        (value, _API_TYPE_DESCS[value])
+        for value in (API_TYPE_CHAT_COMPLETIONS, API_TYPE_RESPONSES)
+    ]
+
+
+def profile_api_type(profile) -> str:
+    """档案的 API 类型（缺失/非法 → 默认 ``completions``）。"""
+    if not isinstance(profile, dict):
+        return API_TYPE_CHAT_COMPLETIONS
+    return normalize_api_type(profile.get("api_type", ""))
+
+
+def current_api_type(rc=None) -> str:
+    """当前生效档案的 API 类型（无档案 → 默认 ``completions``）。
+
+    请求层（流式 / 非流式）据此选择端点与消息格式；与 ``temperature`` /
+    ``reasoning_effort`` 同一取值口径：按**当前生效档案**读取。
+    """
+    return profile_api_type(active_profile(rc))
+
+
+def base_url_for_api_type(base_url: str, api_type: str) -> str:
+    """按 API 类型调整接口地址端点（幂等，不破坏自定义根地址）。
+
+    规则：
+
+    - ``responses``：``.../chat/completions`` → ``.../responses``；其它地址
+      若不以 ``/responses`` 结尾则追加 ``/responses``；
+    - ``completions``：仅当地址以 ``/responses`` 结尾时替换为
+      ``/chat/completions``，其它地址原样返回（避免把 Anthropic ``/v1`` 等
+      自定义根地址改写为不存在的端点）；
+    - 空串 → 空串（调用方回退提供商默认地址）。
+
+    这是「API 类型 ↔ 接口地址」的唯一真源：``/models`` 表单切换 API 类型时
+    据此联动接口地址，请求层 ``_responses_url`` 也委托本函数，避免两套推导
+    逻辑分叉。
+    """
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    lowered = base.lower()
+    if normalize_api_type(api_type) == API_TYPE_RESPONSES:
+        if lowered.endswith("/responses"):
+            return base
+        if lowered.endswith("/chat/completions"):
+            return base[: -len("/chat/completions")] + "/responses"
+        return base + "/responses"
+    if lowered.endswith("/responses"):
+        return base[: -len("/responses")] + "/chat/completions"
+    return base
 
 
 def display_name(profile) -> str:
@@ -244,6 +338,7 @@ def validate_profile(profile, profiles, index=None) -> str:
         return f"思考级别必须是 {'/'.join(REASONING_EFFORT_LEVELS)} 或留空"
     profile["reasoning_effort"] = effort
     profile["multimodal"] = _normalize_multimodal(profile.get("multimodal", ""))
+    profile["api_type"] = normalize_api_type(profile.get("api_type", ""))
     return ""
 
 
@@ -713,6 +808,7 @@ def build_model_entries(rc=None) -> list[dict]:
         effective_base_url  有效接口地址（显示用）
         api_key        密钥（渲染层脱敏）
         provider       提供商
+        api_type       API 类型（"completions" 默认 / "responses"）
         temperature    档案温度（空 = 沿用全局默认）
         reasoning_effort  档案思考级别（空 = 沿用全局默认）
         multimodal     多模态读图开关（"true"/"false"）
@@ -741,6 +837,7 @@ def build_model_entries(rc=None) -> list[dict]:
             "effective_base_url": effective_base_url(prof, provider),
             "api_key": prof.get("api_key", ""),
             "provider": provider,
+            "api_type": normalize_api_type(prof.get("api_type", "")),
             "temperature": (prof.get("temperature") or "").strip(),
             "reasoning_effort": (prof.get("reasoning_effort") or "").strip(),
             "multimodal": _normalize_multimodal(prof.get("multimodal", "")),

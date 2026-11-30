@@ -17,7 +17,8 @@ from typing import AsyncIterator
 
 from ..events import publish_event
 from ..client_async import (
-    chat_completions_async, chat_completions_async_anthropic, _CONNECTION_ERRORS,
+    chat_completions_async, chat_completions_async_anthropic,
+    chat_completions_async_responses, _CONNECTION_ERRORS,
 )
 from ..errors import EmptyResponseError
 from ..tokens import estimate_tokens
@@ -319,6 +320,10 @@ class AsyncStreamPipeline:
                         _logger.debug("实时刷新上下文使用率失败", exc_info=True)
 
                 # 处理 usage
+                # ★ 统一增量结构（Anthropic / Responses）先归一化为
+                #   Chat Completions 形状，否则下面的 choices 判空会把思考 /
+                #   回答 / 工具调用全部跳过（「切换 Responses 后无输出」根因）。
+                chunk = _normalize_stream_chunk(chunk)
                 self._handle_usage(ctx, chunk)
 
                 choices = chunk.get("choices")
@@ -674,6 +679,60 @@ class AsyncStreamPipeline:
 
 # ── async 流式调用入口 ─────────────────────────────────────
 
+def _responses_parsed_to_chunk(parsed: dict) -> dict:
+    """把 Responses 事件解析结果包装为 ``AsyncStreamPipeline`` 期望的 chunk。
+
+    ``parse_responses_stream_chunk`` 返回的是统一增量结构
+    ``{"content", "reasoning_content", "tool_calls", "usage"}``；而
+    ``AsyncStreamPipeline.process`` 只消费 Chat Completions 形状
+    ``{"choices": [{"delta": {...}}], "usage": ...}``。缺少本包装会导致
+    Responses 的思考 / 回答 / 工具调用增量全部被 ``process`` 的
+    ``choices`` 判空跳过（表现为「切换到 Responses 后没有任何输出」）。
+
+    无增量的控制事件（如 ``response.output_item.added`` 的 message item）
+    返回 ``{"choices": []}``——``process`` 会跳过内容处理，但 usage 仍会被
+    ``_handle_usage`` 消费。
+    """
+    delta: dict = {}
+    if parsed.get("reasoning_content"):
+        delta["reasoning_content"] = parsed["reasoning_content"]
+    if parsed.get("content"):
+        delta["content"] = parsed["content"]
+    if parsed.get("tool_calls"):
+        delta["tool_calls"] = parsed["tool_calls"]
+    chunk: dict = {"choices": [{"delta": delta}] if delta else []}
+    if parsed.get("usage"):
+        chunk["usage"] = parsed["usage"]
+    return chunk
+
+
+#: 统一增量结构（Anthropic / Responses 适配器 parse_stream_chunk 产物）字段。
+_UNIFIED_DELTA_KEYS = ("content", "reasoning_content", "tool_calls")
+
+
+def _normalize_stream_chunk(chunk: dict) -> dict:
+    """把统一增量结构归一化为 ``AsyncStreamPipeline`` 的 chunk 形状。
+
+    内置适配器存在两种流式解析产物：
+
+    - OpenAI 兼容：``{"choices": [{"delta": {...}}], "usage": ...}``（原生）；
+    - Anthropic / Responses：``{"content", "reasoning_content",
+      "tool_calls", "usage"}``（适配器统一结构）。
+
+    ``process`` 只消费前者。此前 Anthropic / Responses 转换层直接产出统一
+    结构，被 ``choices`` 判空静默跳过（思考 / 回答 / 工具调用全部丢失，表现
+    为「无输出」）。在 ``process`` 入口统一归一化——一处修复覆盖全部 provider
+    与未来适配器（根因在管线契约，不要求每个调用方各自包装）。
+    """
+    if not isinstance(chunk, dict):
+        return {"choices": []}
+    if chunk.get("choices") is not None:
+        return chunk
+    if any(key in chunk for key in _UNIFIED_DELTA_KEYS):
+        return _responses_parsed_to_chunk(chunk)
+    return chunk
+
+
 async def stream_call_async(
     messages: list,
     model: str,
@@ -701,15 +760,28 @@ async def stream_call_async(
 
     # 通过适配器构建请求参数（含 thinking 参数注入等适配逻辑）
     from .._adapter_manager import get_adapter
+    from ..adapters.base import effective_api_type
     adapter = get_adapter(model)
-    kwargs = adapter.build_request_kwargs(
-        messages=messages,
-        model=model,
-        tools=tools,
-        stream=True,
-        stream_options={"include_usage": True},
-        max_tokens=max_tokens,
-    )
+    # API 类型按**当前生效档案**选择：responses → /responses 端点与
+    # input/instructions 结构；其余（默认）→ 既有 Chat Completions 路径。
+    api_type = effective_api_type()
+    if api_type == "responses":
+        kwargs = adapter.build_responses_request_kwargs(
+            messages=messages,
+            model=model,
+            tools=tools,
+            stream=True,
+            max_tokens=max_tokens,
+        )
+    else:
+        kwargs = adapter.build_request_kwargs(
+            messages=messages,
+            model=model,
+            tools=tools,
+            stream=True,
+            stream_options={"include_usage": True},
+            max_tokens=max_tokens,
+        )
 
     ctx = StreamContext(model, display, label, silent)
     # 「一切皆插件」：流式管线本身可经内核 ``ctx.stream`` 服务替换
@@ -747,7 +819,25 @@ async def stream_call_async(
 
     try:
         _notify_stream_started()
-        if getattr(adapter, '_protocol', '') == 'anthropic':
+        if api_type == "responses":
+            # Responses API：SSE 事件（response.*）→ 统一增量格式，使
+            # AsyncStreamPipeline.process() 按 choices[0].delta 路径解析。
+            # 每流独立 state（适配器实例按模型缓存共享，必须隔离工具累积）。
+            raw_iter = await chat_completions_async_responses(**kwargs)
+
+            async def _responses_to_unified(raw):
+                state: dict = {}
+                async for chunk in raw:
+                    parsed = adapter.parse_responses_stream_chunk(chunk, state)
+                    yield _responses_parsed_to_chunk(parsed)
+                    # response.completed / incomplete 是流的终止事件：部分兼容
+                    # 网关在发出后不关闭 SSE 连接，主动结束避免空闲超时挂起。
+                    if isinstance(chunk, dict) and chunk.get("type") in (
+                        "response.completed", "response.incomplete",
+                    ):
+                        return
+            response_iter = _responses_to_unified(raw_iter)
+        elif getattr(adapter, '_protocol', '') == 'anthropic':
             raw_iter = await chat_completions_async_anthropic(
                 base_url=adapter._base_url, **kwargs)
             # ★ 转换层：将 Anthropic SSE chunks 转换为统一格式（OpenAI 兼容），

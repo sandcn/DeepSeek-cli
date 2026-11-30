@@ -13,7 +13,9 @@ import time
 
 from .client_async import (
     chat_completions_async, chat_completions_async_anthropic,
+    chat_completions_async_responses,
 )
+from .adapters.base import effective_api_type as _effective_api_type
 from .tokens import estimate_tokens
 from .interrupt_async import is_interrupted_async
 from .stream.pipeline_async import stream_call_async
@@ -215,24 +217,38 @@ async def _call_sync_async(
         return "", "(已中断)", {"input": 0, "output": 0}, []
 
     adapter = get_adapter(model)
-    kwargs = adapter.build_request_kwargs(
-        messages=messages,
-        model=model,
-        tools=tools,
-    )
+    api_type = _effective_api_type()
 
     start_time = time.monotonic()
-    if getattr(adapter, '_protocol', '') == 'anthropic':
-        response = await chat_completions_async_anthropic(
-            base_url=adapter._base_url, **kwargs)
+    if api_type == "responses":
+        # Responses API：独立的消息 / 工具 / 参数结构（input + instructions）。
+        kwargs = adapter.build_responses_request_kwargs(
+            messages=messages,
+            model=model,
+            tools=tools,
+        )
+        response = await chat_completions_async_responses(**kwargs)
     else:
-        response = await chat_completions_async(**kwargs)
+        kwargs = adapter.build_request_kwargs(
+            messages=messages,
+            model=model,
+            tools=tools,
+        )
+        if getattr(adapter, '_protocol', '') == 'anthropic':
+            response = await chat_completions_async_anthropic(
+                base_url=adapter._base_url, **kwargs)
+        else:
+            response = await chat_completions_async(**kwargs)
     api_duration = time.monotonic() - start_time
 
     if await is_interrupted_async():
         return "", "(已中断)", {"input": 0, "output": 0}, []
 
-    parsed = adapter.parse_response(response)
+    parsed = (
+        adapter.parse_responses_response(response)
+        if api_type == "responses"
+        else adapter.parse_response(response)
+    )
     content = parsed.get("content", "")
     reasoning_content = parsed.get("reasoning_content", "")
     usage = parsed.get("usage", {"input": 0, "output": 0})

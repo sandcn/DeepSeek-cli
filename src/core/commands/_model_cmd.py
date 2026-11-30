@@ -347,6 +347,7 @@ def _list_models_text(ctx) -> None:
         temp = e.get("effective_temperature")
         effort = str(e.get("effective_reasoning_effort") or "")
         multimodal = str(e.get("multimodal", "false") or "false")
+        api_type = str(e.get("api_type", "completions") or "completions")
         if isinstance(temp, (int, float)) or effort or multimodal:
             temp_text = f"{temp:g}" if isinstance(temp, (int, float)) else "-"
             if not str(e.get("temperature") or "").strip():
@@ -356,7 +357,7 @@ def _list_models_text(ctx) -> None:
                 effort_text += "(默认)"
             _out.write(
                 f"  {DIM}\u2502{RESET}   {DIM}温度 {temp_text} · 思考 {effort_text}"
-                f" · 多模态读图 {multimodal}{RESET}",
+                f" · 多模态读图 {multimodal} · API {api_type}{RESET}",
                 level="raw", source="cmd",
             )
     _out.write(f"  {DIM}在 TUI 中运行 /models 可交互增删改选{RESET}", level="raw", source="cmd")

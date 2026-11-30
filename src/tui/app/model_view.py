@@ -12,7 +12,13 @@ Esc/Ctrl+H 关闭后恢复完整聊天界面。
     顶层 ``models`` 字段已移除，内置 provider 模型只作元数据不进入列表，
     见 ``config.model_profiles.build_model_entries``）。
   - **增加**：``a`` 打开表单（名称 / 模型名 / 接口地址 / API 密钥 /
-    Provider / 温度 / 思考级别 七字段），``s`` 保存为新的模型档案。
+    Provider / API 类型 / 温度 / 思考级别 / 多模态读图 九字段），
+    ``s`` 保存为新的模型档案。
+  - **API 类型**（2026-12-01 用户需求「支持 Responses api」）：表单
+    「API 类型」字段选择 Completions API（默认）或 Responses API——请求层
+    据此选择 ``/chat/completions`` 或 ``/responses`` 端点与消息格式；选择后
+    「接口地址」字段同步联动（``.../chat/completions`` ↔ ``.../responses``
+    互转，``config.model_profiles.base_url_for_api_type`` 为唯一真源）。
   - **按模型生成参数**（2026-10-17 用户需求「/models 支持设置对应的温度跟
     思考级别」）：表单「温度」字段输入 0.0~2.0（留空 = 沿用全局默认），
     「思考级别」字段选择 low/medium/high/max（首项「沿用全局默认」）；
@@ -77,9 +83,12 @@ from src.tui.ink.hooks import use_input, usePaste, use_memo
 from src.tui.ink.helpers import truncate_runs, truncate_runs_ellipsis
 from src.tui.ink.widgets.listview import ListView
 from src.config.model_profiles import (
+    API_TYPE_RESPONSES,
     FIELD_KEYS,
     PROFILE_FIELDS,
     active_profile_index,
+    api_type_choices,
+    base_url_for_api_type,
     build_model_entries,
     default_base_url,
     empty_profile,
@@ -88,6 +97,7 @@ from src.config.model_profiles import (
     load_profiles,
     mask_key,
     multimodal_choices,
+    normalize_api_type,
     normalize_profile,
     provider_choices,
     provider_model_choices,
@@ -208,6 +218,7 @@ def _entry_search_text(entry) -> str:
         str(entry.get("name", "") or ""),
         str(entry.get("model", "") or ""),
         str(entry.get("provider", "") or ""),
+        str(entry.get("api_type", "") or ""),
         str(entry.get("effective_base_url", entry.get("base_url", "")) or ""),
         str(entry.get("hint", "") or ""),
         str(entry.get("temperature", "") or ""),
@@ -244,6 +255,7 @@ def _copy_entry(mv, entry) -> None:
     parts = [f"{entry.get('name', '')}"]
     parts.append(f"model={entry.get('model', '')}")
     parts.append(f"provider={entry.get('provider', '')}")
+    parts.append(f"api_type={entry.get('api_type', 'completions') or 'completions'}")
     url = entry.get("effective_base_url") or entry.get("base_url") or ""
     if url:
         parts.append(f"base_url={url}")
@@ -431,8 +443,10 @@ def _duplicate_selected(mv, entry) -> None:
 
 
 def _start_select(mv, key: str) -> None:
-    """进入某字段的选择界面（提供商 / 思考级别 / 多模态读图）。"""
-    if key == "reasoning_effort":
+    """进入某字段的选择界面（API 类型 / 提供商 / 思考级别 / 多模态读图）。"""
+    if key == "api_type":
+        choices = api_type_choices()
+    elif key == "reasoning_effort":
         choices = reasoning_effort_choices()
     elif key == "multimodal":
         choices = multimodal_choices()
@@ -459,12 +473,12 @@ def _select_field_key(mv) -> str:
 
 
 def _select_field_label(mv) -> str:
-    """当前选择界面的字段标签（提供商 / 思考级别）。"""
+    """当前选择界面的字段标签（API 类型 / 提供商 / 思考级别 / 多模态读图）。"""
     return str((field_by_key(_select_field_key(mv)) or {}).get("label", ""))
 
 
 def _commit_select(mv) -> None:
-    """选择界面确认：写回字段值；「提供商」选择后自动填接口地址。"""
+    """选择界面确认：写回字段值；「提供商」「API 类型」选择后联动接口地址。"""
     keys = list(FIELD_KEYS)
     idx = int(getattr(mv, "form_selected", 0) or 0)
     key = keys[idx] if 0 <= idx < len(keys) else ""
@@ -476,9 +490,30 @@ def _commit_select(mv) -> None:
     value = opts[si]
     values = dict(mv.form_values or {})
     values[key] = value
+    base_url_note = ""
     if key == "provider":
-        # 接口地址按提供商自动给定（用户无需输入；仍可在表单里修改）
-        values["base_url"] = default_base_url(value)
+        # 接口地址按提供商自动给定（用户无需输入；仍可在表单里修改）。
+        # 当前 API 类型为 responses 时同步给 responses 端点，保证地址与类型一致。
+        base = default_base_url(value)
+        if normalize_api_type(values.get("api_type", "")) == API_TYPE_RESPONSES:
+            base = base_url_for_api_type(base, API_TYPE_RESPONSES)
+        values["base_url"] = base
+    elif key == "api_type":
+        # API 类型 ↔ 接口地址联动（2026-12-01 用户需求「选择对应的 api 完成后，
+        # 对应的接口地址也要改变」）：completions ↔ responses 端点互转。
+        provider = str(values.get("provider", "") or "").strip()
+        if not provider:
+            provider = (
+                infer_provider(str(values.get("model", "") or ""))
+                or _current_provider()
+            )
+        current_url = str(values.get("base_url", "") or "").strip()
+        if not current_url:
+            current_url = default_base_url(provider)
+        new_url = base_url_for_api_type(current_url, value)
+        if new_url and new_url != current_url:
+            values["base_url"] = new_url
+            base_url_note = f" · 接口地址已更新为 {new_url}"
     mv.form_values = values
     mv.edit_mode = "form"
     mv.edit_error = ""
@@ -492,6 +527,12 @@ def _commit_select(mv) -> None:
         )
     elif key == "reasoning_effort":
         mv.message = f"思考级别: {value or '沿用全局默认'}"
+    elif key == "api_type":
+        mv.message = (
+            f"API 类型: {value}"
+            f"（{'Responses API — /responses' if value == 'responses' else 'Completions API — /chat/completions（默认）'}）"
+            f"{base_url_note}"
+        )
     elif key == "temperature":
         # 记录提示：温度是否真的生效（思考模式开启时 DeepSeek 忽略温度）
         mv.message = _temperature_warning()
@@ -511,6 +552,8 @@ def _field_value_display(mv, key: str) -> str:
         return mask_key(value)
     if key in ("temperature", "reasoning_effort") and not value.strip():
         return "（沿用全局默认）"
+    if key == "api_type" and not value.strip():
+        return "completions（默认）"
     if key == "temperature":
         # 思考模式开启时 DeepSeek 忽略温度（官方文档「思考模式不支持
         # temperature」）：在表单值上直接标注，避免「设置了却不生效」。
@@ -774,6 +817,12 @@ def _detail_runs(entry, width: int) -> list:
     multimodal = str(entry.get("multimodal", "false") or "false").strip().lower()
     runs.append(StyledRun(sep, _S_DETAIL_SEP))
     runs.append(StyledRun(f"多模态读图 {multimodal}", _S_DETAIL_LABEL))
+    api_type = str(entry.get("api_type", "completions") or "completions").strip().lower()
+    runs.append(StyledRun(sep, _S_DETAIL_SEP))
+    runs.append(StyledRun(
+        "API Responses" if api_type == "responses" else "API Completions",
+        _S_DETAIL_LABEL,
+    ))
     provider = str(entry.get("provider") or "")
     if provider:
         hint = str(entry.get("hint") or provider)

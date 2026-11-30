@@ -1,8 +1,8 @@
 """ModelsPlugin — 模型选择器 (/models)
 
 打开全屏 ModelView（选择 / 新增 / 编辑模型档案——name/model/base_url/
-api_key/provider 五项）；交互由 render 线程渲染循环的 INPUT 阶段驱动
-（与 ModelPlugin 同约束：不 suspend/stop render 线程，否则弹窗收不到按键）。
+api_key/provider/api_type 等字段）；交互由 render 线程渲染循环的 INPUT 阶段
+驱动（与 ModelPlugin 同约束：不 suspend/stop render 线程，否则弹窗收不到按键）。
 
 无 ChatUI（单次模式 / 非交互）时回退文本列出全部模型。
 """
@@ -26,7 +26,7 @@ class ModelsPlugin(InteractiveCommandPlugin):
         super().__init__()
         self.meta = CommandMeta(
             name="models",
-            description="模型选择器（选择/新增/编辑模型档案：name/model/url/key/provider/温度/思考级别）",
+            description="模型选择器（选择/新增/编辑模型档案：name/model/url/key/provider/API 类型/温度/思考级别）",
             group="model",
             queue_only=True,
         )

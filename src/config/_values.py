@@ -7,6 +7,24 @@
 
 from __future__ import annotations
 
+#: 模型档案 API 类型：OpenAI 兼容 Chat Completions（默认）。
+API_TYPE_CHAT_COMPLETIONS = "completions"
+#: 模型档案 API 类型：OpenAI Responses API。
+API_TYPE_RESPONSES = "responses"
+
+#: 允许的 API 类型（顺序即 /models 选择界面顺序：默认项在前）。
+API_TYPES: tuple[str, ...] = (API_TYPE_CHAT_COMPLETIONS, API_TYPE_RESPONSES)
+
+
+def normalize_api_type(value) -> str:
+    """模型档案 API 类型 → ``"completions"`` / ``"responses"``。
+
+    缺失 / 空值 / 非法值一律回退默认 ``"completions"``——历史档案没有该
+    字段时行为与旧版完全一致（继续走 Chat Completions 端点）。
+    """
+    text = str(value or "").strip().lower()
+    return text if text in API_TYPES else API_TYPE_CHAT_COMPLETIONS
+
 
 def normalize_multimodal(value) -> str:
     """多模态读图开关 → ``"true"`` / ``"false"``（缺失/非法 → false）。"""
@@ -16,4 +34,10 @@ def normalize_multimodal(value) -> str:
     return "true" if text in ("true", "1", "yes", "on") else "false"
 
 
-__all__ = ["normalize_multimodal"]
+__all__ = [
+    "API_TYPE_CHAT_COMPLETIONS",
+    "API_TYPE_RESPONSES",
+    "API_TYPES",
+    "normalize_api_type",
+    "normalize_multimodal",
+]

@@ -228,7 +228,7 @@ def _validate_rc(rc):
             rc["model_profiles"] = []
         else:
             # 多模态读图开关规范化（兼容 bool / 1/0 / yes/on 等手工写法）
-            from ._values import normalize_multimodal
+            from ._values import normalize_api_type, normalize_multimodal
 
             cleaned_profiles = []
             for item in rc["model_profiles"]:
@@ -255,6 +255,9 @@ def _validate_rc(rc):
                     effort_text = ""
                 entry["reasoning_effort"] = effort_text
                 entry["multimodal"] = normalize_multimodal(entry.get("multimodal", ""))
+                # API 类型（2026-12-01 用户需求）：缺失/非法回退默认
+                # completions——历史档案无需迁移。
+                entry["api_type"] = normalize_api_type(entry.get("api_type", ""))
                 cleaned_profiles.append(entry)
             rc["model_profiles"] = cleaned_profiles
 
