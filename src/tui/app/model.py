@@ -91,13 +91,16 @@ _logger = logging.getLogger(__name__)
 def _release_open_caches(block) -> None:
     """释放开放块的行渲染缓存（块提交/冻结/重渲染后不再需要）。
 
-    两个缓存同生命周期：
+    同生命周期缓存：
       - ``_open_styled_cache``：AnsiLine → StyledRun 转换结果（``_block_styled_lines``）；
+      - ``_open_wrap_cache``：未提交行按宽度 ``wrap_line`` 换行后的行组
+        （``_block_styled_lines`` 未提交尾，与 committed 路径同一换行真源）；
       - ``_open_children_cache``：行 TEXT Element 的行级复用缓存（
         ``chat_view._OpenChildrenCache``，流式帧零重建）。
-    统一释放避免新增缓存点时漏改（大会话下二者都持有块内全部行引用）。
+    统一释放避免新增缓存点时漏改（大会话下三者都持有块内全部行引用）。
     """
     block._open_styled_cache = None
+    block._open_wrap_cache = None
     block._open_children_cache = None
 
 

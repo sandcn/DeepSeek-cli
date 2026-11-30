@@ -201,7 +201,11 @@ def wrap_runs_by_width(runs: list[StyledRun], max_width: int, hard: bool = False
                 # 记录空格断点（记录先于超宽判断）→ 断点范围含索引 end。
                 if not hard:
                     sp = ascii_text.rfind(" ", i, end + 1)
-                    if sp > i:
+                    # ★ 半行约束（与通用路径 / ``wrap_line`` 同口径）：断点
+                    #   左侧内容不足半行时不回退——否则行首标记（``• `` /
+                    #   ``1. ``）后的唯一空格会成为断点，首行只剩标记本身。
+                    #   ASCII 每字符宽 1，空格左侧宽度即 ``sp - i``。
+                    if sp > i and (sp - i) * 2 >= max_width:
                         ln = Line()
                         _emit_span_range(ln, ascii_text, spans, i, sp)
                         if ln.runs:
@@ -292,6 +296,8 @@ def wrap_runs_by_width(runs: list[StyledRun], max_width: int, hard: bool = False
         j = i
         width = 0
         last_space = -1  # 本行内最后一个空格的索引（绝对）
+        #: 该空格**左侧**已填充的显示宽度（断点回退量判定用，见下方半行约束）
+        last_space_w = 0
         while j < n:
             ch = items[j][0]
             if ch == "\n":
@@ -307,6 +313,7 @@ def wrap_runs_by_width(runs: list[StyledRun], max_width: int, hard: bool = False
             #   推进越过行尾 → 超宽行 / ``items[k]`` 越界 IndexError）。
             if ch == " " and (not special or cluster_lens[j] == 1):
                 last_space = j
+                last_space_w = width
             if special:
                 cw = cluster_widths[j]
                 advance = cluster_lens[j]
@@ -343,8 +350,15 @@ def wrap_runs_by_width(runs: list[StyledRun], max_width: int, hard: bool = False
             # 强制换行：本行到 \n 前，下一行从 \n 后开始
             end = j
             next_i = j + 1
-        elif j < n and last_space > i and not hard:
-            # 词边界断行：本行到空格前（不含空格），下一行从空格后开始
+        elif (j < n and last_space > i and not hard
+              and last_space_w * 2 >= max_width):
+            # 词边界断行：本行到空格前（不含空格），下一行从空格后开始。
+            # ★ 半行约束（与 ``renderer.ansi.helpers.wrap_line`` 同口径）：
+            #   断点左侧内容须占本行可用宽度的一半以上，否则视为「过于靠前」
+            #   → 回退字符级硬拆。行首标记（``• `` / ``│ `` / ``1. `` / 容器
+            #   缩进）后的空格常是该行**唯一**的空格断点——无此约束时首行只
+            #   输出标记本身（``•`` / ``1.``），内容整体挤到下一行（列表项
+            #   「标记单独一行」的渲染错乱）。
             end = last_space
             next_i = last_space + 1
         else:

@@ -238,17 +238,50 @@ def _block_styled_lines(block, start: int = 0, width: int = 0,
         block._open_styled_cache = open_cache
     out: list[list[StyledRun]] = []
     ids: list = []
+    # ★ 未提交行与 committed 行同一换行真源（``wrap_line``）：修复前
+    #   ``block.lines[start:]`` 中尚未增量提交的行（块被未提交工具卡夹住 /
+    #   reasoning 即时渲染路径）直接交给 ink 布局 ``wrap_runs_by_width``——
+    #   该函数不消费 ``AnsiLine.cont_prefix``（悬挂缩进），且词边界断点缺
+    #   「半行约束」：长列表项在窄宽度下首行只剩项目符号（``•`` / ``1.``），
+    #   内容顶格掉到下一行。同一行提交后（``AppModel._block_to_ink_lines`` →
+    #   ``wrap_line``）恢复「标记 + 内容同行、续行对齐内容列」——流式期间
+    #   显示错乱、提交瞬间跳变。此处按宽度预 wrap（与预览/提交路径同一真源），
+    #   结果按行对象 + 宽度缓存（行对象稳定时跨帧零重算；续行前缀由
+    #   ``wrap_line`` 按 ``cont_prefix`` 补出）。
+    wrap_cache = getattr(block, "_open_wrap_cache", None)
+    if wrap_cache is None:
+        wrap_cache = {}
+        block._open_wrap_cache = wrap_cache
     for line in slice_lines:
-        runs = open_cache.get(line)
-        if runs is None:
-            runs = _to_styled_runs(line)
-            if kind == "reasoning" and runs:
-                # 推理行叠加 dim 基础样式（不斜体）
-                runs = [StyledRun(r.text, (r.style or Style()).merge(_S_REASONING), r.link) for r in runs]
-            open_cache[line] = runs
-        out.append(runs)
+        entry = wrap_cache.get(line)
+        if entry is not None and entry[0] == width:
+            groups, group_ids = entry[1], entry[2]
+        else:
+            src_lines = [line]
+            if width and width > 0 and line.exceeds_width(width):
+                try:
+                    from src.renderer.ansi.helpers import wrap_line
+                    src_lines = list(wrap_line(line, width))
+                except Exception:
+                    src_lines = [line]
+            groups = []
+            group_ids = []
+            for k, src_line in enumerate(src_lines):
+                # 原行命中既有 styled 缓存；wrap 产物（每轮新建）只在此处转换
+                runs = open_cache.get(src_line) if src_line is line else None
+                if runs is None:
+                    runs = _to_styled_runs(src_line)
+                    if kind == "reasoning" and runs:
+                        # 推理行叠加 dim 基础样式（不斜体）
+                        runs = [StyledRun(r.text, (r.style or Style()).merge(_S_REASONING), r.link) for r in runs]
+                    open_cache[src_line] = runs
+                groups.append(runs)
+                group_ids.append(
+                    line.sid if len(src_lines) == 1 else (line.sid, k))
+            wrap_cache[line] = (width, groups, group_ids)
+        out.extend(groups)
         if with_ids:
-            ids.append(line.sid)
+            ids.extend(group_ids)
     # 未闭合块预览行（preview_lines 每次整体替换）——与 committed 行同样按
     # 宽度预 wrap（同一 ``wrap_line`` 真源）：修复前预览行交给 ink 布局换行，
     # 同一内容在「预览→提交」过渡时换行点可能跳变（表格/框线错位）。
