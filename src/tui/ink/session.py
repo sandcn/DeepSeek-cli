@@ -406,10 +406,24 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
         # ★ 增量渲染屏幕高度（方向1）：上次传播给 InkRenderer 的高度（初始 0 →
         #   首帧必触发 set_height 同步，与 renderer 创建时已用当前高度幂等）。
         self._last_render_height: int = 0
-        # ★ 方向3（resize 全量刷新）：终端**宽度**变化置位，_render_frame 消费
-        #   后重置渲染器 prev——宽度变化终端会按新宽度重排旧行，必须整篇全量
-        #   重写而非增量 diff（清屏消息 CLEAR_MSGS 同样置位）。
+        # ★ 方向3（宽度变化整篇重绘）：终端**宽度**变化置位，_render_frame
+        #   消费后清屏并按新宽度**整篇全量重写**全部文档行（``reset(full=True)``，
+        #   2026-12-01 用户需求「终端宽度改变全量刷新所有历史消息」——历史
+        #   消息全部按新宽度重新上屏，超出屏幕高度的行滚入 scrollback）。
+        #   高度**单独**变化仍走 ``_viewport_repaint_pending`` 视口重绘。
+        #   CLEAR_MSGS（内容重放）**不**置本标志——它走独立的
+        #   ``_content_repaint_pending``（同样整篇全量重写，但触发源与输出
+        #   历史基线处理不同）。
         self._resize_pending: bool = False
+        # ★ 2026-12-01（用户需求：/editmsg 重放历史消息须所有历史全量刷新）：
+        #   内容重放标志——CLEAR_MSGS（清空 ``committed_lines`` 后重新渲染
+        #   剩余历史，/editmsg、/deitmsg 编辑确认后）置位，_render_frame 消费
+        #   后调用 ``reset(full=True)`` **整篇全量重写**全部文档行（含全部历史
+        #   消息）。与宽度变化（``_resize_pending``）同样走整篇重写，但两者
+        #   触发源独立：本标志由命令驱动且需归零输出历史基线
+        #   （``reset_content_lines``）；高度单独变化的视口重绘
+        #   （``_viewport_repaint_pending``）不写本标志。
+        self._content_repaint_pending: bool = False
         # ★ 2026-11-02（终端行数变化、宽度不变时不整篇全量刷新）：高度
         #   **单独**变化置位，_render_frame 消费后只重绘可见视口（文档末
         #   height 行）；宽度未变无需按新宽度重排历史，整篇重写只会把全部

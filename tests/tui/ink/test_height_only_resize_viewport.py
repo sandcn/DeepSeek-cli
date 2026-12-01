@@ -1,13 +1,14 @@
-"""终端尺寸变化（宽度/高度）时只重绘可见视口，不整篇全量刷新。
+"""终端**行数单独变化**（宽度不变）时只重绘可见视口，不整篇全量刷新。
 
-需求（2026-11-02 行数单独变化；2026-11-30 扩展到宽度变化）：终端尺寸变化
-时，TUI 不做整篇文档的全量重写——只清屏并写入文档末尾 ``height`` 行
-（可见视口），历史行保留在终端 scrollback 不重复写入。
+需求（2026-11-02）：终端行数变化、宽度不变时，TUI 不做整篇文档的全量重写
+——只清屏并写入文档末尾 ``height`` 行（可见视口），历史行保留在终端
+scrollback 不重复写入。理由：行宽未变，终端不会按新宽度重排旧行，只需把
+底部锚定的可见区重新落到新视口；整篇重写会把全部历史再写一遍（scrollback
+重复副本 + O(文档) 写入）。
 
-宽度变化同样只重绘可见视口：修复前宽度变化走整篇全量重写（ED2 + 全部
-历史行），长会话 resize 一次会在 scrollback 中产生旧/新宽度两份历史副本，
-且写入量 O(文档行数)。行宽未变的历史行留在 scrollback 即可；可见区按新
-宽度重排后重绘。
+★ 宽度变化不走本文件覆盖的路径（2026-12-01 用户需求「终端宽度改变全量刷新
+所有历史消息」）：宽度变化必须整篇全量重写全部历史行，见
+``test_width_change_full_repaint.py``。
 
 验证口径（不依赖 resize 前的屏幕内容）：尺寸变化那一帧的输出喂给**新建的**
 pyte 屏幕（新尺寸）后，屏幕内容必须与「文档末 height 行底部对齐」完全一致
@@ -156,24 +157,7 @@ def test_short_document_height_resize_keeps_bottom_anchor() -> None:
     assert visible == _expected_screen(_doc(5), 24), "文档底部须贴新视口底部"
 
 
-# ── 4. 宽度变化同样只重绘可见视口（不再整篇重写） ──────────
-
-
-def test_width_change_repaints_viewport_only() -> None:
-    h_ = _Harness(doc_lines=30, width=40, height=20)
-
-    data, visible = h_.resize(width=20)
-
-    assert "\x1b[2J" in data
-    # 只写文档末 20 行；宽度变化不再整篇（30 行）重写。
-    assert data.count("\n") == 19, (
-        f"宽度变化应只写可见视口 20 行，实际 {data.count(chr(10)) + 1}"
-    )
-    assert "L00" not in data, "视口外的历史行不得重写（scrollback 保留原副本）"
-    assert visible == _expected_screen(_doc(30), 20)
-
-
-# ── 5. 视口重绘后的增量帧仍按可见区更新 ─────────────────
+# ── 4. 视口重绘后的增量帧仍按可见区更新 ─────────────────
 
 
 def test_incremental_frame_after_viewport_repaint() -> None:
@@ -190,7 +174,7 @@ def test_incremental_frame_after_viewport_repaint() -> None:
     assert h_.lines() == _doc(41)[-20:]
 
 
-# ── 6. 视口重绘后的增长/缩短仍正确（物理缓冲 = 一屏） ────
+# ── 5. 视口重绘后的增长/缩短仍正确（物理缓冲 = 一屏） ────
 
 
 def test_content_growth_and_shrink_after_viewport_repaint() -> None:
@@ -204,7 +188,7 @@ def test_content_growth_and_shrink_after_viewport_repaint() -> None:
         assert h_.lines() == _doc(count)[-20:], f"doc={count}"
 
 
-# ── 7. 渲染器状态：视口重绘后记账与新视口一致 ────────────
+# ── 6. 渲染器状态：视口重绘后记账与新视口一致 ────────────
 
 
 def test_renderer_state_matches_new_viewport() -> None:

@@ -53,8 +53,10 @@ RC ``tui_fixed_bottom_rows=false`` 回退整屏滚动（滚出内容保证进 sc
   - 首帧（``_prev is None``，无前一帧可 diff）；
   - **空帧后的首帧**（``_prev.height == 0``——``full_clear`` /
     ``reset(full=False)`` 软重置后，必须重新执行底部锚定，不能走平移快路径）；
-  - ``reset(viewport_only=True)``（宽度/高度变化 resize 后——只重绘可见
-    视口，即文档末 ``height`` 行，不重写整篇历史，见 ``_write_full``）。
+  - ``reset(viewport_only=True)``（**高度单独变化**——行宽未变，只重绘可见
+    视口，即文档末 ``height`` 行，不重写整篇历史，见 ``_write_full``）；
+  - ``reset(full=True)``（**宽度变化** / 内容重放 CLEAR_MSGS——行宽或内容
+    重建，整篇全量重写全部文档行，历史消息按新宽度重新上屏）。
 **其余所有帧一律走行级 diff 增量路径**——包括 Ctrl+L 清屏后、suspend/resume
 （交互工具独占终端）后、文档高于屏幕的缩短/增长/等高
 （``_rewrite_drifted``/``_grow_drifted`` 物理映射）与缩短/增长/等高**进入屏幕内**
@@ -267,8 +269,8 @@ class InkRenderer(_RendererContentMixin):
         #: 缓冲此后不收缩）。
         self._start_row: int | None = None
         # ★ 2026-10-20（resize 残留修复）：下一次全量写入前先清屏。
-        #   ``reset(full=True)``（仅 resize 使用）置位；``_write_full`` 消费。
-        #   修复前 resize 全量重写只从「新文档起始行」开始逐行覆盖：
+        #   ``reset(full=True)``（宽度变化 / 内容重放）置位；``_write_full``
+        #   消费。修复前 resize 全量重写只从「新文档起始行」开始逐行覆盖：
         #   - 终端对旧帧（旧宽度）的 reflow 会让旧内容占更多物理行，
         #   - 新文档比屏幕矮时旧帧上半部分完全不被覆盖，
         #   屏幕上因此残留半份旧 UI / 行内左右两段来自不同帧（resize 后
@@ -279,10 +281,10 @@ class InkRenderer(_RendererContentMixin):
         # ★ 2026-11-02（终端行数变化、宽度不变时不整篇全量刷新）：下一次
         #   全量写入只重绘**可见视口**（文档末尾 ``height`` 行），不重写整篇
         #   文档（含全部已提交历史）。由会话 ``reset(viewport_only=True)``
-        #   在「高度单独变化」时置位、``_write_full`` 消费；宽度变化仍走整篇
-        #   全量重写（终端按新宽度重排旧行，必须整篇覆盖，见
-        #   ``_clear_before_full``）。重绘范围之外的历史行仍在终端
-        #   scrollback 里原样保留，不重复写入。
+        #   在「高度单独变化」时置位、``_write_full`` 消费；宽度变化走整篇
+        #   全量重写（终端按新宽度重排旧行，且 2026-12-01 用户需求：所有历史
+        #   消息全量刷新，见 ``_clear_before_full`` / ``reset(full=True)``）。
+        #   重绘范围之外的历史行仍在终端 scrollback 里原样保留，不重复写入。
         self._viewport_only_full: bool = False
         #: 上次「单帧重写行数超告警阈值」告警时刻（monotonic）——流式大输出
         #: 可能连续多帧超阈值，按 ``_LARGE_REWRITE_WARN_INTERVAL`` 限频，
@@ -2195,12 +2197,17 @@ class InkRenderer(_RendererContentMixin):
         CRLF 语义一致）。方向1：整帧缓冲单次 write+flush（免逐行 flush
         闪烁/撕裂）。
 
-        ★ 2026-10-20（resize 残留修复）：``reset(full=True)``（resize）后
-        的首次全量写入先写 ``clear_screen()``（ED 2 + 归位，不清 scrollback）
-        再按底部锚定重写——修复前只从新文档起始行逐行覆盖，旧帧（旧宽度，
-        且被终端 reflow 成更多物理行）在屏幕上方/行尾残留，resize 后屏幕
-        出现两份 UI / 行内左右两段来自不同帧。首帧（未经 reset）不清屏，
+        ★ 2026-10-20（resize 残留修复）：``reset(full=True)``（宽度变化 /
+        内容重放）后的首次全量写入先写 ``clear_screen()``（ED 2 + 归位，不清
+        scrollback）再按底部锚定重写——修复前只从新文档起始行逐行覆盖，旧帧
+        （旧宽度，且被终端 reflow 成更多物理行）在屏幕上方/行尾残留，resize
+        后屏幕出现两份 UI / 行内左右两段来自不同帧。首帧（未经 reset）不清屏，
         不会破坏用户终端里已有的历史输出。
+
+        ★ 2026-12-01（用户需求：终端宽度改变全量刷新所有历史消息）：宽度
+        变化走 ``reset(full=True)``——清屏后**整篇重写全部文档行**，历史消息
+        按新宽度重新上屏（超出屏幕高度的行由终端自然滚入 scrollback）。代价：
+        scrollback 出现旧/新宽度两份副本、写入量 O(文档行数)（用户明确接受）。
 
         ★ 2026-11-02（终端行数变化、宽度不变时不整篇全量刷新）：
         ``reset(viewport_only=True)`` 后的全量写入只重绘**可见视口**——取文档
@@ -2585,19 +2592,19 @@ class InkRenderer(_RendererContentMixin):
         Args:
             full: True = 完全重置（``_prev=None``，下次 render 全量写入），
                   下一次全量写入前先清屏（清掉旧帧残留，见 ``_write_full``）；
-                  ★ 2026-11-30：会话的宽度/高度 resize **不再使用** full=True
-                  （改走 ``viewport_only``，避免整篇历史重复写入 scrollback），
-                  本参数保留给外部/测试的全量重建场景。
+                  ★ 2026-12-01：会话在**宽度变化**（``_resize_pending``，用户
+                  需求「终端宽度改变全量刷新所有历史消息」）与**内容重放**
+                  （CLEAR_MSGS，``_content_repaint_pending``）时使用——
+                  整篇全量重写全部文档行，历史消息按新宽度重新上屏。
                   False = 软重置（``_prev=空帧``）——下一帧渲染器视同「未渲染」
                   执行全量写入并重新底部锚定（Ctrl+L 等场景；修复前走平移
                   快路径导致底栏悬空）。
             viewport_only: True = 完全重置，但下次全量写入**只重绘可见视口**
                    （文档末尾 ``height`` 行，不重写整篇文档）。★ 2026-11-02：
-                   终端行数变化时使用；★ 2026-11-30：宽度变化同样使用——
-                   行宽未变的历史行留在 scrollback 即可，整篇重写只会把全部
-                   历史重复写进 scrollback；屏幕内容（末 height 行 + 底部
-                   锚定）与整篇全量重写等价。与 ``full=True`` 同时传时以本
-                   参数为准（视口重绘）。
+                   **高度单独变化**（宽度不变）时使用——行宽未变，终端不会按
+                   新宽度重排旧行，只需把底部锚定的可见区重新落到新视口；
+                   更早的历史行留在 scrollback，不重复写入。与 ``full=True``
+                   同时传时以本参数为准（视口重绘）；会话不会同时传两者。
         """
         if full or viewport_only:
             self._prev = None
@@ -2614,10 +2621,9 @@ class InkRenderer(_RendererContentMixin):
             # ★ 2026-10-20：resize 全量重写前清屏（旧帧残留修复）。
             self._clear_before_full = True
             # ★ 2026-11-02：高度单独变化 → 只重绘可见视口（不整篇重写）。
-            # ★ 2026-11-30（ui 渲染审查修复）：宽度变化同样只重绘可见视口
-            #   ——修复前宽度变化走整篇全量重写（ED2 + 数千行），把整篇历史
-            #   重复写进 scrollback（旧、新宽度两份副本）且长会话卡顿；行宽
-            #   未变的历史行留在 scrollback，可见区按新宽度重排后重绘即可。
+            # ★ 2026-12-01（用户需求：终端宽度改变全量刷新所有历史消息）：
+            #   宽度变化与内容重放**不**走本分支（传 full=True，整篇全量
+            #   重写全部历史行）；``viewport_only`` 仅由高度单独变化使用。
             self._viewport_only_full = bool(viewport_only)
             # ★ 2026-11-30：坐标系/光标基准重置——失效光标目标缓存。
             self._placed_cursor = None

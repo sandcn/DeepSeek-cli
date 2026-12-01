@@ -119,7 +119,12 @@ class _SessionFrameMixin:
     _last_render_width: int
     _last_render_height: int
     _last_size_poll: float
+    #: 终端**宽度**变化待消费：下一帧**整篇全量重写**（reset(full=True)），
+    #: 全部历史消息按新宽度重新上屏（2026-12-01 用户需求）
     _resize_pending: bool
+    #: 内容重放（CLEAR_MSGS：/editmsg 等清空后重新渲染历史）待消费：
+    #: 下一帧**整篇全量重写**（reset(full=True)，所有历史行都刷新上屏）
+    _content_repaint_pending: bool
     #: 终端**行数单独变化**（宽度不变）待消费：只重绘可见视口（2026-11-02）
     _viewport_repaint_pending: bool
     #: 首帧尺寸基准同步标志（InkSession.__init__ 置 True，首帧渲染后置 False）
@@ -189,16 +194,23 @@ class _SessionFrameMixin:
             try:
                 self._apply_fn(self._model, cmd)
                 # ★ 2026-08-15（/editmsg 后渲染错乱修复）：CLEAR_MSGS
-                #   （reset_display 清空聊天块）后置 ``_resize_pending`` ——
-                #   下一帧 ``_render_frame`` 经 reset(full=True) 全量重写。
+                #   （reset_display 清空聊天块）后必须**整篇全量重写**——
                 #   修复前 clear+display 整篇重建（文档高度大减 + 内容全变）
                 #   走 ``_rewrite_drifted`` 漂移路径：首差异行 0 触发底部对齐
                 #   切换，物理缓冲（buf_h）与文档高度严重不匹配（漂移），
                 #   后续增量增长（_grow_drifted）只重写变化行，状态栏/输入区
                 #   等「新旧内容相同」的行不重写 → 屏幕布局错乱（状态栏
                 #   丢失、内容错位）。
+                # ★ 2026-12-01（用户需求：editmsg 后还原消息要所有历史消息
+                #   全量刷新）：CLEAR_MSGS 置**独立**的
+                #   ``_content_repaint_pending``（不复用尺寸变化的
+                #   ``_resize_pending``）——两者是独立触发源：内容重放由命令
+                #   驱动（且需同步归零输出历史基线，见下方
+                #   ``reset_content_lines``），尺寸重绘由每帧尺寸探测驱动；
+                #   拆开后命令路径不依赖尺寸缓存/首帧基准等尺寸状态。两者
+                #   最终都走 ``reset(full=True)`` 整篇全量重写全部文档行。
                 if _get_cmd_id(cmd) == RenderCommand.CLEAR_MSGS:
-                    self._resize_pending = True
+                    self._content_repaint_pending = True
                     # ★ 输出历史基线同步（清屏/重放）：committed_lines 被清空，
                     #   文档行号空间重建——旧基线（已回调内容行数）失效，必须
                     #   归零，否则清屏后重放/新内容会按旧行号区间错位回调
@@ -310,7 +322,8 @@ class _SessionFrameMixin:
         布局不随窗口变化。渲染帧每帧调用本方法（内部按
         ``_SIZE_POLL_INTERVAL`` 节流）：陈旧即重探；宽度变化由调用方
         （``_render_frame_impl``）的 ``width != _last_render_width`` 分支
-        感知 → reflow 已提交行 + 全量重绘 + 向开放通道传播新宽度；
+        感知 → reflow 已提交行 + **整篇全量重写**（``reset(full=True)``，
+        全部历史消息按新宽度重新上屏）+ 向开放通道传播新宽度；
         **高度单独变化**（宽度不变）走 ``_viewport_repaint_pending`` →
         只重绘可见视口（2026-11-02，不整篇重写）。
 
@@ -400,6 +413,7 @@ class _SessionFrameMixin:
         if (
             getattr(self, "_dirty", False)
             or getattr(self, "_resize_pending", False)
+            or getattr(self, "_content_repaint_pending", False)
             or getattr(self, "_viewport_repaint_pending", False)
         ):
             return False
@@ -606,7 +620,7 @@ class _SessionFrameMixin:
         # ★ SIGWINCH 兜底（2026-10-05）：渲染帧主动重探终端尺寸——部分终端/
         #   平台 resize 不发送 SIGWINCH，仅靠 TTL 缓存刷新会使宽度长时间陈旧
         #   （工具卡/布局不跟随窗口）。尺寸变化经下方 ``width !=
-        #   _last_render_width`` 分支触发 reflow + 全量重绘。
+        #   _last_render_width`` 分支触发 reflow + 整篇全量重写。
         self._poll_terminal_size()
         width = self._width_cache.get_width()
         if self._model is not None:
@@ -638,8 +652,13 @@ class _SessionFrameMixin:
             #   renderer（AnsiStreamRenderer.set_width 已实现）传播新宽度——
             #   TOC 边框/表格宽度在 resize 后刷新；已关闭通道 renderer 为
             #   None 跳过。set_width 幂等（重复调用无副作用）。
-            # ★ 方向3（resize 全量刷新）：宽度变化置 ``_resize_pending``——
-            #   终端尺寸变化后旧帧与物理屏幕内容不对齐，须全量重写而非增量 diff。
+            # ★ 方向3（宽度变化整篇重绘）：宽度变化置 ``_resize_pending``——
+            #   行宽变化后旧帧（旧宽度渲染 / 被终端 reflow）与物理屏幕不再
+            #   对齐，且历史消息必须按新宽度重新渲染上屏：下一帧清屏后
+            #   ``reset(full=True)`` **整篇全量重写**全部文档行（超出屏幕高度
+            #   的行由终端自然滚入 scrollback）。2026-12-01 用户需求「终端宽度
+            #   改变全量刷新所有历史消息」——此前只重绘可见视口，屏幕上方的
+            #   历史消息停留在旧宽度内容。高度单独变化仍走视口重绘（见下方）。
             width_changed = False
             if width != self._last_render_width:
                 for renderer in (
@@ -700,21 +719,38 @@ class _SessionFrameMixin:
                     _hooks._notify_window_size(ctx=getattr(self, "_hook_ctx", None))
                 except Exception:
                     _logger.debug("notify_window_size 异常", exc_info=True)
-        # ★ 2026-11-30（ui 渲染审查修复）：宽度变化与高度变化统一走**视口
-        #   重绘**（``reset(viewport_only=True)``）——清屏后只写文档末尾
-        #   ``height`` 行，屏幕内容与底部锚定等价，但不再把整篇历史（含全部
-        #   已提交消息）重复写进终端 scrollback。修复前宽度变化走
-        #   ``reset(full=True)`` 整篇重写：长会话 resize 一次产生旧/新宽度
-        #   两份历史副本，且写入量 O(文档行数)（卡顿）。
-        if getattr(self, "_resize_pending", False) or getattr(
+        # ★ 2026-11-30（ui 渲染审查修复）曾把宽高变化统一改为视口重绘。
+        # ★ 2026-12-01（用户需求：终端宽度改变要全量刷新所有历史消息）：
+        #   **宽度变化**回归 ``reset(full=True)`` **整篇全量重写**——清屏后按
+        #   新宽度重写**全部**文档行（含全部历史消息，超出屏幕高度的行由终端
+        #   自然滚入 scrollback）。理由：行宽变化后旧宽度渲染的历史行（表格/
+        #   代码块等定宽结构由 ``reflow_committed`` 按新宽度重建）必须整篇
+        #   上屏；只重绘文档末 ``height`` 行会让屏幕上方的历史消息停留在旧
+        #   宽度/旧内容。代价（用户明确接受）：长会话 resize 一次会把整篇
+        #   历史重新写入 scrollback（scrollback 出现旧/新宽度两份副本，写入量
+        #   O(文档行数)）。
+        #   **高度单独变化**（宽度不变）仍走视口重绘（``viewport_only``，
+        #   2026-11-02）：行宽未变，终端不会按新宽度重排旧行，只需把底部锚定
+        #   的可见区重新落到新视口。
+        #   内容重放（CLEAR_MSGS）走独立的 ``_content_repaint_pending``，
+        #   同样整篇全量重写。三者同时置位时整篇重写优先（覆盖视口重绘）。
+        content_repaint = bool(getattr(self, "_content_repaint_pending", False))
+        if content_repaint:
+            self._content_repaint_pending = False
+        width_repaint = bool(getattr(self, "_resize_pending", False))
+        if width_repaint:
+            self._resize_pending = False
+        if content_repaint or width_repaint or getattr(
             self, "_viewport_repaint_pending", False
         ):
-            self._resize_pending = False
             self._viewport_repaint_pending = False
             # ★ 2026-10-23（流式高度锁定）：resize/清屏重建文档坐标系——
             #   重置高水位，避免按旧高度补出错误空白。
             lock_reset = True
-            self._ink_renderer.reset(viewport_only=True)
+            if content_repaint or width_repaint:
+                self._ink_renderer.reset(full=True)
+            else:
+                self._ink_renderer.reset(viewport_only=True)
             # ★ 2026-10-20（resize 布局不跟随修复）：本帧禁止空闲帧复用。
             #   修复前 ``_resize_pending`` 在此即被清除，下方
             #   ``_should_reuse_idle_frame`` 看不到 resize 标志；静态状态
@@ -725,7 +761,7 @@ class _SessionFrameMixin:
             self._idle_ok = False
         # ★ 2026-10-20：首帧尺寸基准同步完成——本帧是首次渲染，尺寸已记录为
         #   基准（见上方 width/height 分支），此后尺寸变化按真实 resize 处理
-        #   （宽度/高度均走视口重绘——2026-11-30）。
+        #   （宽度变化整篇全量重写、高度单独变化视口重绘——2026-12-01）。
         if getattr(self, "_first_frame_pending", False):
             self._first_frame_pending = False
         # ★ 空闲帧复用（2026-10-07 性能优化，用户需求）：宿主声明的「静态

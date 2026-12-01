@@ -115,8 +115,14 @@ warning，静默并存会破坏界面。
   （RC `tui_fixed_bottom_rows=true`）——部分终端下滚动区内滚出的行不进入
   scrollback，历史不可回看（`InkRenderer._scroll_grow_reserved` /
   `_insert_shrink_reserved`）。
-- **尺寸变化只重绘可见视口**：宽度/高度变化均 `reset(viewport_only=True)`
-  ——清屏后只写文档末 `height` 行，不把整篇历史重复写进 scrollback。
+- **尺寸变化重绘策略**：**宽度变化**走 `reset(full=True)` **整篇全量重写**
+  （2026-12-01 用户需求「终端宽度改变全量刷新所有历史消息」）——清屏后按
+  新宽度重写全部文档行，历史消息全部重新上屏（超出屏幕高度的行滚入
+  scrollback；代价是 scrollback 出现旧/新宽度两份副本）；**高度单独变化**
+  （宽度不变）走 `reset(viewport_only=True)`——只写文档末 `height` 行，
+  不把整篇历史重复写进 scrollback；CLEAR_MSGS（`/editmsg` 重放）同样走
+  `reset(full=True)` 整篇重写（见 `test_clear_msgs_full_repaint.py`、
+  `test_width_change_full_repaint.py`、`test_height_only_resize_viewport.py`）。
 - **空帧后首帧全量底部锚定**：`full_clear` / `reset(full=False)` 后首帧走
   全量写入（底部对齐），不再走增量平移快路径（修复 Ctrl+L 后底栏悬空）。
 - **字符宽度策略**：`tui_ambiguous_width`（`auto`/`1`/`2`）——East Asian
