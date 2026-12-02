@@ -47,7 +47,7 @@ def _content_to_text(content) -> str:
             btype = block.get("type")
             if btype in ("text", "input_text", "output_text"):
                 parts.append(str(block.get("text", "") or ""))
-            elif btype == "image_url":
+            elif btype in ("image_url", "input_image"):
                 parts.append("[image]")
             elif isinstance(block.get("text"), str):
                 parts.append(block["text"])
@@ -108,7 +108,8 @@ def _convert_messages_for_responses(messages: list) -> tuple[str, list]:
       入口）；
     - ``assistant.tool_calls`` → 独立 ``function_call`` items（``call_id`` 与
       后续 ``function_call_output`` 对应）；
-    - ``tool`` → ``function_call_output``；
+    - ``tool`` → ``function_call_output``（``content`` 为内容块列表时保留
+      ``input_text`` / ``input_image``，图片不被压成文本）；
     - 其余消息 → ``{"type": "message", "role": ..., "content": [...]}``。
     """
     instructions_parts: list[str] = []
@@ -124,10 +125,19 @@ def _convert_messages_for_responses(messages: list) -> tuple[str, list]:
                 instructions_parts.append(text)
             continue
         if role == "tool":
+            # Responses 的 ``function_call_output.output`` 支持「纯字符串」或
+            # 「input_text / input_image 内容块列表」——工具返回的图片必须按
+            # ``input_image`` 透传，否则 read_image / 截图类工具的结果在
+            # Responses 模式下会被压成文本 "[image]"，模型看不到图片。
+            if isinstance(content, list):
+                blocks = _responses_message_content(content, role)
+                output = blocks if blocks else _content_to_text(content)
+            else:
+                output = _content_to_text(content)
             items.append({
                 "type": "function_call_output",
                 "call_id": str(msg.get("tool_call_id", "") or ""),
-                "output": _content_to_text(content),
+                "output": output,
             })
             continue
         if role == "assistant":
@@ -160,18 +170,38 @@ def _convert_messages_for_responses(messages: list) -> tuple[str, list]:
 
 
 def _convert_tools_for_responses(tools) -> list:
-    """OpenAI chat 工具 schema → Responses 扁平工具 schema。"""
+    """OpenAI chat 工具 schema → Responses 扁平工具 schema。
+
+    - ``{"type": "function", "function": {...}}`` → 顶层 ``name`` /
+      ``description`` / ``parameters``（``strict`` 原样保留）；
+    - 已经是扁平 function 工具（``{"type": "function", "name": ...}``）原样
+      补齐可选字段；
+    - 非 function 工具（``web_search`` / ``custom`` 等）原样透传，**不得**
+      被改写成空名 function 工具（否则服务端会把内置工具当函数工具处理）。
+    """
     result: list[dict] = []
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
-        func = tool.get("function", tool)
-        result.append({
+        if "function" in tool:
+            func = tool.get("function") or {}
+        elif tool.get("type") in (None, "function"):
+            func = tool
+        else:
+            result.append(dict(tool))
+            continue
+        if not isinstance(func, dict):
+            continue
+        item: dict = {
             "type": "function",
             "name": str(func.get("name", "") or ""),
             "description": str(func.get("description", "") or ""),
             "parameters": func.get("parameters") or {},
-        })
+        }
+        strict = func.get("strict", tool.get("strict"))
+        if strict is not None:
+            item["strict"] = strict
+        result.append(item)
     return result
 
 
@@ -202,12 +232,88 @@ def _extract_responses_usage(raw_usage) -> dict | None:
         miss = int(miss_raw) if miss_raw is not None else None
     except (TypeError, ValueError):
         miss = None
+    if miss is not None:
+        # 服务端异常值防御：未命中数不得超过输入总数（否则 /usage 展示错乱）
+        miss = max(0, min(miss, input_tokens))
     return {
         "input": input_tokens,
         "output": output_tokens,
         "input_cache_hit": cached,
-        "input_cache_miss": max(0, miss) if miss is not None else max(input_tokens - cached, 0),
+        "input_cache_miss": miss if miss is not None else max(input_tokens - cached, 0),
     }
+
+
+def _parse_responses_arguments(raw_args) -> dict | None:
+    """Responses ``function_call.arguments`` → 参数字典（解析失败返回 None）。
+
+    DeepSeek 文档中该字段类型为 ``string | object``（服务端可直接返回 JSON
+    对象）；非对象 JSON / 非法 JSON 一律返回 None，由调用方标记解析失败并
+    触发重试——不得静默退化为 ``{}``（工具会收到空参数并可能做出错误操作）。
+    """
+    if isinstance(raw_args, dict):
+        return raw_args
+    if raw_args is None:
+        return {}
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if not text:
+            return {}
+        try:
+            value = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def _extract_responses_output_items(output) -> tuple[str, str, list, list]:
+    """Responses ``output`` 数组 → ``(content, reasoning, tool_calls, failed_ids)``。
+
+    ``message`` item 之间以空行分隔（多 item 可能是 commentary + final_answer，
+    直接拼接会粘连）；``reasoning`` 的 ``summary`` / ``reasoning_text`` 与
+    ``message`` 的 ``output_text`` / ``refusal`` 均纳入；``function_call`` 的
+    ``arguments`` 支持 string / object 两种形态。
+    """
+    message_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls: list[dict] = []
+    failed_ids: list[str] = []
+    for item in output or []:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            texts: list[str] = []
+            for block in item.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype in ("output_text", "text"):
+                    texts.append(str(block.get("text", "") or ""))
+                elif btype == "refusal":
+                    texts.append(str(block.get("refusal") or block.get("text") or ""))
+            text = "".join(texts)
+            if text:
+                message_parts.append(text)
+        elif itype == "reasoning":
+            for summary in item.get("summary") or []:
+                if isinstance(summary, dict):
+                    reasoning_parts.append(str(summary.get("text", "") or ""))
+            for block in item.get("content") or []:
+                if isinstance(block, dict) and block.get("type") in ("reasoning_text", "text"):
+                    reasoning_parts.append(str(block.get("text", "") or ""))
+        elif itype == "function_call":
+            call_id = str(item.get("call_id") or item.get("id") or "")
+            arguments = _parse_responses_arguments(item.get("arguments", ""))
+            if arguments is None:
+                failed_ids.append(call_id)
+                continue
+            tool_calls.append({
+                "id": call_id,
+                "name": str(item.get("name", "") or ""),
+                "arguments": arguments,
+            })
+    return "\n\n".join(message_parts), "".join(reasoning_parts), tool_calls, failed_ids
 
 
 def effective_api_type() -> str:
@@ -222,16 +328,27 @@ def effective_api_type() -> str:
 _RESPONSES_TOOL_KEY = "tool_{}"
 
 
-def _responses_tool_index(chunk: dict, state: dict) -> int:
-    """定位 Responses 工具调用事件对应的 output_index。"""
+def _responses_tool_index(chunk: dict, state: dict) -> int | None:
+    """定位 ``function_call_arguments.delta`` 所属的工具序号（无法定位返回 None）。
+
+    ``output_index`` 是响应 output 数组的稀疏下标（文本 message 也占位），
+    不能直接当工具序号——``output_item.added`` 时按出现顺序分配 0..n-1 的
+    工具序号，并建立 ``output_index`` / ``item_id`` 两种映射。
+
+    返回 ``None`` 表示事件既无 output_index 也无已注册 item_id（非规范网关）：
+    调用方以 ``-1`` 兜底聚合，**不得**回退到 0——否则多个工具的参数会全部
+    并入 ``tool_0``，工具名 / ID 互相覆盖、参数串流。
+    """
     raw = chunk.get("output_index")
     if isinstance(raw, int):
-        return raw
+        mapping = state.get("output_to_tool")
+        if isinstance(mapping, dict) and raw in mapping:
+            return int(mapping[raw])
     item_id = str(chunk.get("item_id") or "")
-    mapping = state.get("item_index")
+    mapping = state.get("item_tool_index")
     if item_id and isinstance(mapping, dict) and item_id in mapping:
         return int(mapping[item_id])
-    return 0
+    return None
 
 
 def _parse_openai_stream_chunk(chunk: dict) -> dict:
@@ -408,17 +525,21 @@ class BaseLLMAdapter(ABC):
         与 :meth:`build_request_kwargs` 的差异：
 
         - 消息 → ``input`` items + ``instructions``（system 提词）；
-        - 工具 → 扁平 ``{"type": "function", "name": ..., "parameters": ...}``；
+        - 工具 → 扁平 ``{"type": "function", "name": ..., "parameters": ...}``
+          （``strict`` 保留，非 function 工具原样透传）；
         - ``max_tokens`` → ``max_output_tokens``；不发 Chat Completions 特有的
           ``stream_options``（Responses 在 ``response.completed`` 中自带 usage）；
-        - 思考级别 → ``reasoning.effort``（``max`` 映射为 ``high``；思考模式
-          关闭时不发送，交给服务端默认）。
+        - ``store: false``——本项目每轮回传完整历史（无状态），不需要服务端
+          存储响应；OpenAI 默认会保留 30 天，显式关闭以保护隐私（DeepSeek
+          文档声明该字段不支持并被静默忽略，响应恒为 ``store: false``）；
+        - 思考级别 → ``reasoning.effort``（见 :meth:`_responses_reasoning_effort`：
+          关闭思考发 ``none``；``max`` 在 OpenAI 映射 ``high``，DeepSeek 原样发送）。
 
         默认实现适用于全部 OpenAI 兼容 provider（DeepSeek / GLM / MiMo /
         custom 等）；子类可覆盖以适配 provider 特有能力。
         """
         instructions, input_items = _convert_messages_for_responses(messages)
-        kwargs: dict[str, Any] = {"model": model, "input": input_items}
+        kwargs: dict[str, Any] = {"model": model, "input": input_items, "store": False}
         if instructions:
             kwargs["instructions"] = instructions
         if tools:
@@ -437,57 +558,78 @@ class BaseLLMAdapter(ABC):
             temperature = request_temperature()
             if temperature is not None:
                 kwargs["temperature"] = float(temperature)
-            if thinking_enabled():
-                effort = str(effective_reasoning_effort() or "").strip().lower()
-                kwargs["reasoning"] = {"effort": "high" if effort == "max" else effort}
+            effort = self._responses_reasoning_effort(
+                effective_reasoning_effort(), thinking_enabled(),
+            )
+            if effort:
+                kwargs["reasoning"] = {"effort": effort}
         except Exception:
             pass
         return kwargs
 
+    def _responses_reasoning_effort(
+        self, effort: str, thinking_on: bool,
+    ) -> str | None:
+        """思考级别 → Responses ``reasoning.effort``（``None`` = 不发送）。
+
+        基类按 OpenAI Responses 语义：``max`` 不在允许值内（``minimal`` /
+        ``low`` / ``medium`` / ``high`` / ``none``），映射为 ``high``；思考
+        模式关闭时显式发送 ``none``——**省略该字段等于不关闭**（服务端默认
+        开启思考），这正是「Ctrl+T 关闭思考后 Responses 仍在思考」的根因。
+
+        provider 特有映射（如 DeepSeek 支持 ``max`` 且 ``medium`` → ``high``）
+        由子类覆盖。
+        """
+        if not thinking_on:
+            return "none"
+        value = str(effort or "").strip().lower()
+        if not value:
+            return None
+        return "high" if value == "max" else value
+
     def parse_responses_response(self, response: dict) -> dict:
         """解析 Responses 非流式响应为统一格式。
 
-        ``output`` 数组包含 ``message``（``output_text``）、``reasoning``
-        （``summary`` / ``reasoning_text``）与 ``function_call`` 三类 item。
+        ``output`` 数组包含 ``message``（``output_text`` / ``refusal``）、
+        ``reasoning``（``summary`` / ``reasoning_text``）与 ``function_call``
+        三类 item。
+
+        Raises:
+            APIError: ``status == "failed"`` 时按 ``error`` 分类抛出（流式路径
+                同语义）；``status == "incomplete"`` 且没有任何可用内容时抛
+                :class:`ResponseIncompleteError`（不可重试——重发只会再次被
+                截断 / 过滤）。
         """
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tool_calls: list[dict] = []
-        output = response.get("output") if isinstance(response, dict) else None
-        for item in output or []:
-            if not isinstance(item, dict):
-                continue
-            itype = item.get("type")
-            if itype == "message":
-                for block in item.get("content") or []:
-                    if isinstance(block, dict) and block.get("type") in ("output_text", "text"):
-                        content_parts.append(str(block.get("text", "") or ""))
-            elif itype == "reasoning":
-                for summary in item.get("summary") or []:
-                    if isinstance(summary, dict):
-                        reasoning_parts.append(str(summary.get("text", "") or ""))
-                for block in item.get("content") or []:
-                    if isinstance(block, dict) and block.get("type") in ("reasoning_text", "text"):
-                        reasoning_parts.append(str(block.get("text", "") or ""))
-            elif itype == "function_call":
-                raw_args = item.get("arguments", "")
-                try:
-                    arguments = json.loads(raw_args) if isinstance(raw_args, str) and raw_args else {}
-                except (json.JSONDecodeError, TypeError):
-                    arguments = {"raw": raw_args}
-                tool_calls.append({
-                    "id": str(item.get("call_id") or item.get("id") or ""),
-                    "name": str(item.get("name", "") or ""),
-                    "arguments": arguments if isinstance(arguments, dict) else {},
-                })
-        usage = _extract_responses_usage(response.get("usage")) if isinstance(response, dict) else None
+        if not isinstance(response, dict):
+            response = {}
+        status = str(response.get("status") or "").strip().lower()
+        if status == "failed":
+            from ..errors import classify_stream_error
+
+            raise classify_stream_error(response)
+
+        content, reasoning, tool_calls, failed_ids = _extract_responses_output_items(
+            response.get("output")
+        )
+        usage = _extract_responses_usage(response.get("usage"))
+        if usage is None:
+            usage = {"input": 0, "output": 0, "input_cache_hit": 0, "input_cache_miss": 0}
+        if failed_ids:
+            usage["_parse_failed_ids"] = failed_ids
+        if status == "incomplete":
+            details = response.get("incomplete_details")
+            reason = ""
+            if isinstance(details, dict):
+                reason = str(details.get("reason") or "")
+            if not content and not reasoning and not tool_calls:
+                from ..errors import ResponseIncompleteError
+
+                raise ResponseIncompleteError(reason)
+            usage["_incomplete_reason"] = reason
         return {
-            "content": "".join(content_parts),
-            "reasoning_content": "".join(reasoning_parts),
-            "usage": usage or {
-                "input": 0, "output": 0,
-                "input_cache_hit": 0, "input_cache_miss": 0,
-            },
+            "content": content,
+            "reasoning_content": reasoning,
+            "usage": usage,
             "tool_calls": tool_calls,
         }
 
@@ -496,11 +638,23 @@ class BaseLLMAdapter(ABC):
     ) -> dict:
         """Responses SSE 事件 → 统一增量格式（供 AsyncStreamPipeline 消费）。
 
-        支持事件：``response.created`` / ``response.output_item.added`` /
-        ``response.output_text.delta`` / ``response.reasoning_*_text.delta`` /
-        ``response.function_call_arguments.delta`` / ``response.completed`` /
-        ``response.incomplete``；``response.failed`` / ``error`` 抛可重试的
-        ``ServerError``（交由重试层处理）。
+        支持事件：
+
+        - ``response.created``（清空本流累积状态）；
+        - ``response.output_item.added``（分配工具序号 + 注册 output_index /
+          item_id 映射）；
+        - ``response.output_text.delta`` / ``response.refusal.delta``；
+        - ``response.reasoning_text.delta`` / ``response.reasoning_summary_text.delta``；
+        - ``response.function_call_arguments.delta``（按工具序号累积，已收到
+          added 完整参数时忽略重复 delta）；
+        - ``response.output_text.done`` / ``response.reasoning_*_done`` /
+          ``response.function_call_arguments.done`` / ``response.output_item.done``
+          ——作为 ``final_content`` / ``final_reasoning`` / ``final_tool_calls``
+          下发，供管线在「网关只发终态、不发 delta」或「末尾 delta 丢失」时回退；
+        - ``response.completed`` / ``response.incomplete``（usage + 最终 output
+          回退 + 终态标记）；
+        - ``response.failed`` / ``error``：按 :func:`classify_stream_error` 抛
+          语义化异常（429 / 403 / 400 / 5xx 分类，不再统一 503）。
 
         Args:
             chunk: 单个 Responses SSE 事件 dict。
@@ -527,27 +681,46 @@ class BaseLLMAdapter(ABC):
             item = chunk.get("item") or {}
             if not isinstance(item, dict):
                 return result
-            idx = chunk.get("output_index", 0)
-            if item.get("id"):
-                acc.setdefault("item_index", {})[str(item["id"])] = idx
-            if item.get("type") == "function_call":
-                key = _RESPONSES_TOOL_KEY.format(idx)
-                entry = acc.setdefault(key, {"id": "", "name": "", "args": ""})
-                entry["id"] = str(item.get("call_id") or item.get("id") or "")
-                entry["name"] = str(item.get("name", "") or "")
-                # 少数实现会在 added 中直接给出完整参数；非空时作为一次完整
-                # 增量下发（正常流式实现此处为空串，随后由 arguments.delta 累积）。
-                full_args = item.get("arguments")
-                if isinstance(full_args, str) and full_args:
-                    result["tool_calls"] = [{
-                        "index": idx,
-                        "id": entry["id"],
-                        "function": {"name": entry["name"], "arguments": full_args},
-                    }]
+            output_index = chunk.get("output_index", 0)
+            item_id = str(item.get("id") or "")
+            if item.get("type") != "function_call":
+                # 文本 / 推理 item 只登记 output_index（工具序号只分配给
+                # function_call，避免 output_index 的稀疏占位把工具拆散）。
+                if item_id:
+                    acc.setdefault("item_index", {})[item_id] = output_index
+                return result
+
+            seq = int(acc.get("tool_count", 0) or 0)
+            acc["tool_count"] = seq + 1
+            if isinstance(output_index, int):
+                acc.setdefault("output_to_tool", {})[output_index] = seq
+            if item_id:
+                acc.setdefault("item_tool_index", {})[item_id] = seq
+            key = _RESPONSES_TOOL_KEY.format(seq)
+            entry = acc.setdefault(key, {"id": "", "name": "", "args": ""})
+            entry["id"] = str(item.get("call_id") or item.get("id") or "")
+            entry["name"] = str(item.get("name", "") or "")
+            # 少数实现会在 added 中直接给出完整参数（随后仍可能补发重复的
+            # delta）——记入累积并标记 args_complete，delta 分支据此去重，
+            # 修复「added 完整参数 + delta」被重复追加成非法 JSON 的问题。
+            full_args = item.get("arguments")
+            if isinstance(full_args, str) and full_args:
+                entry["args"] = full_args
+                entry["args_complete"] = True
+                result["tool_calls"] = [{
+                    "index": seq,
+                    "id": entry["id"],
+                    "function": {"name": entry["name"], "arguments": full_args},
+                }]
             return result
 
         if etype == "response.output_text.delta":
             result["content"] = str(chunk.get("delta", "") or "")
+            return result
+
+        if etype == "response.refusal.delta":
+            # 模型明确拒绝：与正文同等呈现（不能当空响应 → 无限重发）
+            result["refusal"] = str(chunk.get("delta", "") or "")
             return result
 
         if etype in ("response.reasoning_summary_text.delta",
@@ -557,9 +730,21 @@ class BaseLLMAdapter(ABC):
 
         if etype == "response.function_call_arguments.delta":
             idx = _responses_tool_index(chunk, acc)
+            if idx is None:
+                # 无法定位（非规范网关）：聚合到 -1，最终 output 会以
+                # final_tool_calls 校正；不得回退 0 以免多工具参数互相覆盖。
+                idx = -1
+                acc["tool_params_unresolved"] = True
             key = _RESPONSES_TOOL_KEY.format(idx)
             entry = acc.setdefault(key, {"id": "", "name": "", "args": ""})
             delta = str(chunk.get("delta", "") or "")
+            if not delta:
+                return result
+            if entry.get("args_complete"):
+                # added 已给完整参数：重复 delta 直接忽略（去重）
+                if delta in entry["args"] or entry["args"].startswith(delta):
+                    return result
+                entry.pop("args_complete", None)
             entry["args"] += delta
             result["tool_calls"] = [{
                 "index": idx,
@@ -568,25 +753,123 @@ class BaseLLMAdapter(ABC):
             }]
             return result
 
+        if etype == "response.function_call_arguments.done":
+            idx = _responses_tool_index(chunk, acc)
+            if idx is None:
+                idx = -1
+            key = _RESPONSES_TOOL_KEY.format(idx)
+            entry = acc.get(key) or {"id": "", "name": "", "args": ""}
+            arguments = chunk.get("arguments")
+            if isinstance(arguments, str) and arguments:
+                entry["args"] = arguments
+                entry["args_complete"] = True
+            name = str(chunk.get("name") or entry.get("name") or "")
+            call_id = str(chunk.get("item_id") or entry.get("id") or "")
+            result["final_tool_calls"] = [{
+                "index": idx,
+                "id": call_id,
+                "name": name,
+                "arguments": entry.get("args", ""),
+            }]
+            return result
+
+        if etype == "response.output_text.done":
+            text = str(chunk.get("text", "") or "")
+            if text:
+                result["final_content"] = text
+            return result
+
+        if etype in ("response.reasoning_text.done",
+                     "response.reasoning_summary_text.done"):
+            text = str(chunk.get("text", "") or "")
+            if text:
+                result["final_reasoning"] = text
+            return result
+
+        if etype == "response.output_item.done":
+            item = chunk.get("item") or {}
+            if not isinstance(item, dict):
+                return result
+            if item.get("type") == "message":
+                text = "".join(
+                    str(block.get("text", "") or "")
+                    for block in item.get("content") or []
+                    if isinstance(block, dict)
+                    and block.get("type") in ("output_text", "text")
+                )
+                if text:
+                    result["final_content"] = text
+            elif item.get("type") == "function_call":
+                idx = _responses_tool_index(chunk, acc)
+                if idx is None:
+                    idx = -1
+                arguments = item.get("arguments")
+                if isinstance(arguments, str) and arguments:
+                    key = _RESPONSES_TOOL_KEY.format(idx)
+                    entry = acc.setdefault(key, {"id": "", "name": "", "args": ""})
+                    entry["args"] = arguments
+                    entry["args_complete"] = True
+                result["final_tool_calls"] = [{
+                    "index": idx,
+                    "id": str(item.get("call_id") or item.get("id") or ""),
+                    "name": str(item.get("name", "") or ""),
+                    "arguments": str(arguments or ""),
+                }]
+            return result
+
         if etype in ("response.completed", "response.incomplete"):
             resp = chunk.get("response") or {}
-            usage = _extract_responses_usage(
-                resp.get("usage") if isinstance(resp, dict) else None
-            )
+            if not isinstance(resp, dict):
+                resp = {}
+            usage = _extract_responses_usage(resp.get("usage"))
             if usage is not None:
                 result["usage"] = usage
+            # 终态 output 回退：网关只发终态（无 delta）或末尾 delta 丢失时
+            # 由管线按「补差 / 替换」吸收，不覆盖已渲染内容。
+            content, reasoning, tool_calls, _failed = _extract_responses_output_items(
+                resp.get("output")
+            )
+            if content:
+                result["final_content"] = content
+            if reasoning:
+                result["final_reasoning"] = reasoning
+            if tool_calls:
+                result["final_tool_calls"] = [
+                    {
+                        "index": i,
+                        "id": tc["id"],
+                        "name": tc["name"],
+                        "arguments": _tool_arguments_text(tc["arguments"]),
+                    }
+                    for i, tc in enumerate(tool_calls)
+                ]
+            if etype == "response.incomplete":
+                details = resp.get("incomplete_details")
+                reason = (
+                    str(details.get("reason") or "")
+                    if isinstance(details, dict) else ""
+                )
+                result["stream_status"] = "incomplete"
+                result["incomplete_reason"] = reason
+                acc["incomplete"] = True
+                acc["incomplete_reason"] = reason
+            else:
+                result["stream_status"] = "completed"
             return result
 
         if etype in ("response.failed", "error"):
+            from ..errors import classify_stream_error
+
             payload = chunk.get("response") if etype == "response.failed" else chunk
             payload = payload if isinstance(payload, dict) else {}
             error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
-            message = (
+            message = str(
                 error.get("message") or error.get("code") or error.get("type")
                 or etype
             )
-            from ..errors import ServerError
-            raise ServerError(503, f"Responses API 错误: {message}")
+            acc["failed"] = True
+            acc["failure_message"] = message
+            raise classify_stream_error(payload)
 
         return result
 

@@ -125,6 +125,45 @@ class EmptyResponseError(APIError):
         return self.message
 
 
+class ResponseIncompleteError(APIError):
+    """响应未完成（``response.incomplete``）且没有任何可用内容——**不可重试**。
+
+    与 :class:`EmptyResponseError` 的区别：空响应是「什么都没拿到」（瞬时抖动，
+    原样重发可恢复）；响应未完成（``max_output_tokens`` / ``content_filter``）
+    是**确定性结果**——原样重发只会再次被同样截断 / 过滤，必须作为不可重试
+    错误呈现，避免交互主对话落入「无限空响应重试」。
+    """
+
+    def __init__(self, reason: str = "", message: str | None = None):
+        self.reason = str(reason or "")
+        super().__init__(
+            200,
+            message or f"响应未完成（{describe_incomplete_reason(self.reason)}）",
+        )
+
+    @property
+    def retryable(self) -> bool:
+        return False
+
+    def __str__(self) -> str:
+        return self.message
+
+
+#: ``response.incomplete`` 的 ``incomplete_details.reason`` → 可读说明。
+_INCOMPLETE_REASON_TEXT = {
+    "max_output_tokens": "达到 max_output_tokens 输出上限",
+    "content_filter": "内容被安全过滤",
+}
+
+
+def describe_incomplete_reason(reason) -> str:
+    """响应未完成原因 → 可读说明（未知原因原样返回）。"""
+    text = str(reason or "").strip()
+    if not text:
+        return "未知原因"
+    return _INCOMPLETE_REASON_TEXT.get(text, text)
+
+
 # ── 状态码 → 用户可操作的提示 ────────────────────────────────
 #
 # 「一切皆插件」：提示文案上移为表现层数据注册表（``presentation_data`` →
@@ -183,6 +222,66 @@ def classify_http_error(status_code: int, message: str, *, retry_after=None) -> 
     if status_code in RETRYABLE_HTTP_STATUS:
         return ServerError(status_code, message, retry_after=retry_after)
     return APIError(status_code, message, retry_after=retry_after)
+
+
+def classify_stream_error(payload) -> APIError:
+    """把流内错误帧（``error`` 事件 / ``response.failed``）分类为语义化异常。
+
+    Responses 协议在 HTTP 200 的 SSE 流里以错误事件报告失败；OpenAI / Azure
+    文档给出的 ``error.type`` 为 ``server_error`` / ``too_many_requests`` /
+    ``forbidden`` / ``user_error``，另有 ``code=content_filter`` 等业务码。
+
+    此前统一压成 ``ServerError(503)``——429 / 403 / 400 也会被瞬时错误重试
+    预算（``MAX_RETRIES``，默认 10 次 × 30s 退避）反复重发，鉴权失败与内容
+    过滤也会被错误地当作「服务端过载」。本函数按 ``type`` / ``code`` /
+    ``status`` 还原真实类别，使不可重试错误快速失败、429 尊重速率限制语义。
+
+    Args:
+        payload: 错误帧 dict，可以是 ``{"type": "error", "error": {...}}``、
+            ``{"error": {...}}``，或直接是 ``error`` 对象本身。
+
+    Returns:
+        语义化 :class:`APIError`（调用方直接 ``raise``）。
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    inner = payload.get("error") if isinstance(payload.get("error"), dict) else None
+    err = inner or payload
+    message = str(
+        err.get("message") or err.get("code") or err.get("type") or "流式响应错误"
+    )
+    etype = str(err.get("type") or "").strip().lower()
+    code = str(err.get("code") or "").strip().lower()
+    status = err.get("status")
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+
+    # 内容过滤：确定性拒绝，重试无意义（DeepSeek / OpenAI 均以 400 语义返回）
+    if code == "content_filter":
+        return InvalidRequestError(400, message)
+    if code in ("invalid_request_error", "invalid_value", "missing_required_parameter"):
+        return InvalidRequestError(400, message)
+    if code in ("invalid_api_key", "authentication_error"):
+        return AuthError(401, message)
+    if code == "model_not_found":
+        return NotFoundError(404, message)
+    if etype == "too_many_requests" or status == 429 or code in (
+        "rate_limit_exceeded", "insufficient_quota",
+    ):
+        return RateLimitError(message)
+    if etype == "forbidden" or status == 403:
+        return AuthError(403, message)
+    if etype in ("user_error", "invalid_request_error") or status in (400, 422):
+        return InvalidRequestError(status or 400, message)
+    if status == 401:
+        return AuthError(401, message)
+    if status == 404:
+        return NotFoundError(404, message)
+    if etype in ("server_error", "internal_error") or status in (500, 502, 503, 504):
+        return ServerError(status or 500, message)
+    # 未知类别保守按可重试处理（保持既有「瞬时错误」默认，避免误伤网关抖动）
+    return ServerError(status or 503, message)
 
 
 # ── 重试判定 ────────────────────────────────────────────────
@@ -309,9 +408,11 @@ def format_user_error(exc: BaseException) -> str:
 __all__ = [
     "APIError", "RateLimitError", "AuthError", "NotFoundError",
     "InvalidRequestError", "ServerError", "EmptyResponseError",
+    "ResponseIncompleteError",
     "CONNECTION_ERRORS", "RETRYABLE_HTTP_STATUS",
     "RETRY_AFTER_CAP", "MAX_BACKOFF_SEC",
     "EMPTY_RESPONSE_BASE_DELAY", "EMPTY_RESPONSE_MAX_DELAY",
-    "classify_http_error", "is_retryable", "parse_retry_after",
+    "classify_http_error", "classify_stream_error", "describe_incomplete_reason",
+    "is_retryable", "parse_retry_after",
     "compute_retry_delay", "compute_empty_response_delay", "format_user_error",
 ]

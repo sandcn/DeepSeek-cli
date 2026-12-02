@@ -180,5 +180,25 @@ class DeepSeekAdapter(BaseLLMAdapter):
     # （_parse_openai_stream_chunk），DeepSeek 的 SSE 格式与 OpenAI 兼容，
     # 使用标准 choices[0].delta 格式解析，无需重复定义。
 
+    # ── Responses API 思考级别映射 ──────────────────────
+
+    def _responses_reasoning_effort(
+        self, effort: str, thinking_on: bool,
+    ) -> str | None:
+        """DeepSeek Responses 的 ``reasoning.effort`` 映射。
+
+        官方取值 ``none / low / high / max``（``minimal`` → ``low``，
+        ``medium`` / ``xhigh`` → ``high``）；与 OpenAI 不同，DeepSeek **支持
+        ``max``**，不得降级为 ``high``（否则全局默认 ``reasoning_effort=max``
+        实际只按 high 思考）。思考模式关闭时显式发送 ``none``——不传等于
+        服务端默认开启思考。
+        """
+        if not thinking_on:
+            return "none"
+        value = str(effort or "").strip().lower()
+        if not value:
+            return None
+        return {"minimal": "low", "medium": "high", "xhigh": "high"}.get(value, value)
+
     def __repr__(self) -> str:
         return "<DeepSeekAdapter>"

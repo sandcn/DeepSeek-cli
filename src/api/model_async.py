@@ -253,6 +253,18 @@ async def _call_sync_async(
     reasoning_content = parsed.get("reasoning_content", "")
     usage = parsed.get("usage", {"input": 0, "output": 0})
     tool_calls = parsed.get("tool_calls", [])
+    # Responses 非流式截断：有正文但 ``status=incomplete`` 时明确提示——不能
+    # 把半截输出当完整回答（工具参数也可能在半截处，不进入执行）。
+    incomplete_reason = str(usage.pop("_incomplete_reason", "") or "")
+    if incomplete_reason:
+        from .errors import describe_incomplete_reason
+
+        note = describe_incomplete_reason(incomplete_reason)
+        if content:
+            content += f" (响应被截断：{note})"
+        else:
+            content = f"(响应被截断：{note})"
+        tool_calls = []
 
     # ★ 真实输入 token 校准上下文使用率（2026-10「main 上下文百分比统计
     #   不准」修复）——非流式路径同样把 usage.input 交给 core 作权威基线。

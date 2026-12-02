@@ -195,7 +195,27 @@ API 密钥 / 接口地址 / 模型名 / 提供商只能通过模型档案配置�
 > `/responses` 端点请求（消息转 `input` items + `instructions`、工具转扁平
 > `function` schema、`max_tokens` 映射 `max_output_tokens`、思考级别映射
 > `reasoning.effort`），流式解析 `response.output_text.delta` /
-> `response.function_call_arguments.delta` / `response.completed` 等事件。
+> `response.refusal.delta` / `response.function_call_arguments.delta` /
+> `response.completed` 等事件。关键行为：
+>
+> - **无状态回放**：请求体固定携带 `store: false`（每轮回传完整历史，不依赖
+>   服务端存储；DeepSeek 忽略该字段）；
+> - **思考开关**：`Ctrl+T` 关闭时显式发送 `reasoning.effort = "none"`（省略
+>   该字段等于服务端默认开启思考）；开启时按档案 `reasoning_effort` 映射——
+>   DeepSeek 原样支持 `max`（`medium` → `high`），OpenAI 语义下 `max` → `high`；
+> - **图片输出**：工具结果（如 `read_image`）经 `function_call_output.output`
+>   以 `input_text` / `input_image` 内容块回传，模型可见图片（不再压成文本）；
+> - **截断 / 失败**：`response.incomplete`（`max_output_tokens` /
+>   `content_filter`）与 `response.failed` 视为输出不完整——**丢弃未完成的
+>   工具调用**（避免执行半截参数），并在正文追加「响应被截断 / 响应失败」
+>   提示，不进入空响应无限重试；
+> - **终态回退**：网关只发 `response.completed` / `output_text.done`（无 delta）
+>   时按最终 output 补齐正文与工具参数；
+> - **错误分类**：流内 `error` 事件按 `error.type` / `code` 还原 429 / 403 /
+>   400 / 5xx（不再统一按 503 重试）。
+>
+> `Responses API` 仅适用于 OpenAI 兼容提供商；`anthropic` / `ollama` 提供商
+> 选择该类型会在保存时被拒绝（这些端点没有 `/responses` 接口）。
 
 
 > 模型名以 `ollama` 开头时按 `OllamaAdapter` 路由（本地 Ollama 部署，默认

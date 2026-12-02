@@ -338,7 +338,18 @@ def validate_profile(profile, profiles, index=None) -> str:
         return f"思考级别必须是 {'/'.join(REASONING_EFFORT_LEVELS)} 或留空"
     profile["reasoning_effort"] = effort
     profile["multimodal"] = _normalize_multimodal(profile.get("multimodal", ""))
-    profile["api_type"] = normalize_api_type(profile.get("api_type", ""))
+    api_type = normalize_api_type(profile.get("api_type", ""))
+    if api_type == API_TYPE_RESPONSES:
+        # Responses API（/responses）是 OpenAI 协议；Anthropic（/v1/messages）
+        # 与 Ollama 原生端点没有该接口——放行只会在请求时得到 404，且请求体
+        # （input/instructions）也不兼容。保存前拦截并给出可操作提示。
+        provider = resolve_provider(profile, "")
+        if provider in ("anthropic", "ollama"):
+            return (
+                f"Responses API 不支持 {provider} 提供商，"
+                "请改用 Completions API 或 OpenAI 兼容提供商"
+            )
+    profile["api_type"] = api_type
     return ""
 
 

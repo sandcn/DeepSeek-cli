@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 import time
@@ -20,7 +21,7 @@ from ..client_async import (
     chat_completions_async, chat_completions_async_anthropic,
     chat_completions_async_responses, _CONNECTION_ERRORS,
 )
-from ..errors import EmptyResponseError
+from ..errors import EmptyResponseError, describe_incomplete_reason
 from ..tokens import estimate_tokens
 from ..interrupt_async import is_interrupted_async
 from ..stats import (
@@ -29,7 +30,7 @@ from ..stats import (
     _notify_stream_ended,
     _notify_stream_progress,
 )
-from ..stream_parse import convert_tool_calls_map_with_status
+from ..stream_parse import convert_tool_calls_map_with_status, full_args_str
 from .context import StreamContext
 from .registry import resolved_stream_handler
 from ...core.constants import YELLOW, RESET
@@ -228,8 +229,15 @@ def is_empty_stream_result(ctx: StreamContext) -> bool:
 
     中断路径（ESC / 工具参数接收中断 / task 取消）不算空响应：那些路径下
     ``_build_result`` 会给出「(已中断」语义的正文，属于**有效**结果。
+
+    ``response.failed`` / ``response.incomplete`` 同样不算空响应：它们是
+    **确定性的失败 / 截断**，``_build_result`` 会落明确的失败 / 截断提示；
+    若当作空响应抛 ``EmptyResponseError``，交互主对话会按「空响应」无限
+    重发一个注定失败/被截断的请求。
     """
     if ctx.esc_interrupted or ctx.tracker.interrupted or ctx.task_cancelled:
+        return False
+    if ctx.stream_failed or ctx.stream_incomplete:
         return False
     return not (ctx.content_full or ctx.reasoning_full or ctx.tool_calls_map)
 
@@ -324,6 +332,21 @@ class AsyncStreamPipeline:
                 #   Chat Completions 形状，否则下面的 choices 判空会把思考 /
                 #   回答 / 工具调用全部跳过（「切换 Responses 后无输出」根因）。
                 chunk = _normalize_stream_chunk(chunk)
+                if chunk.get("stream_status") == "incomplete":
+                    ctx.stream_incomplete = True
+                    reason = str(chunk.get("incomplete_reason") or "")
+                    if reason:
+                        ctx.stream_incomplete_reason = reason
+                # ★ Responses 终态回退（2026-12）：网关只发 ``output_text.done``
+                #   / ``response.completed``（不发 delta），或末尾 delta 丢失时，
+                #   用最终文本 / 参数「补差」——此前这些事件被完全忽略，整段
+                #   回答丢失并退化成无限空响应重试。
+                if chunk.get("final_content"):
+                    self._apply_final_content(ctx, str(chunk["final_content"]))
+                if chunk.get("final_reasoning"):
+                    self._apply_final_reasoning(ctx, str(chunk["final_reasoning"]))
+                if chunk.get("final_tool_calls"):
+                    self._apply_final_tool_calls(ctx, chunk["final_tool_calls"])
                 self._handle_usage(ctx, chunk)
 
                 choices = chunk.get("choices")
@@ -345,8 +368,9 @@ class AsyncStreamPipeline:
                     self._reasoning_handler.handle(ctx, rc)
                     self._speed_handler.try_update(ctx)
 
-                # content
-                dc = delta.get("content")
+                # content / refusal（模型明确拒绝，与正文同等呈现——否则会
+                # 被当作空响应无限重发）
+                dc = delta.get("content") or delta.get("refusal")
                 if dc:
                     # 🔥 在 content 首次出现（推理→内容过渡）前，先 flush reasoning 缓冲区，
                     # 确保最后几 tok 推理内容在 PhaseDoneEvent("reasoning") 之前发出。
@@ -412,6 +436,94 @@ class AsyncStreamPipeline:
             await self._cleanup_display(ctx)
 
         return self._build_result(ctx)
+
+    # ── Responses 终态回退（补差 / 替换，不覆盖已渲染内容） ──────
+
+    def _apply_final_content(self, ctx: StreamContext, text: str) -> None:
+        """用最终文本补齐 content（幂等）。
+
+        三种情况：
+
+        - 尚无内容（网关只发 ``output_text.done`` / ``response.completed``）：
+          作为一次完整增量交给 ContentHandler（累积 + 渲染）；
+        - 已有内容且最终文本以其为前缀（末尾 delta 丢失）：只补差量；
+        - 已有内容但最终文本不一致（网关重排 / 清洗）：不覆盖已渲染内容
+          （覆盖会造成重复或倒退渲染）。
+        """
+        if not text:
+            return
+        current = ctx.content_full
+        if not current:
+            extra = text
+        elif text.startswith(current):
+            extra = text[len(current):]
+        else:
+            return
+        if extra:
+            self._content_handler.handle(ctx, extra)
+
+    def _apply_final_reasoning(self, ctx: StreamContext, text: str) -> None:
+        """用最终推理文本补齐 reasoning（与 content 同一补差口径）。"""
+        if not text:
+            return
+        current = ctx.reasoning_full
+        if not current:
+            extra = text
+        elif text.startswith(current):
+            extra = text[len(current):]
+        else:
+            return
+        if extra:
+            self._reasoning_handler.handle(ctx, extra)
+
+    def _apply_final_tool_calls(self, ctx: StreamContext, calls) -> None:
+        """用终态 ``function_call`` item 校正工具参数（替换而非追加）。
+
+        终态参数是完整 JSON 字符串：若与流式累积不同（delta 丢失、解析半截、
+        added 重复），以终态为准**替换**累积片段——避免 ``_args_parts`` 里
+        残留半截内容导致 ``json_repair`` 修出错误参数。
+        """
+        for item in calls or []:
+            if not isinstance(item, dict):
+                continue
+            index = item.get("index")
+            if not isinstance(index, int):
+                continue
+            full = str(item.get("arguments") or "")
+            entry = ctx.tool_calls_map.get(index)
+            if entry is None:
+                entry = {
+                    "id": str(item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "arguments": "",
+                    "_stream_label": str(item.get("id") or "") or f"auto_{index}",
+                }
+                ctx.tool_calls_map[index] = entry
+            if full and full != full_args_str(entry):
+                entry["_args_parts"] = [full]
+                entry["arguments"] = ""
+                entry["_args_preview"] = full[:200]
+                entry.pop("args_complete", None)
+            name = str(item.get("name") or "")
+            if name:
+                entry["name"] = name
+            call_id = str(item.get("id") or "")
+            if call_id:
+                entry["id"] = call_id
+                entry["_stream_label"] = call_id
+        # delta 先于 output_item.added 到达时参数会聚合在 -1；终态参数与之
+        # 前缀一致说明是同一工具，删除该聚合残留，避免同一工具被执行两次
+        # （若参数不一致——多个工具混在 -1——保留，最终解析失败交重试层）。
+        orphan = ctx.tool_calls_map.get(-1)
+        if orphan is not None:
+            orphan_args = full_args_str(orphan)
+            for item in calls or []:
+                if not isinstance(item, dict):
+                    continue
+                full = str(item.get("arguments") or "")
+                if orphan_args and full and _same_tool_arguments(orphan_args, full):
+                    ctx.tool_calls_map.pop(-1, None)
+                    break
 
     def _handle_usage(self, ctx: StreamContext, chunk: dict) -> None:
         """处理 usage chunk — 以真实值覆盖估计值。"""
@@ -513,6 +625,28 @@ class AsyncStreamPipeline:
             # 部分解析结果，导致下游执行残缺的工具调用。
             # 与 esc_interrupted 路径一致，丢弃不完整的工具调用。
             ctx.usage.pop("_parse_failed_ids", None)
+            return reasoning, content, ctx.usage, []
+
+        # ★ 终态失败 / 截断（Responses）：输出不完整，工具参数可能在半截处
+        #   被截断——``json_repair`` 可能把它修成合法参数，若继续下发将执行
+        #   残缺工具（write / rm / bash 等有不可逆副作用）。与中断路径同一
+        #   口径：丢弃不完整工具调用并给出明确提示；不再当作空响应重试。
+        if ctx.stream_failed or ctx.stream_incomplete:
+            if ctx.stream_failed:
+                detail = ctx.stream_failure_message or "服务端返回失败"
+                if not content:
+                    content = f"(响应失败：{detail})"
+                elif "响应失败" not in content:
+                    content += " (响应失败)"
+            else:
+                reason = describe_incomplete_reason(ctx.stream_incomplete_reason)
+                if not content:
+                    content = f"(响应被截断：{reason})"
+                elif "响应被截断" not in content:
+                    content += f" (响应被截断：{reason})"
+            ctx.usage.pop("_parse_failed_ids", None)
+            if not ctx.silent:
+                self._print_usage_summary(ctx)
             return reasoning, content, ctx.usage, []
 
         tool_calls, failed_ids = convert_tool_calls_map_with_status(ctx.tool_calls_map)
@@ -622,9 +756,14 @@ class AsyncStreamPipeline:
         #      事件；
         #    - 中断（esc_interrupted）不发送：不完整内容不应触发完成信号；
         #    - 工具参数接收中断（tracker.interrupted）同样不发送：不完整参数
-        #      不应触发生成信号。
-        if not ctx.esc_interrupted and not ctx.tracker.interrupted and (
-            ctx.content_full or ctx.reasoning_full or ctx.tool_calls_map
+        #      不应触发生成信号；
+        #    - 终态失败 / 截断（Responses）同样不发送：输出不完整。
+        if (
+            not ctx.esc_interrupted
+            and not ctx.tracker.interrupted
+            and not ctx.stream_failed
+            and not ctx.stream_incomplete
+            and (ctx.content_full or ctx.reasoning_full or ctx.tool_calls_map)
         ):
             publish_event("PhaseDoneEvent", label=ctx.label or "", phase="segment_end")
 
@@ -692,22 +831,49 @@ def _responses_parsed_to_chunk(parsed: dict) -> dict:
     无增量的控制事件（如 ``response.output_item.added`` 的 message item）
     返回 ``{"choices": []}``——``process`` 会跳过内容处理，但 usage 仍会被
     ``_handle_usage`` 消费。
+
+    终态回退字段（``final_content`` / ``final_reasoning`` /
+    ``final_tool_calls``）原样挂在 chunk 顶层，供 ``process`` 补差 / 替换。
     """
     delta: dict = {}
     if parsed.get("reasoning_content"):
         delta["reasoning_content"] = parsed["reasoning_content"]
     if parsed.get("content"):
         delta["content"] = parsed["content"]
+    if parsed.get("refusal"):
+        delta["refusal"] = parsed["refusal"]
     if parsed.get("tool_calls"):
         delta["tool_calls"] = parsed["tool_calls"]
     chunk: dict = {"choices": [{"delta": delta}] if delta else []}
     if parsed.get("usage"):
         chunk["usage"] = parsed["usage"]
+    for key in ("final_content", "final_reasoning", "final_tool_calls"):
+        value = parsed.get(key)
+        if value:
+            chunk[key] = value
+    status = parsed.get("stream_status")
+    if status:
+        chunk["stream_status"] = status
+        if parsed.get("incomplete_reason") is not None:
+            chunk["incomplete_reason"] = parsed.get("incomplete_reason")
     return chunk
 
 
 #: 统一增量结构（Anthropic / Responses 适配器 parse_stream_chunk 产物）字段。
 _UNIFIED_DELTA_KEYS = ("content", "reasoning_content", "tool_calls")
+
+
+def _same_tool_arguments(left: str, right: str) -> bool:
+    """两段工具参数是否语义相同（JSON 等价，忽略空白 / 换行差异）。
+
+    用于删除「delta 先于 output_item.added」时聚合在 ``-1`` 的残留条目：
+    字符串直接比较会被 ``json.dumps`` 的空格差异误判，导致同一工具被执行两次。
+    解析失败（半截 JSON）一律视为不同——保留残留，交由解析失败重试处理。
+    """
+    try:
+        return json.loads(left) == json.loads(right)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return False
 
 
 def _normalize_stream_chunk(chunk: dict) -> dict:
@@ -827,15 +993,46 @@ async def stream_call_async(
 
             async def _responses_to_unified(raw):
                 state: dict = {}
-                async for chunk in raw:
-                    parsed = adapter.parse_responses_stream_chunk(chunk, state)
-                    yield _responses_parsed_to_chunk(parsed)
-                    # response.completed / incomplete 是流的终止事件：部分兼容
-                    # 网关在发出后不关闭 SSE 连接，主动结束避免空闲超时挂起。
-                    if isinstance(chunk, dict) and chunk.get("type") in (
-                        "response.completed", "response.incomplete",
-                    ):
-                        return
+                try:
+                    async for chunk in raw:
+                        etype = chunk.get("type") if isinstance(chunk, dict) else ""
+                        if etype == "response.incomplete":
+                            ctx.stream_incomplete = True
+                            details = (
+                                chunk.get("response", {}).get("incomplete_details")
+                                if isinstance(chunk.get("response"), dict) else None
+                            )
+                            if isinstance(details, dict):
+                                ctx.stream_incomplete_reason = str(
+                                    details.get("reason") or ""
+                                )
+                        elif etype in ("response.failed", "error"):
+                            ctx.stream_failed = True
+                            if not ctx.stream_failure_message:
+                                payload = chunk.get("response") if etype == "response.failed" else chunk
+                                payload = payload if isinstance(payload, dict) else {}
+                                error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+                                ctx.stream_failure_message = str(
+                                    error.get("message") or error.get("code")
+                                    or error.get("type") or etype
+                                )
+                        parsed = adapter.parse_responses_stream_chunk(chunk, state)
+                        yield _responses_parsed_to_chunk(parsed)
+                        # response.completed / incomplete 是流的终止事件：部分兼容
+                        # 网关在发出后不关闭 SSE 连接，主动结束避免空闲超时挂起。
+                        if etype in ("response.completed", "response.incomplete"):
+                            return
+                except asyncio.CancelledError:
+                    raise
+                except GeneratorExit:
+                    raise
+                except BaseException:
+                    # 失败 / 连接错误：标记本流失败——上层 ``_build_result`` 据此
+                    # 丢弃不完整工具调用并给出明确提示（已产出部分内容不再重试）。
+                    ctx.stream_failed = True
+                    if not ctx.stream_failure_message:
+                        ctx.stream_failure_message = str(state.get("failure_message") or "")
+                    raise
             response_iter = _responses_to_unified(raw_iter)
         elif getattr(adapter, '_protocol', '') == 'anthropic':
             raw_iter = await chat_completions_async_anthropic(

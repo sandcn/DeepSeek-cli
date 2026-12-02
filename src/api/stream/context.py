@@ -63,6 +63,20 @@ class StreamContext:
         # ★ Bug B 修复：流迭代器因 Task 被取消而非正常结束
         self.task_cancelled = False
 
+        # ── Responses 终态（response.failed / response.incomplete）──
+        # 两者都意味着「本轮输出不完整」：工具参数可能在半截处被截断/失败，
+        # 绝不能进入工具执行（半成品 JSON 可能被 json_repair 修成合法参数，
+        # 造成误执行 / 不可逆副作用）。``_build_result`` 据此丢弃 tool_calls
+        # 并给出明确提示；``is_empty_stream_result`` 不再当作空响应重试。
+        #: 流在 ``response.failed`` / 流内 ``error`` 事件后异常结束
+        self.stream_failed = False
+        #: 失败原因（服务端 message，用于结果提示）
+        self.stream_failure_message = ""
+        #: 流以 ``response.incomplete`` 结束（max_output_tokens / content_filter）
+        self.stream_incomplete = False
+        #: 未完成原因（``incomplete_details.reason`` 原始值）
+        self.stream_incomplete_reason = ""
+
         # 计时
         self.stream_start_time = time.perf_counter()
         self._now: float = 0.0
