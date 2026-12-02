@@ -93,6 +93,26 @@ class TokenPipeline:
         """预处理钩子 — 过滤器链运行前调用，子类可重写。"""
         return tokens
 
+    def collect_pending_blanks(self) -> list[Token]:
+        """收集过滤器链中「已累积但尚未发射」的空行 Token（预览渲染用）。
+
+        ``TokenStreamOptimizer`` 把连续空行累积在内部（等下一个实际 Token
+        才定性保留 / 丢弃），而未闭合块预览走 ``peek_pending`` **不经过**
+        过滤器链——预览渲染前由此取回待发射空行，否则流式期间段落 / 块之间
+        的分段空行在屏幕上缺失（提交瞬间才出现）。过滤器不支持该钩子 /
+        异常时返回空列表（预览退化为修复前行为，不影响已提交行）。
+        """
+        out: list[Token] = []
+        for f in self._filters:
+            hook = getattr(f, "pending_blank_tokens", None)
+            if hook is None:
+                continue
+            try:
+                out.extend(hook())
+            except Exception:
+                _logger.debug("待发射空行收集异常", exc_info=True)
+        return out
+
     def _post_process(self, tokens: list[Token], ctx: RenderContext) -> list[Token]:
         """后处理钩子 — 过滤器链运行后调用，子类可重写。"""
         return tokens

@@ -115,13 +115,17 @@ def test_list_continuation_starting_with_bold_marker() -> None:
 
 
 def test_paragraph_after_blank_line_is_not_swallowed_by_list() -> None:
-    """空行打断列表后，非缩进段落仍是独立段落。"""
-    assert _one_shot("- 项\n\n独立段落\n") == ["• 项", "独立段落"]
+    """空行打断列表后，非缩进段落仍是独立段落（并以 1 个空行分隔）。"""
+    assert _one_shot("- 项\n\n独立段落\n") == ["• 项", "", "独立段落"]
 
 
 def test_indented_paragraph_after_blank_line_belongs_to_list_item() -> None:
-    """空行后缩进到列表内容列的段落按 CommonMark 属列表项第二段。"""
-    assert _one_shot("- 项\n\n  第二段\n") == ["• 项", "  第二段"]
+    """空行后缩进到列表内容列的段落按 CommonMark 属列表项第二段。
+
+    列表项内的第二段同样保留 1 个空行分隔（修复前空行被无条件吞掉，
+    ``• 项`` 与 ``  第二段`` 紧贴）。
+    """
+    assert _one_shot("- 项\n\n  第二段\n") == ["• 项", "", "  第二段"]
 
 
 # ── 3. 前向引用判据（单一真源） ─────────────────────────

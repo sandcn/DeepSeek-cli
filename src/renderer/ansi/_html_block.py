@@ -888,7 +888,11 @@ def close_html_block(state: HtmlBlockState | None) -> list[AnsiLine]:
     if state is not None and state.hidden and state.omitted:
         lines.append(AnsiLine.of(f"  … 已省略 {state.omitted} 行原始内容",
                                  _STYLE_OMITTED))
-    return lines if lines else [AnsiLine.of("")]
+    # ★ 不再自带尾空行：块与后续内容的分段空行由 ``TokenStreamOptimizer``
+    #   按源文本的空行统一发射（单一真源）。修复前这里固定返回一个空行，
+    #   源文本本身有空行时就会渲染出**两个**空行（``<div>`` 块后双空行）；
+    #   源文本无空行时（HTML 块内联在段落前后）反而该紧贴。
+    return lines
 
 
 # ── 模块接口 ─────────────────────────────────────────────

@@ -20,6 +20,7 @@ from .types import Token, TokenType, RenderContext
 from ._table_utils import (
     _is_table_row, _is_table_data_row, _is_table_separator,
     _parse_table_row, _parse_table_alignments, _normalize_table_cells,
+    parse_borderless_table,
     _is_grid_table_border, _is_grid_table_row, parse_grid_table,
     _is_dashed_separator, _is_multiline_border, _is_multiline_separator,
     parse_dashed_table, parse_multiline_table,
@@ -260,7 +261,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         self._table_rows: list[list[str]] = []
         self._table_alignments: list[str] = []
         self._table_pending_rows: list[str] = []
-        # 流式表格缓冲是否来自引用块（引用块内要求分隔行才成表格）
+        # 流式表格缓冲是否来自引用块（引用内候选同样按
+        # ``parse_borderless_table`` 的强结构判定容错建表）
         self._table_pending_bq: bool = False
         # Grid table（Pandoc ``+---+``）收集缓冲（None = 未在收集）
         self._grid_lines: list[str] | None = None
@@ -370,6 +372,11 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         #: 告示标记行自身的引用嵌套深度（嵌套引用中的告示：正文行需剥离
         #: 同等层数的 ``>`` 前缀，避免正文被误渲染为引用块）。
         self._adm_depth: int = 1
+        #: Fenced 告示正文中**已收集但尚未定性**的尾部空行数：空行可能是
+        #: 正文多段分隔（后续仍是缩进行 → 补发为正文空行），也可能是块结束
+        #: 后的分段空行（后续非缩进行 → 转为块后的 ``EMPTY_LINE``）。修复前
+        #: 空行一律并入正文、块结束时又被裁掉，导致告示与后续段落粘连。
+        self._adm_pending_blanks: int = 0
 
         # 脚注定义
         self._pending_fn_def: str | None = None
@@ -483,6 +490,7 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         self._adm_depth = 1
         self._adm_collapsible = False
         self._adm_collapsed = False
+        self._adm_pending_blanks = 0
         self._pending_fn_def = None
         self._pending_ref_title = None
         self._pending_ref_def = None
@@ -811,8 +819,10 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
 
         仅表头行到达（分隔行未到）时，前导 pipe 且 ≥2 列的 ``| a | b |`` 按
         **表格形态**预览——避免「字面 pipe → 表格框线」的形态跳变（Markdown
-        中此类单行绝大多数是表格的一部分）。提交路径（``_emit_pending_table``）
-        保持段落语义不变：无分隔行的单行严格按 GFM 不构成表格。
+        中此类单行绝大多数是表格的一部分）。提交路径对**单行**保持段落语义
+        （``_emit_pending_table`` 只对 ≥2 行的强结构候选容错建表，见
+        ``parse_borderless_table``）——单行无法判定是表格，属流式「信息不足」
+        的固有取舍；后续数据行到达后即转为表格预览并与提交一致。
 
         注意：若该单行最终未成为表格（如表格结束后的列数超出残留行），预览会
         从表格形态回退为段落——这是流式「信息不足」的固有取舍，仅在罕见路径
@@ -1233,20 +1243,23 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
 
         # ── 流式表格行缓冲（未遇到分隔行）：同样按「整行才可解析」处理，
         # 未换行尾部不并入（半行会改变列数推断）。
+        # ★ 与提交路径（``_emit_pending_table``）**同一真源**判定：结构完整
+        #   才预览为表格，否则预览为段落——修复前 ≥2 行即无条件按表格预览，
+        #   而提交时严格降级为文本，导致「流式表格 → 提交瞬间变文本」跳变。
         if self._table_pending_rows:
             rows_src = self._table_pending_rows
             if len(rows_src) >= 2:
-                header = _parse_table_row(rows_src[0])
-                num_cols = len(header)
-                aligns = ['left'] * num_cols
-                data_rows = [_parse_table_row(r) for r in rows_src[1:]]
-                rows = [header] + [
-                    (r + [''] * num_cols)[:num_cols] for r in data_rows
-                ]
-                out.append(Token(TokenType.TABLE, "", {
-                    "rows": self._preview_table_rows(rows),
-                    "alignments": aligns, "preview": True,
-                }))
+                parsed = parse_borderless_table(rows_src)
+                if parsed is None:
+                    # 降级预览：与提交路径一致地把候选行并入段落缓冲（顺序不变）
+                    out.extend(self._preview_tokens_for_normal(
+                        list(self._pending_lines) + list(rows_src), ""))
+                else:
+                    rows, aligns = parsed
+                    out.append(Token(TokenType.TABLE, "", {
+                        "rows": self._preview_table_rows(rows),
+                        "alignments": aligns, "preview": True,
+                    }))
             else:
                 out.extend(self._preview_pending_single_row(rows_src[0]))
             return self._append_pending_caption_preview(out)
@@ -2758,9 +2771,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             return False
 
         def _handle_table() -> bool:
-            # ★ 引用块内同样支持表格（引用内块级元素语义）；无分隔行的多行
-            #   含 pipe 文本由 ``_emit_pending_table`` 的严格模式降级为段落
-            #   （见 ``_table_pending_bq``）。
+            # ★ 引用块内同样支持表格（引用内块级元素语义）；无分隔行的候选
+            #   由 ``_emit_pending_table`` 按 ``parse_borderless_table`` 的强
+            #   结构判定容错建表（不足时降级为段落，见 ``_table_pending_bq``）。
             try:
                 if _is_table_row(stripped):
                     self._flush_line_block(tokens)
@@ -3273,13 +3286,15 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         return bodies
 
     def _emit_pending_table(self, tokens: list[Token]):
-        """把流式缓冲的表格候选行降级为 PARAGRAPH / 段落续行。
+        """提交流式缓冲的表格候选行（容错建表 / 降级为段落）。
 
-        ★ GFM 严格模式（修复无分隔行误判）：只有出现分隔行（``|---|``）时
-        才构成表格——分隔行由 ``_start_table`` 直接消费建表，**不会**走到
-        本方法。因此本方法被调用时缓冲区里必然没有分隔行，统一按段落输出
-        （修复前 ``| a | b |\\n| 1 | 2 |`` 这类普通含 pipe 文本被误判为表格，
-        GFM 规范要求表格必须有 delimiter row）。引用块内同样适用。
+        ★ 容错建表（无分隔行）：GFM 要求表格必须有 delimiter row
+        （``|---|``），出现分隔行时由 ``_start_table`` 直接建表——**不会**
+        走到本方法。但模型输出经常漏写分隔行，若统一降级为段落，整张表会
+        显示成一排 ``|`` 文本，且与流式预览的表格形态在提交瞬间跳变。因此
+        本方法先尝试 ``parse_borderless_table`` 的**强结构**判定（≥2 行、
+        每行首尾未转义 ``|``、表头 ≥2 列、数据行按 GFM 归一化）：成立即
+        按 TABLE 提交，否则按段落降级。
 
         ★ 顺序修复（内容错乱）：降级为段落时**必须与既有段落缓冲
         （``_pending_lines``）保持先后顺序**——修复前直接 ``append``
@@ -3289,8 +3304,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         按序并入 ``_pending_lines``（无段落缓冲时才直接发射单个 PARAGRAPH，
         多行以内嵌换行保持同一段落语义）。
 
-        同样地，多行候选（≥2）在已有未完成段落时也不再建表——GFM 表格不能
-        中断段落，段落内连续多行含 ``|`` 属普通文本。
+        已有未完成段落时不建表——GFM 表格不能中断段落（与 ``_start_table``
+        的「段落 + 表格」保守拆分口径一致，保证内容顺序正确）。
         """
         self._table_pending_bq = False
         rows = self._table_pending_rows
@@ -3313,6 +3328,18 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             else:
                 tokens.append(Token(TokenType.PARAGRAPH, "\n".join(line_block)))
             return
+        # ── 无分隔行的强结构表格候选：容错建表（见方法 docstring）──
+        # 与前缀 ``_start_table`` 同一口径：有未完成段落时不建表（表格不能
+        # 中断段落），候选行按序并入该段落。
+        if not self._pending_lines:
+            parsed = parse_borderless_table(rows)
+            if parsed is not None:
+                self._table_rows, self._table_alignments = parsed
+                self._emit_table(tokens)
+                if caption is not None:
+                    # 前置表注：与「表格后紧跟 ``Table:``」同一渲染语义
+                    tokens.append(Token(TokenType.TABLE_CAPTION, caption))
+                return
         if caption is not None:
             rows = [caption] + rows
         if self._pending_lines:
@@ -3335,6 +3362,7 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         # ``???`` 语义为「可折叠且初始折叠」——与既有 ``▸`` 指示符一致。
         self._adm_collapsed = collapsible
         self._block_lines = []
+        self._adm_pending_blanks = 0
         tokens.append(Token(TokenType.ADMONITION_OPEN, "", {
             "type": atype, "title": title, "collapsible": collapsible,
             "collapsed": collapsible,
@@ -3370,6 +3398,15 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         if body_lines:
             meta["body_lines"] = body_lines
         tokens.append(Token(TokenType.ADMONITION_CLOSE, "", meta))
+        # ★ 块结束时空行定性：尾随空行在块结束前被「暂存」（见
+        #   ``_adm_pending_blanks``）——后续行是缩进正文时已补发为正文空行，
+        #   走到这里说明空行属于**块后的分段空行**（告示与后续段落 / 下一个
+        #   块的间隔）。修复前空行被并入正文、关闭时又被裁掉，告示与后续
+        #   段落紧贴（``■ NOTE`` / ``    body`` / ``后`` 三行无空行）。
+        #   文档结尾处的这个空行由 ``TokenStreamOptimizer`` 作为尾部空行丢弃。
+        if self._adm_pending_blanks > 0:
+            tokens.append(Token(TokenType.EMPTY_LINE))
+            self._adm_pending_blanks = 0
         self._state = _State.NORMAL
         self._adm_title = ''
         self._adm_collapsible = False

@@ -71,6 +71,60 @@ def _normalize_table_cells(cells: list[str], ncols: int | None) -> list[str]:
     return list(cells)
 
 
+def parse_borderless_table(
+        rows: list[str]) -> tuple[list[list[str]], list[str]] | None:
+    """**无分隔行**的表格候选 → ``(rows, alignments)``；不构成表格返回 None。
+
+    ★ 容错建表（GFM 严格模式之外的显式放宽，流式预览与提交共用同一真源）：
+    GFM 要求表格必须有 delimiter row（``|---|``），模型输出却经常漏写——
+    严格降级会把整张表显示成一排 ``|`` 文本（且流式预览此前按表格渲染，
+    提交瞬间才跳变成文本）。此处按**强结构**容忍缺失的分隔行：
+
+      - 至少 2 行（单行不足以判定为表格，仍按段落提交）；
+      - 每行以未转义的 ``|`` 起止（``a | b | c`` 这类无反引号边界的正文
+        不入选，避免把普通含 pipe 的说明文字误渲染成表格）；
+      - 每行都不是分隔行（真正的分隔行走 ``_start_table`` 建表路径）；
+      - 表头至少 2 列、至少一个非空单元格；
+      - 数据行列数按 GFM 归一化（缺列补空、多列忽略，与
+        ``_normalize_table_cells`` 的数据行语义一致）。
+
+    无分隔行即无对齐信息，返回的 ``alignments`` 全为 ``left``。
+
+    Args:
+        rows: 表格候选行（已去除引用前缀 / 行尾换行，保留行首空白）。
+
+    Returns:
+        ``(rows, alignments)``：``rows[0]`` 为表头、其余为数据行（已归一化
+        到同一列数）；不满足强结构时返回 ``None``（调用方降级为段落）。
+    """
+    if len(rows) < 2:
+        return None
+    parsed: list[list[str]] = []
+    ncols = 0
+    for raw in rows:
+        s = raw.strip()
+        if not s or not s.startswith('|') or not s.endswith('|'):
+            return None
+        if s.endswith('\\|'):
+            # 行尾是转义管道（字面 ``|``）→ 没有尾随边框
+            return None
+        if _is_table_separator(s):
+            return None
+        cells = _parse_table_row(s)
+        if len(cells) < 2:
+            return None
+        if not parsed:
+            ncols = len(cells)
+        else:
+            cells = _normalize_table_cells(cells, ncols)
+        parsed.append(cells)
+    if ncols < 2:
+        return None
+    if not any(c.strip() for c in parsed[0]):
+        return None
+    return parsed, ['left'] * ncols
+
+
 def _is_table_separator(stripped: str) -> bool:
     """判断是否为表格分隔行（支持单列表格 ``|---|`` 与 GFM 无边框 ``--- | ---``）。
 

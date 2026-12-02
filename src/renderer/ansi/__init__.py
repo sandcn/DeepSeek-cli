@@ -720,6 +720,16 @@ class AnsiStreamRenderer:
         if not ptokens:
             self._clear_preview()
             return
+        # ★ 预览补分段空行：未闭合块预览不经过 pipeline，段落 / 块之间的
+        #   空行仍停留在 ``TokenStreamOptimizer`` 中（等下一个实际 Token 才
+        #   发射）——不自补则流式期间空行缺失、提交瞬间才出现（段落粘连 +
+        #   视觉跳动）。
+        try:
+            pending_blanks = self._pipeline.collect_pending_blanks()
+        except Exception:
+            pending_blanks = []
+        if pending_blanks:
+            ptokens = pending_blanks + list(ptokens)
         eng = self._preview_engine
         eng.reset()
         # ★ 预览渲染异常隔离：未闭合块预览是「额外显示」，其渲染失败**不得**

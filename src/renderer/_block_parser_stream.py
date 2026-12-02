@@ -283,17 +283,22 @@ class _BlockParserStreamMixin:
 
         elif self._state == _State.ADMONITION_BLOCK:
             if _is_empty_line(stripped):
-                # ★ 空行保留为正文空行（不关闭）：fenced 告示（``!!! type`` /
-                #   ``??? type``）正文可持续到**首个非缩进行**，空行分隔的多段
-                #   正文属同一告示（与 ``:::`` fenced div 同语义）。修复前空行
-                #   即关闭告示，紧随的缩进行被解析为「缩进代码块」——多段正文
-                #   的后续段落泄漏成代码块（内容仍在但渲染形态错误）。
-                self._block_lines.append("")
-                tokens.append(Token(TokenType.ADMONITION_LINE, "", {
-                    "depth": 1, "type": self._admonition_type,
-                }))
+                # ★ 空行**暂存**（不立即定性）：fenced 告示（``!!! type`` /
+                #   ``??? type``）正文可持续到**首个非缩进行**，空行可能是
+                #   正文多段分隔（后续仍是缩进行），也可能是块结束后的分段
+                #   空行（后续非缩进行）。修复前空行一律并入正文——块结束时
+                #   被 ``_emit_admonition_block_close`` 裁掉尾部空行，告示与
+                #   后续段落紧贴（丢分段空行）；渲染层也无法区分两种语义。
+                self._adm_pending_blanks += 1
                 return
             if line[:4] == '    ' or (line and line[0] == '\t'):
+                # 空行后仍是缩进正文 → 暂存空行确认为正文空行（多段分隔）
+                while self._adm_pending_blanks > 0:
+                    self._adm_pending_blanks -= 1
+                    self._block_lines.append("")
+                    tokens.append(Token(TokenType.ADMONITION_LINE, "", {
+                        "depth": 1, "type": self._admonition_type,
+                    }))
                 content = line[4:] if line[:4] == '    ' else line[1:]
                 content = content.rstrip('\n')
                 self._block_lines.append(content)
@@ -301,7 +306,8 @@ class _BlockParserStreamMixin:
                     "depth": 1, "type": self._admonition_type,
                 }))
                 return
-            # 非缩进行 → 告示块结束，当前行按 NORMAL 重新解析
+            # 非缩进行 → 告示块结束（暂存空行在关闭处转为块后分段空行），
+            # 当前行按 NORMAL 重新解析
             self._emit_admonition_block_close(tokens)
             self._parse_normal_line(line, tokens)
 
