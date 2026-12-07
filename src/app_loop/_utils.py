@@ -24,12 +24,53 @@ _RETRY_SENTINEL = object()
 # Bug 7: 超时保护防止死锁，正常情况下 set 在数百毫秒内完成
 _MSG_DONE_TIMEOUT = 30.0
 
+#: 单次模式保存前等待标题生成的时长上限（秒）——让 ``chat.py -p`` 也能拿到
+#: 模型标题（标题生成是异步辅助任务，进程退出会取消它）。
+_SINGLE_TITLE_WAIT_SECONDS = 10.0
+
 
 # ── 辅助函数 ──
 
 def _non_system_messages(session) -> list[dict]:
     """返回非 system 角色的消息列表。"""
     return [m for m in session.messages if m.get('role') != 'system']
+
+
+async def await_title_before_save(session) -> None:
+    """保存会话前等待标题生成（单次模式；超时/失败保留回退标题）。
+
+    交互模式在退出时直接保存（标题由 30s 周期保存/异步事件落盘）；单次模式
+    回答完立即退出，若不等待，标题辅助请求会被进程退出取消，只能落到回退
+    标题。等待上限 ``_SINGLE_TITLE_WAIT_SECONDS``，超时/失败均不阻断退出。
+    """
+    service = getattr(session, "title_service", None)
+    if service is None:
+        return
+    try:
+        await service.wait_for_revision(_SINGLE_TITLE_WAIT_SECONDS)
+    except Exception:
+        _logger.debug("等待会话标题生成失败（非关键）", exc_info=True)
+
+
+def missing_model_profile_notice() -> str | None:
+    """未配置任何模型档案时返回提示文案（已配置 → None）。
+
+    LLM 访问参数（api_key / base_url / model / provider）唯一来源 = 模型
+    档案；单次模式（``-p``）不具备交互配置入口，因此在发送首条消息前提示
+    并退出，避免发出必然失败的请求。
+    """
+    try:
+        from ..config.model_profiles import build_model_entries
+
+        if build_model_entries():
+            return None
+    except Exception:
+        _logger.debug("单次模式模型档案检查失败", exc_info=True)
+        return None
+    return (
+        "未配置模型档案 —— 请先运行 `python chat.py` 并用 /models 新增："
+        "① 选提供商 ② 填模型名 ③ 填 API 密钥"
+    )
 
 
 async def _put_and_wait(queue, msg: object, msg_done: asyncio.Event) -> None:

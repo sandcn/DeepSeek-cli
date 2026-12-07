@@ -13,6 +13,8 @@ from ._utils import (
     _put_and_wait, _merge_prefill,
     _exit_save_and_stop,
     _RETRY_SENTINEL,
+    await_title_before_save,
+    missing_model_profile_notice,
 )
 from ._special_keys import make_special_key_callback
 from ._session_setup import (
@@ -159,7 +161,11 @@ class InteractiveLoop:
     # 回显只在 Enter 时发生一次：直连 / 队列 / 普通消息路径均不重复回显。
 
     def _echo_user_message(self, text: str) -> None:
-        """把一条文本按用户消息样式上屏（命令回显 / exit 回显）。"""
+        """把一条文本按用户消息样式上屏（普通消息 / 命令 / exit 回显）。
+
+        普通消息、斜杠命令、``exit`` 都经本方法上屏（唯一入口，避免某条路径
+        绕过而漏回显或重复回显）。
+        """
         if self._chat_ui is None:
             return
         try:
@@ -563,6 +569,36 @@ class InteractiveLoop:
             if self._msg_done_ref is not None and not self._msg_done_ref.is_set():
                 self._msg_done_ref.set()
 
+    async def _dispatch_queued_input(
+        self,
+        queued: str,
+        session,
+        state: SessionState,
+        queue: MessageQueue,
+        msg_done: asyncio.Event,
+    ) -> bool:
+        """处理一条生成期间排队（Enter 提交）的输入，返回是否应退出。
+
+        交互模式（``_handle_round``）与单次模式（``run_single``）共用：
+          - ``exit``：按用户消息回显后退出（不能当普通消息发给模型）；
+          - 斜杠命令：``_should_direct_command`` 直连执行，其余投递队列；
+          - 普通消息：投递 MessageQueue 由消费者生成回复。
+
+        单次模式复用本方法，使"生成期间按 Enter 的输入"获得与正常打开
+        完全一致的处理语义。
+        """
+        # ★ exit 回显（2026-10-22 用户需求）：流式期间排队的 exit
+        #   先按用户消息上屏再退出（不能当普通消息发给模型）。
+        if queued.strip().lower() == "exit":
+            self._echo_exit_message(queued)
+            return True
+        # 直连命令不进入消息队列；例外命令保持原排队语义。
+        if self._should_direct_command(queued):
+            await self._run_direct_command(queued, session, state)
+        else:
+            await _put_and_wait(queue, queued, msg_done)
+        return False
+
     async def _handle_round(
         self,
         session,
@@ -603,17 +639,10 @@ class InteractiveLoop:
             if not prefill:
                 queued = self._loop_state.pop("queued_input", None)
                 if queued:
-                    # ★ exit 回显（2026-10-22 用户需求）：流式期间排队的 exit
-                    #   先按用户消息上屏再退出（不能当普通消息发给模型）。
-                    if queued.strip().lower() == "exit":
-                        self._echo_exit_message(queued)
-                        return _RoundResult(should_exit=True)
-                    # 直连命令不进入消息队列；例外命令保持原排队语义。
-                    if self._should_direct_command(queued):
-                        await self._run_direct_command(queued, session, state)
-                    else:
-                        await _put_and_wait(queue, queued, msg_done)
-                    return _RoundResult(should_exit=False)
+                    should_exit = await self._dispatch_queued_input(
+                        queued, session, state, queue, msg_done,
+                    )
+                    return _RoundResult(should_exit=should_exit)
 
             # ★ 等待 render 线程处理完待渲染内容
             self._ui.flush()
@@ -729,9 +758,11 @@ class InteractiveLoop:
         # ★ 重置工具计数（新轮开始）
         if self._chat_ui is not None:
             self._ui.bottom_bar.reset_tool_count()
-        # 通过 ChatUI 打印用户消息
-        if self._chat_ui is not None:
-            self._ui.on_user_message(content)
+        # 用户消息回显：统一经 ``_echo_user_message``（交互模式与单次模式
+        # 都显示用户消息；斜杠命令 / exit 走同一入口，避免某条路径漏回显
+        # 或重复回显）。上屏发生在 ``session.run_round`` 之前——消息先出现，
+        # 思考 / 回答紧随其后。
+        self._echo_user_message(content)
         result = await session.run_round(content)
         # ★ Bug3 修复：首轮消息完成后保存 checkpoint，确保异常时已成功处理的消息不丢失。
         #   中断路径在 _emit_round_events 中已调用 save_checkpoint()，此处避免重复保存。
@@ -987,19 +1018,28 @@ class InteractiveLoop:
 
     # ── 会话生命周期辅助 ──────────────────────────────────
 
-    def _setup_session_and_handlers(self, loaded_data):
-        """初始化会话并注册事件处理器"""
+    def _setup_session_and_handlers(self, loaded_data, *, push_splash: bool = True):
+        """初始化会话并注册事件处理器。
+
+        Args:
+            loaded_data: 恢复的会话数据（``--load``），None 表示新会话。
+            push_splash: 是否推送启动欢迎卡（交互模式 True；单次模式 False
+                ——保留「单次模式」标题行，不显示欢迎卡）。
+        """
         session, state = _setup_session(loaded_data, self._chat_ui)
         self._ui.bottom_bar.set_model_name(state.model)
         self._ui.setup_bottom_bar()
         # 启动欢迎卡须在模型名已知后推送：卡片内容与聊天区空态同源
         # （模型/模式/主题/目录 + 操作引导），模型名未设置时无法构建。
-        push_splash = getattr(self._chat_ui, "push_splash", None)
-        if callable(push_splash):
-            try:
-                push_splash()
-            except Exception:
-                _logger.debug("推送启动欢迎卡失败", exc_info=True)
+        # 单次模式（``-p``）不推送欢迎卡：保留其原首屏「单次模式」标题行，
+        # 底部框与交互模式一致（push_splash=False）。
+        if push_splash:
+            push = getattr(self._chat_ui, "push_splash", None)
+            if callable(push):
+                try:
+                    push()
+                except Exception:
+                    _logger.debug("推送启动欢迎卡失败", exc_info=True)
         _register_session_handlers(session, self._monitor, self._loop_state, self._chat_ui)
         return session, state
 
@@ -1065,8 +1105,21 @@ class InteractiveLoop:
             except Exception:
                 _logger.debug("同步模型配置结果失败", exc_info=True)
 
-    async def run(self) -> None:
-        """执行交互模式主循环"""
+    async def _bootstrap_runtime(self, *, interactive: bool = True):
+        """初始化 UI / 会话 / 输入监听 / 消息队列（交互与单次模式共用）。
+
+        单次模式（``-p``）复用本方法：底部框与键盘操作走与交互模式**同一套**
+        初始化（``_setup_monitor`` 启动 EscapeMonitor、绑定特殊键 / 中断 /
+        echo / 补全回调），因此生成期间输入框可正常显示与操作。
+
+        Args:
+            interactive: 交互模式 True——推送欢迎卡、未配置模型档案时打开
+                模型选择器引导配置；单次模式 False——保留「单次模式」标题行，
+                不推送欢迎卡，模型档案由 ``run_single`` 自行检查。
+
+        Returns:
+            (session, state, queue, msg_done, consume_task)
+        """
         self._force_exit.clear()
         # ★ 保存主事件循环引用：render 线程 ESC 中断经 run_coroutine_threadsafe
         #   调度杀后台任务（render 线程中 get_event_loop 必然抛错）
@@ -1089,15 +1142,18 @@ class InteractiveLoop:
         self._create_monitor()
 
         # ── 初始化会话 ──
-        session, state = self._setup_session_and_handlers(self._loaded_data)
+        session, state = self._setup_session_and_handlers(
+            self._loaded_data, push_splash=interactive,
+        )
         # 启动 30s 周期自动保存：覆盖加载后编辑 / 命令修改等非对话轮次变更。
         session.start_autosave()
 
-        # ── 初始化 EscapeMonitor 回调并启动 ──
+        # ── 初始化 EscapeMonitor 回调并启动（输入框操作能力的唯一来源） ──
         self._setup_monitor(session, state)
 
         # ── 启动检查：未配置任何模型档案 → 显示配置引导并打开模型选择器 ──
-        self._maybe_prompt_model_setup(session, state)
+        if interactive:
+            self._maybe_prompt_model_setup(session, state)
 
         # ── 创建 MessageQueue + 消费者 ──
         queue = _create_message_queue()
@@ -1120,6 +1176,37 @@ class InteractiveLoop:
 
         consume_task = asyncio.create_task(queue.async_consume(lambda msg: self._cli_msg_consumer(msg, session, state, msg_done)))
         consume_task.add_done_callback(self._check_consumer_exception)
+        return session, state, queue, msg_done, consume_task
+
+    async def _shutdown_runtime(self, session, consume_task) -> None:
+        """停止 UI / 输入监听 / 消息队列消费者（交互与单次模式共用）。"""
+        self._msg_done_ref = None
+        self._message_queue = None
+        # ★ 取消未完成的直连命令任务（避免退出后仍有命令在写 UI）
+        for task in list(self._direct_tasks):
+            task.cancel()
+        if self._direct_tasks:
+            await asyncio.gather(*self._direct_tasks, return_exceptions=True)
+        self._direct_tasks.clear()
+        self._direct_cmd_lock = None
+        self._round_active = False
+        self._generation_active = False
+        self._command_active_depth = 0
+        try:
+            session.stop_autosave()
+        except Exception:
+            _logger.debug("停止定时自动保存失败（非关键）", exc_info=True)
+        self._teardown_monitor()
+        self._teardown_chat_ui()
+        consume_task.cancel()
+        try:
+            await consume_task
+        except asyncio.CancelledError:
+            pass
+
+    async def run(self) -> None:
+        """执行交互模式主循环"""
+        session, state, queue, msg_done, consume_task = await self._bootstrap_runtime()
 
         try:
             while True:
@@ -1144,29 +1231,83 @@ class InteractiveLoop:
             _logger.info("异常路径：终端设置已恢复")
             raise
         finally:
-            self._msg_done_ref = None
-            self._message_queue = None
-            # ★ 取消未完成的直连命令任务（避免退出后仍有命令在写 UI）
-            for task in list(self._direct_tasks):
-                task.cancel()
-            if self._direct_tasks:
-                await asyncio.gather(*self._direct_tasks, return_exceptions=True)
-            self._direct_tasks.clear()
-            self._direct_cmd_lock = None
-            self._round_active = False
-            self._generation_active = False
-            self._command_active_depth = 0
+            await self._shutdown_runtime(session, consume_task)
+
+    async def run_single(self, prompt_text: str) -> None:
+        """执行单次问答模式（``-p``）：首条消息自动发送，无排队输入即退出。
+
+        与交互模式共用 ``_bootstrap_runtime``（完整 UI + EscapeMonitor 输入
+        接线），因此底部框在生成期间与正常打开一致地显示和操作：可输入文字、
+        按 Enter 排队、Esc 中断、Ctrl+G 外部编辑、Ctrl+D 退出、Tab 补全等。
+
+        生成期间按 Enter 提交的输入由 ``_on_round_end`` 转入
+        ``_loop_state['queued_input']``；本轮结束后逐条按正常输入路由处理
+        （斜杠命令直连 / 普通消息进 MessageQueue），直到没有新的排队输入、
+        用户提交 ``exit`` 或中断。无排队输入时立即保存并退出（保持脚本语义：
+        无人值守调用不会挂起）。
+
+        ★ 首屏顺序（2026-12-07 用户需求）：先显示「> Chat · 单次模式」标题行
+        + 分隔线，**再**显示用户消息（首条 prompt 与生成期间排队的输入）。
+        渲染命令按 ``(priority, seq)`` 小根堆出队，``UserMsgCmd``（NORMAL=2）
+        优先于 ``WriteLineCmd``（LOW=3）——若写完标题立即投递 prompt，用户
+        消息会插到标题之前；因此标题写入后先 ``flush`` 排空队列，再进入输入
+        路由。
+        """
+        session, state, queue, msg_done, consume_task = await self._bootstrap_runtime(
+            interactive=False,
+        )
+
+        try:
+            from ..core.constants import CYAN, DIM, YELLOW
+            from ..tui._screen import narrow_sep_width
+
+            _sep_w = narrow_sep_width(30)
+            self._ui.write_line(f"{CYAN}  > Chat{RESET} {DIM}· 单次模式{RESET}")
+            self._ui.write_line(f"{DIM}  {'─' * _sep_w}{RESET}")
+            # ★ 先让标题行/分隔线真正上屏（排空渲染命令队列），再投递首条
+            #   prompt：否则 USER_MSG（优先级高于 WRITE_LINE）会被先渲染，
+            #   用户消息出现在「单次模式」标题之上。
+            await asyncio.to_thread(self._ui.flush)
+
+            notice = missing_model_profile_notice()
+            if notice:
+                self._ui.write_line(f"{YELLOW}  ! {notice}{RESET}")
+                _exit_save_and_stop(session, self._chat_ui)
+                return
+
+            # 首条消息与正常输入同路由：斜杠命令直连，普通消息进队列。
+            if self._should_direct_command(prompt_text):
+                await self._run_direct_command(prompt_text, session, state)
+            else:
+                await _put_and_wait(queue, prompt_text, msg_done)
+
+            # 生成期间用户按 Enter 排队的输入：逐条处理，直到没有新排队输入。
+            while not self._force_exit.is_set():
+                queued = self._loop_state.pop("queued_input", None)
+                if not queued:
+                    break
+                if await self._dispatch_queued_input(
+                    queued, session, state, queue, msg_done,
+                ):
+                    break
+
+            # 单次模式回答完立即保存退出：等标题（最多 10s）再保存。
+            await await_title_before_save(session)
+            _exit_save_and_stop(session, self._chat_ui)
+        except BaseException as exc:
+            if isinstance(exc, SystemExit):
+                raise
+            if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError)):
+                _logger.info("单次模式被用户中断")
+            else:
+                _logger.critical("单次模式未捕获异常", exc_info=True)
             try:
-                session.stop_autosave()
+                _exit_save_and_stop(session, self._chat_ui)
             except Exception:
-                _logger.debug("停止定时自动保存失败（非关键）", exc_info=True)
-            self._teardown_monitor()
-            self._teardown_chat_ui()
-            consume_task.cancel()
-            try:
-                await consume_task
-            except asyncio.CancelledError:
-                pass
+                _logger.exception("单次模式异常路径保存会话失败")
+            raise
+        finally:
+            await self._shutdown_runtime(session, consume_task)
 
 
 async def run_interactive_mode_async(loaded_data: dict | None = None):
