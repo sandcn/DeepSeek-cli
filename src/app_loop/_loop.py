@@ -55,6 +55,13 @@ def _create_message_queue():
 
 _logger = logging.getLogger(__name__)
 
+#: 退出时等待消息队列消费者结束的硬上限（秒）。
+#: 消费者取消可能被下层（流式管线 / core pipeline）降级为「正常完成」，
+#: 此时任务不会以 CancelledError 结束；``queue.stop()`` 的停止标志保证
+#: ``async_consume`` 在 callback 返回后退出循环。仍不退出时放弃等待并告警，
+#: 绝不允许 ``await consume_task`` 永久阻塞进程退出。
+_CONSUME_SHUTDOWN_TIMEOUT = 5.0
+
 
 def _make_pending_input_probe(queue, input_instance=None):
     """构造「待处理用户输入」探测回调（agent 等待后台任务时优先消费消息）。
@@ -142,6 +149,10 @@ class InteractiveLoop:
         # ★ 消息队列引用（run() 中创建）：接管启动前检测是否已有新的用户
         #   消息排队（有则取消接管，让正常对话先处理）。
         self._message_queue = None
+        # ★ 消息队列消费者任务引用（_bootstrap_runtime 中创建）：
+        #   ``_put_and_wait`` 的 ``watch_task`` 用它检测「消费者已退出」——
+        #   只有消费者消失才允许放弃等待本轮（超时不再视为完成）。
+        self._consume_task: asyncio.Task | None = None
 
     @property
     def _ui(self) -> ChatUIConsumer:
@@ -180,6 +191,22 @@ class InteractiveLoop:
             self._ui.flush()
         except Exception:
             _logger.debug("exit 回显 flush 失败", exc_info=True)
+
+    def _notify_consumer_gone(self) -> None:
+        """消息队列消费者已退出、本轮未完成时写一条用户可见提示。
+
+        「本轮未完成」不再被静默当作完成（历史缺陷：``-p`` 长回答在 30 秒
+        超时处被当成完成、UI 被拆掉、回答被截断）。消费者消失后已无人能
+        处理后续消息，调用方必须退出，但要让用户看到原因。
+        """
+        if self._chat_ui is None:
+            return
+        try:
+            self._ui.write_line(
+                f"  {YELLOW}\u26a0{RESET} 消息队列消费者已退出，本轮未完成"
+            )
+        except Exception:
+            _logger.debug("消费者退出提示写入失败", exc_info=True)
 
     # ── 命令直连策略（2026-10-22 用户需求） ──────────────
     #
@@ -596,7 +623,12 @@ class InteractiveLoop:
         if self._should_direct_command(queued):
             await self._run_direct_command(queued, session, state)
         else:
-            await _put_and_wait(queue, queued, msg_done)
+            completed = await _put_and_wait(
+                queue, queued, msg_done, watch_task=self._consume_task,
+            )
+            if not completed:
+                self._notify_consumer_gone()
+                return True
         return False
 
     async def _handle_round(
@@ -632,8 +664,10 @@ class InteractiveLoop:
             if not prefill and (state.retry or session.retry_pending):
                 state.retry = False
                 reset_interrupt_async(input_instance=self._ui.input if self._chat_ui else None)
-                await _put_and_wait(queue, _RETRY_SENTINEL, msg_done)
-                return _RoundResult(should_exit=False)
+                completed = await _put_and_wait(
+                    queue, _RETRY_SENTINEL, msg_done, watch_task=self._consume_task,
+                )
+                return _RoundResult(should_exit=not completed)
 
             # ★ 流式期间用户按了 Enter → 仅在无 prefill 时触发
             if not prefill:
@@ -733,7 +767,13 @@ class InteractiveLoop:
             if self._should_direct_command(user_input):
                 await self._run_direct_command(user_input, session, state)
             else:
-                await _put_and_wait(queue, user_input, msg_done)
+                completed = await _put_and_wait(
+                    queue, user_input, msg_done, watch_task=self._consume_task,
+                )
+                if not completed:
+                    # 消费者已退出：本轮未完成，主循环无法继续处理输入。
+                    self._notify_consumer_gone()
+                    return _RoundResult(should_exit=True)
             return _RoundResult(should_exit=False)
 
         except asyncio.CancelledError:
@@ -1176,12 +1216,26 @@ class InteractiveLoop:
 
         consume_task = asyncio.create_task(queue.async_consume(lambda msg: self._cli_msg_consumer(msg, session, state, msg_done)))
         consume_task.add_done_callback(self._check_consumer_exception)
+        self._consume_task = consume_task
         return session, state, queue, msg_done, consume_task
 
     async def _shutdown_runtime(self, session, consume_task) -> None:
-        """停止 UI / 输入监听 / 消息队列消费者（交互与单次模式共用）。"""
+        """停止输入监听 / 消息队列消费者 / UI（交互与单次模式共用）。
+
+        ★ 停止顺序（2026-12-07 退出挂死修复）：
+          1. 先停输入监听（避免用户继续输入）；
+          2. ``queue.stop()`` 置 ``_running=False`` 并投哨兵——``async_consume``
+             的 while 条件据此在 callback 返回后立即结束；
+          3. ``consume_task.cancel()`` 中断进行中的生成，并以**有限时长**等待
+             其结束：取消可能被下层降级为「正常完成」（ESC 语义），此时靠
+             第 2 步的停止标志保证循环退出；仍不退出则告警放弃，绝不永久阻塞；
+          4. 最后才拆 ChatUI——修复前在取消**之前**就拆 UI，取消期间仍在
+             产生的内容命令全部落在已停止的渲染线程上被丢弃。
+        """
         self._msg_done_ref = None
+        queue = self._message_queue
         self._message_queue = None
+        self._consume_task = None
         # ★ 取消未完成的直连命令任务（避免退出后仍有命令在写 UI）
         for task in list(self._direct_tasks):
             task.cancel()
@@ -1197,12 +1251,27 @@ class InteractiveLoop:
         except Exception:
             _logger.debug("停止定时自动保存失败（非关键）", exc_info=True)
         self._teardown_monitor()
-        self._teardown_chat_ui()
+        # ── 消费者有序停止：先置停止标志（能返回就返回），再取消，等待有上限 ──
+        if queue is not None:
+            stop_queue = getattr(queue, "stop", None)
+            if callable(stop_queue):
+                try:
+                    await stop_queue()
+                except Exception:
+                    _logger.debug("停止消息队列异常（忽略）", exc_info=True)
         consume_task.cancel()
         try:
-            await consume_task
+            await asyncio.wait_for(consume_task, timeout=_CONSUME_SHUTDOWN_TIMEOUT)
+        except asyncio.TimeoutError:
+            _logger.warning(
+                "消息队列消费者 %.0fs 内未退出，放弃等待（避免退出挂死）",
+                _CONSUME_SHUTDOWN_TIMEOUT,
+            )
         except asyncio.CancelledError:
-            pass
+            _logger.debug("消息队列消费者已取消（正常退出路径）")
+        except Exception:
+            _logger.debug("消息队列消费者退出异常（忽略）", exc_info=True)
+        self._teardown_chat_ui()
 
     async def run(self) -> None:
         """执行交互模式主循环"""
@@ -1276,13 +1345,22 @@ class InteractiveLoop:
                 return
 
             # 首条消息与正常输入同路由：斜杠命令直连，普通消息进队列。
+            round_completed = True
             if self._should_direct_command(prompt_text):
                 await self._run_direct_command(prompt_text, session, state)
             else:
-                await _put_and_wait(queue, prompt_text, msg_done)
+                # ★ 单次模式必须等到本轮**真正完成**（消费者置位 msg_done）才
+                #   进入退出路径：不能按固定秒数把「等待超时」当成「本轮完成」
+                #   ——历史缺陷会让超过该秒数的长回答被截断、UI 被拆掉。
+                #   唯一放弃条件是消费者任务退出（已无人能处理后续消息）。
+                round_completed = await _put_and_wait(
+                    queue, prompt_text, msg_done, watch_task=consume_task,
+                )
+                if not round_completed:
+                    self._notify_consumer_gone()
 
             # 生成期间用户按 Enter 排队的输入：逐条处理，直到没有新排队输入。
-            while not self._force_exit.is_set():
+            while round_completed and not self._force_exit.is_set():
                 queued = self._loop_state.pop("queued_input", None)
                 if not queued:
                     break

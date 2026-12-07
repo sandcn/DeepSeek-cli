@@ -165,16 +165,19 @@ async def _interruptible_iter_async(
             # 每次 yield 后让出事件循环，给中断信号处理机会
             await asyncio.sleep(0)
     except asyncio.CancelledError:
-        # CancelledError 降级为 StopAsyncIteration 安全退出。
-        # 中断信号已通过 is_interrupted_async() 设置，
-        # process() 中的后置检查会捕获到中断状态。
-        # 关闭流迭代后正常结束：将 CancelledError 降级为 StopAsyncIteration，
-        # 避免 asyncio 在 Task._step() 的 else 分支中对尚未消耗的
-        # _must_cancel 重新抛出 CancelledError，从而导致 process()
-        # 的 finally 块（_cleanup_display）在执行途中被中断。
-        # 上层（stream_call_async / _execute_model_call_async）的
-        # CancelledError 处理仍能正确感知中断状态。
-        _logger.debug("_interruptible_iter_async caught CancelledError, exiting stream gracefully")
+        # ★ 区分两类取消（2026-12-07 修复 ``-p`` 退出挂死）：
+        #   - 用户中断（ESC / Ctrl+C 置位全局中断标志）：保持既有降级语义
+        #     ——把 CancelledError 降级为正常结束，由 process() 收尾并保留已
+        #     生成的部分内容（避免 asyncio 在 Task._step() 的 else 分支对
+        #     尚未消耗的 _must_cancel 重新抛出，导致 process() 的 finally
+        #     （_cleanup_display）执行途中被中断）；
+        #   - 外部取消（进程退出 / 消息队列消费者任务被 cancel）：**必须向上
+        #     传播**。修复前一律降级 return，取消被吞掉后消费循环照常继续，
+        #     退出时 ``await consume_task`` 永久阻塞。
+        if not await is_interrupted_async():
+            _logger.debug("_interruptible_iter_async 被外部取消，向上传播")
+            raise
+        _logger.debug("_interruptible_iter_async 用户中断，结束迭代")
         ctx.task_cancelled = True  # 标记 task 被取消
         # ★ 清理统一交给 finally（对已关闭 async generator 幂等安全）——
         #   except 内不再显式 aclose，避免双重关闭冗余调用。
@@ -1057,8 +1060,21 @@ async def stream_call_async(
         _raise_if_empty_stream(ctx)
         return result
     except asyncio.CancelledError:
+        # ★ 区分用户中断与外部取消（2026-12-07 修复 ``-p`` 退出挂死）：
+        #   用户中断（ESC/Ctrl+C）沿用原语义——返回已累积内容（中断是正常
+        #   流程，不是错误）；外部取消（进程退出 / 消息队列消费者任务被
+        #   cancel）必须向上传播，否则取消被吞掉后消费循环照常继续，退出时
+        #   ``await consume_task`` 永久阻塞。
+        if not await is_interrupted_async():
+            _logger.debug("stream_call_async 被外部取消，清理后向上传播")
+            if not ctx._cleaned_up:
+                try:
+                    await pipeline._cleanup_display(ctx)
+                except BaseException:
+                    _logger.debug("外部取消路径清理异常（忽略）", exc_info=True)
+            raise
         # DEBUG 级别而非 WARNING：取消是正常流程（中断关闭），非错误事件
-        _logger.debug("stream_call_async 被取消，返回已累积内容")
+        _logger.debug("stream_call_async 被用户中断，返回已累积内容")
         result = pipeline._build_result(ctx)
         # ★ 补调 _cleanup_display：process() 的 finally 块在 CancelledError
         # 直接抛到 stream_call_async 时不会执行，导致渲染器泄漏、
@@ -1083,7 +1099,10 @@ async def stream_call_async(
         # Python 3.11+: BaseExceptionGroup 包装的 CancelledError（例如
         # 清理期间 aclose() 被取消）不会匹配 except CancelledError。
         if _extract_cancelled(e):
-            _logger.debug("stream_call_async 被取消 (in group)，返回已累积内容")
+            if not await is_interrupted_async():
+                _logger.debug("stream_call_async 被外部取消 (in group)，向上传播")
+                raise
+            _logger.debug("stream_call_async 被用户中断 (in group)，返回已累积内容")
         elif not ctx.content_full and not ctx.reasoning_full and not ctx.tool_calls_map:
             # ★ 尚未产出任何内容（空响应 / 首个 SSE 块前就失败/超时）：重新抛出，
             # 交由 retry_api_call_async 重试（默认最多 10 次）。此时重启流

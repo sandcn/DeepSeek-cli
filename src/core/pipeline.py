@@ -33,6 +33,26 @@ _INTERRUPTED_MSG = "(已中断)"
 #: 上下文溢出恢复的重试上限（与 dsh compaction-basic 默认一致）。
 _MAX_OVERFLOW_RETRIES = 1
 
+
+async def _is_user_interrupt() -> bool:
+    """当前取消是否由**用户中断**（ESC / Ctrl+C 置位全局中断标志）触发。
+
+    用于区分两类 ``asyncio.CancelledError``：
+
+    - 用户中断：保持既有语义——本轮以 ``interrupted`` 正常收尾（保存
+      checkpoint、状态转换、保留已生成内容）；
+    - 外部取消（进程退出 / 消息队列消费者任务被 cancel）：必须向上传播，
+      否则取消被吞掉后消费循环照常继续，退出时 ``await consume_task``
+      永久阻塞（``chat.py -p`` 挂死的根因之一）。
+    """
+    try:
+        from .interrupt_state import is_interrupted_async
+
+        return bool(await is_interrupted_async())
+    except Exception:
+        _logger.debug("读取中断标志失败，按外部取消处理", exc_info=True)
+        return False
+
 # ═══════════════════════════════════════════════════════════════
 # PipelineContext
 # ═══════════════════════════════════════════════════════════════
@@ -241,13 +261,20 @@ class Pipeline:
                 try:
                     await self._execute_model_call_async(ctx)
                 except asyncio.CancelledError:
-                    _logger.warning("Pipeline._execute_model_call_async 被取消，round 以 interrupted 结束")
+                    if not await _is_user_interrupt():
+                        # ★ 外部取消（进程退出 / 消费者任务被 cancel）：向上传播。
+                        #   修复前无条件吞掉取消并让 round"正常完成"，导致
+                        #   `_cli_msg_consumer` 正常返回、`async_consume` 继续
+                        #   空转，退出时 `await consume_task` 永久阻塞。
+                        _logger.warning("Pipeline 模型调用被外部取消，向上传播")
+                        raise
+                    _logger.warning("Pipeline._execute_model_call_async 被用户中断，round 以 interrupted 结束")
                     ctx.interrupted = True
                     ctx.round_complete = True
                     ctx.error = asyncio.CancelledError("Pipeline 模型调用被取消")
                     # ★ Bug4: 标记 checkpoint 请求，让 session 在 _emit_round_events 中保存 checkpoint
                     ctx.checkpoint_requested = True
-                    # 不 raise：让 round 以 interrupted 状态正常完成
+                    # 用户中断不 raise：让 round 以 interrupted 状态正常完成
                     # 后续 session._execute_round 仍会执行上下文压缩、保存、状态转换
                 except Exception as e:
                     _logger.exception("Pipeline._execute_model_call_async 异常")
@@ -281,7 +308,11 @@ class Pipeline:
                                 ctx.content, ctx.tool_calls, ctx.reasoning, ctx.usage,
                             )
                         except asyncio.CancelledError:
-                            _logger.warning("工具执行期间被取消，round 以 interrupted 结束")
+                            if not await _is_user_interrupt():
+                                # ★ 外部取消：让 finally 清理后向上传播（同模型调用）。
+                                _logger.warning("工具执行期间被外部取消，向上传播")
+                                raise
+                            _logger.warning("工具执行期间被用户中断，round 以 interrupted 结束")
                             ctx.interrupted = True
                         except Exception as e:
                             _logger.exception("工具执行异常，round 以 interrupted 结束: %s", e)
