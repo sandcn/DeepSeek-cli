@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from functools import lru_cache
 import aiofiles
 import aiofiles.os
 from .base import Func
@@ -14,26 +13,11 @@ from .encoding import async_detect_encoding, pick_best_decoding
 from ._constants import fallback_encodings, large_file_threshold, max_file_size_mb
 from ..core.constants import RESET, RED
 
-_UNSUPPORTED_EXTENSIONS = frozenset({"txt", "text"})
-
 # ── 结果字典键常量 ─────────────────────────────────
 _LINE_NUMBERS_KEY = "original_line_numbers"
 _CONTENT_KEY = "content"
 _ERROR_KEY = "error"
 _SUCCESS_KEY = "success"
-
-
-@lru_cache(maxsize=256)
-def _resolve_lexer_name(ext: str) -> str:
-    """将文件扩展名转为安全的 Pygments lexer 名称，未知扩展默认用 text。"""
-    if not ext or ext.lower() in _UNSUPPORTED_EXTENSIONS:
-        return "text"
-    try:
-        from pygments.lexers import get_lexer_by_name
-        get_lexer_by_name(ext)
-        return ext
-    except Exception:
-        return "text"
 
 
 class ReadFunc(Func):
@@ -383,39 +367,27 @@ class ReadFunc(Func):
 
     # ── 公共 UI 辅助方法 ──
 
-    def _render_syntax_to_output(self, file_path: str, result: dict) -> None:
-        """将语法高亮渲染为 ANSI 字符串，通过 EventBus 上屏（聊天卡隐藏）。
+    def _publish_read_content(self, result: dict) -> None:
+        """将读取到的文件内容按行（带行号）以纯文本上屏（聊天卡隐藏）。
 
         用户需求：read 聊天区工具卡只显示标题行（``✔ Read path``），
         不显示读到的文件内容——内容上屏时携带 ``chat_hidden=True``，聊天卡
         渲染跳过该内容行；内容行仍保留在工具块数据中（轨迹 Trace / 详情视图
         照常可见）。读取失败/空文件等错误提示不经本方法（照常显示）。
 
-        高亮使用 Pygments（256 色 ANSI）并补行号前缀，未知语言降级为纯文本。
+        ★ 2026-12-11（用户需求：删除 read 语法高亮）：原实现用 Pygments
+        256 色 ANSI 渲染后上屏，现改为原样纯文本 + 行号前缀——不再产生
+        高亮转义序列，也不依赖文件扩展名解析 lexer。
         """
         content = result[_CONTENT_KEY]
         if not content:
             return
 
-        ext = os.path.splitext(file_path)[1].lstrip(".")
-        lang = _resolve_lexer_name(ext)
         start_line = 1
         if result.get(_LINE_NUMBERS_KEY) is not None:
             start_line = result[_LINE_NUMBERS_KEY][0]
 
-        from pygments import highlight
-        from pygments.formatters import Terminal256Formatter
-        from pygments.lexers import get_lexer_by_name
-
-        try:
-            lexer = get_lexer_by_name(lang, stripnl=False)
-            body = highlight(content, lexer, Terminal256Formatter(style="monokai"))
-            lines = body.rstrip("\n").splitlines()
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "语法高亮失败，降级纯文本: %s", file_path, exc_info=True,
-            )
-            lines = content.splitlines()
+        lines = content.splitlines()
         if not lines:
             return
         width = max(2, len(str(start_line + len(lines) - 1)))
@@ -426,13 +398,13 @@ class ReadFunc(Func):
             Func._publish_tool_text(output, chat_hidden=True)
 
     async def display(self):
-        """异步显示文件内容并返回给大模型（toolcard 仅上屏语法高亮内容）"""
+        """异步显示文件内容并返回给大模型（toolcard 仅上屏纯文本内容）"""
         output = await self.execute()
 
         if not self._file_result[_SUCCESS_KEY]:
             Func._publish_tool_text(f"  {RED}x {self._file_result[_ERROR_KEY]}{RESET}")
             return output
 
-        self._render_syntax_to_output(self.path, self._file_result)
+        self._publish_read_content(self._file_result)
 
         return output
