@@ -606,16 +606,34 @@ def _build_open_children(
     # 重换行）。行 key 用行标识（稳定，不随窗口滑动变化）。
     stable_count = n_rows - 1 if (is_live_content and n_rows > 0) else n_rows
     src = cache._stable_src
+    reuse_prev = False
     if (
         src is not None
-        and src[0] is rows
-        and src[1] is ids
         and src[3] == width
         and src[4] == block_idx
         and src[5] == live_start
         and src[2] <= stable_count
+        and len(ids) >= src[2]
     ):
-        # 纯追加（同一 rows/ids 列表）：复用已构建的稳定行，只处理新增行
+        n_prev = src[2]
+        if src[0] is rows and src[1] is ids:
+            reuse_prev = True
+        else:
+            # ★ 行级复用不依赖 rows/ids 列表对象身份：``_block_styled_lines``
+            #   每次调用都会新建 rows/ids 列表（行 runs 与 sid 仍复用），旧
+            #   对象身份条件永不命中 → 开放块每帧整段重建稳定行（与增量
+            #   提交缓存目标相悖）。改为比较**行标识前缀**与行 runs 对象身份
+            #   （同 sid 同对象 = 该稳定行未变）。
+            old_rows, old_ids = src[0], src[1]
+            reuse_prev = (
+                len(old_rows) >= n_prev
+                and all(
+                    ids[i] == old_ids[i] and rows[i] is old_rows[i]
+                    for i in range(n_prev)
+                )
+            )
+    if reuse_prev:
+        # 稳定行前缀未变：复用已构建的稳定行，只处理新增行
         order = src[6]
         stable_lines = src[7]
         start = src[2]

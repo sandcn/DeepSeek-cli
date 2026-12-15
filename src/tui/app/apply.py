@@ -506,19 +506,23 @@ def _append_assistant_replay(model, msg, anon_ids: list | None = None) -> None:
             与 tool 结果消息错配）。
     """
     from src.tui.pipeline.message_display import _content_str
-    reasoning = _content_str(msg.get("reasoning_content", "")).strip()
-    content = _content_str(msg.get("content", "")).strip()
+    # ★ 回放与流式渲染同源：只用 ``strip()`` 判空，渲染传入**原始内容**——
+    #   修复前对 content/reasoning 做 ``.strip()`` 后渲染，吃掉行首缩进
+    #   （``    code`` 缩进代码块被降级为普通段落）与行尾硬换行（``"  \n"``），
+    #   导致 /editmsg、/deitmsg、/load 重放与流式显示不一致。
+    reasoning = _content_str(msg.get("reasoning_content", ""))
+    content = _content_str(msg.get("content", ""))
     tool_calls = msg.get("tool_calls") or []
 
     width = getattr(model, "width", 80)
-    if reasoning:
+    if reasoning.strip():
         lines = _render_markdown_lines(reasoning, width)
         if lines:
             # 保留源文本：终端 resize 时按新宽度整块重渲染（表格/代码块等
             # 定宽结构随宽度重排，与流式块一致——修复前历史回放块 resize 后
             # 表格框线被逐行 wrap 拆断）。
             model.append_committed("reasoning", lines).source_text = reasoning
-    if content:
+    if content.strip():
         lines = _render_markdown_lines(content, width)
         if lines:
             model.append_committed("content", lines).source_text = content

@@ -468,7 +468,12 @@ class AppModel(_ToolOutputMixin):
         #   供 close_tool_box 关闭时更新其后一行（正文标题）状态图标。
         #   open 块不加卡片尾空行（_append_card_trailer 仅关闭提交时追加）。
         if block.committed_line_count == 0:
-            block.extra.setdefault("_first_committed_offset", len(self.committed_lines))
+            # ★ 首次提交偏移必须反映**当前** committed_lines 长度：不能用
+            #   ``setdefault``——块的提交计数会在 resize 重渲染
+            #   （``reflow_committed``）时归零，旧偏移对应的是旧布局/旧位置，
+            #   沿用会让后续前向引用重渲染按错误偏移截断 committed_lines
+            #   （删掉前序块行）。
+            block.extra["_first_committed_offset"] = len(self.committed_lines)
         self.committed_lines.extend(
             self._card_lines(block, block.committed_line_count)
         )
@@ -505,7 +510,9 @@ class AppModel(_ToolOutputMixin):
                 # ★ 1.6：块首次提交（committed_line_count==0）记录卡片首行偏移
                 #   （与 commit_open_block 一致——增量提交路径也须记录）。
                 if block.committed_line_count == 0:
-                    block.extra.setdefault("_first_committed_offset", len(self.committed_lines))
+                    # ★ 同 ``commit_open_block``：首次提交偏移按当前位置赋值
+                    #   （``setdefault`` 会保留 resize 重渲染后的陈旧偏移）。
+                    block.extra["_first_committed_offset"] = len(self.committed_lines)
                 self.committed_lines.extend(
                     self._card_lines(block, block.committed_line_count)
                 )
@@ -680,7 +687,13 @@ class AppModel(_ToolOutputMixin):
             return
         self.width = width
         committed: list = []
-        for block in self.blocks:
+        commit_cutoff = self.committed_count
+        for idx, block in enumerate(self.blocks):
+            # 该块是否处于「已提交前缀」内：``idx < committed_count`` 的块已
+            # 完全提交；``idx == committed_count`` 的开放块可持有增量提交前缀
+            # （tool/content 开放块），其后（``idx > committed_count``）的块
+            # 尚未进入 committed_lines。
+            can_commit = idx < commit_cutoff
             # ★ 未关闭块（content/reasoning）：保留源时按新宽度整块重渲染
             #   （表格/代码块等定宽内容随宽度重排），并清空已提交计数——其行
             #   改由 live 渲染路径发射，避免与重建后的 committed_lines 重复。
@@ -688,15 +701,36 @@ class AppModel(_ToolOutputMixin):
             if (not block.closed and bool(getattr(block, "source_text", ""))):
                 if self._rerender_open_block(block, width):
                     block.committed_line_count = 0
+                    # ★ 偏移一并失效：重置计数后重新提交时必须按**新位置**记录
+                    #   首次提交偏移，旧偏移（resize 前的 committed_lines）会
+                    #   令关闭时前向引用重渲染按错误偏移截断 committed_lines。
+                    block.extra.pop("_first_committed_offset", None)
                     continue
             # ★ 已关闭块（content/reasoning）：同样按源文本整块重渲染——修复前
             #   关闭块只按新宽度 wrap 旧行，表格框线被拦腰拆断/单元格跨行，
             #   终端 resize 变窄后历史回答里的表格彻底错乱（走下方常规 wrap
             #   路径时无法重画框线）。重渲染后整块行按新宽度产出并全量提交。
             elif block.closed and bool(getattr(block, "source_text", "")):
-                self._rerender_closed_block(block, width)
+                # ★ 未处于提交前缀内的关闭块（前面仍有未关闭/未提交块）不得
+                #   把重渲染行标记为已提交——否则 reflow 会把它提前写入
+                #   committed_lines（越过前序开放块，且其仍会被 live 循环再次
+                #   渲染 → 内容重复/顺序错乱）。
+                self._rerender_closed_block(
+                    block, width, mark_committed=can_commit,
+                )
+                if not can_commit:
+                    block.extra.pop("_first_committed_offset", None)
             count = block.committed_line_count
             if count <= 0:
+                continue
+            # 未提交区的块（超出 committed_count，且不是边界处的开放块增量
+            # 前缀）一律不得进入 committed_lines（防御陈旧计数）。
+            in_boundary_open = (
+                idx == commit_cutoff and not block.closed and count > 0
+            )
+            if not can_commit and not in_boundary_open:
+                block.committed_line_count = 0
+                block.extra.pop("_first_committed_offset", None)
                 continue
             block.extra["_first_committed_offset"] = len(committed)
             committed.extend(self._card_lines_committed(block, width))
@@ -763,13 +797,16 @@ class AppModel(_ToolOutputMixin):
         block._cached_ink_lines = None
         return True
 
-    def _rerender_closed_block(self, block, width: int) -> bool:
+    def _rerender_closed_block(self, block, width: int,
+                               mark_committed: bool = True) -> bool:
         """按新宽度用块源文本整块重渲染**已关闭**块（重排表格/代码块）。
 
         与 ``_rerender_open_block``（未关闭块：不 close、保留预览行）对称：
         关闭块用 ``close()`` 完整渲染（含文末脚注/引用链接与 ``[TOC]`` 等
-        前向引用），并把 ``committed_line_count`` 同步为全量行数（整块已
-        提交，无未提交尾）。
+        前向引用）。已处于提交前缀内的块（``mark_committed=True``）把
+        ``committed_line_count`` 同步为全量行数（整块已提交，无未提交尾）；
+        位于未提交区（前面仍有开放块）的关闭块保持 0，避免提前进入
+        ``committed_lines``（与 live 渲染重复）。
 
         修复背景：终端 resize 时关闭块只按新宽度 ``wrap`` 旧行——表格框线
         被逐行拆断、单元格跨行（定宽结构无法靠 wrap 重画），历史回答中的
@@ -786,7 +823,7 @@ class AppModel(_ToolOutputMixin):
         if rendered is None:
             return False
         block.lines, block.preview_lines = rendered
-        block.committed_line_count = len(block.lines)
+        block.committed_line_count = len(block.lines) if mark_committed else 0
         _release_open_caches(block)
         block._cached_ink_lines = None
         return True
@@ -861,7 +898,10 @@ class AppModel(_ToolOutputMixin):
             # 该块已（增量）提交过：从块首偏移截断，其后所有块的提交状态一并
             # 归零重建（否则其 committed_line_count 与实际已提交行不一致 →
             # commit_block 跳过 → 内容丢失）。
-            del self.committed_lines[offset:]
+            # ★ 生成**新列表对象**（而非原地 del）：StaticLines 的帧前缀缓存以
+            #   「committed_lines 列表身份 + 长度」为键——原地删改后重新 append
+            #   到相同长度时缓存会误命中旧内容，屏幕保留前向引用重渲染前的行。
+            self.committed_lines = self.committed_lines[:offset]
             for later in self.blocks[idx:]:
                 later.committed_line_count = 0
                 later._cached_ink_lines = None
@@ -993,6 +1033,9 @@ class AppModel(_ToolOutputMixin):
         if self.reasoning_state != ReasoningState.CLOSED:
             return
         self.reasoning_renderer = None
+        # ★ 复位块索引：重开后若本轮无推理输出，``close_reasoning`` 不得
+        #   回头处理上一轮的已关闭块（旧索引会触发重复冻结/前向引用重渲染）。
+        self.reasoning_block_index = -1
         self.reasoning_state = ReasoningState.INACTIVE
 
     def ensure_content(self):
@@ -1009,6 +1052,11 @@ class AppModel(_ToolOutputMixin):
     def close_content(self) -> None:
         """关闭内容通道：固化渲染器输出。"""
         cr = self.content_renderer
+        # ★ 幂等：已关闭且无渲染器（重复 PhaseDone / segment_end 收尾）——
+        #   修复前无守卫：会再次进入块收尾（对上一轮已关闭块重复冻结/前向
+        #   引用重渲染/提交）。与 ``close_reasoning`` 的 CLOSED 守卫对齐。
+        if self.content_closed and cr is None:
+            return
         if cr is not None:
             cr.close()
             lines = cr.take_lines()
@@ -1017,15 +1065,19 @@ class AppModel(_ToolOutputMixin):
             self.content_renderer = None
         self.content_closed = True
         # 提交到增量渲染缓存（方向D 步骤15：关闭块冻结行缓存）
-        if 0 <= self.content_block_index < len(self.blocks):
-            block = self.blocks[self.content_block_index]
-            block.closed = True
-            block.preview_lines = []  # 闭合：预览由确定行替换，清空
-            # ★ BUG-21（review 方向）：仅冻结未提交尾（同 close_reasoning）——
-            #   已增量提交的行不重复存 ink Line（大响应内存不翻倍）。
-            # ★ 前向引用结构（[TOC] / 参考式链接 / 脚注）：关闭时用完整源文本
-            #   整块重渲染回填（流式增量渲染只见标记处已解析的部分）。
-            self._finalize_closed_stream_block(block)
+        idx = self.content_block_index
+        if 0 <= idx < len(self.blocks):
+            block = self.blocks[idx]
+            # ★ reopen_content 已复位块索引（-1）；防御：无渲染器且块已关闭
+            #   时不再重复收尾（只做连续提交）。
+            if cr is not None or not block.closed:
+                block.closed = True
+                block.preview_lines = []  # 闭合：预览由确定行替换，清空
+                # ★ BUG-21（review 方向）：仅冻结未提交尾（同 close_reasoning）——
+                #   已增量提交的行不重复存 ink Line（大响应内存不翻倍）。
+                # ★ 前向引用结构（[TOC] / 参考式链接 / 脚注）：关闭时用完整源文本
+                #   整块重渲染回填（流式增量渲染只见标记处已解析的部分）。
+                self._finalize_closed_stream_block(block)
             # ★ BUG-77（commit 范围，同 close_reasoning）：提交到**块列表末尾**
             #   ——content 关闭时其后可能存在**已关闭但未提交**的块（content
             #   流式期间打开并关闭的工具卡——``close_tool_box`` 的
@@ -1039,6 +1091,11 @@ class AppModel(_ToolOutputMixin):
 
     def reopen_content(self) -> None:
         """重新打开内容通道（多轮会话新一轮内容前调用）。"""
+        if self.content_renderer is not None:
+            # ★ 仍有未关闭的内容渲染器（上一轮未收到关闭信号即开新一轮）：
+            #   先按正常关闭固化并提交，避免直接丢弃 renderer 导致缓冲残差
+            #   丢失、旧块永久停留在 open 状态。
+            self.close_content()
         self.content_closed = False
         # ★ 修复（P3）：清理 content_renderer 残留——修复前仅置
         #   content_closed=False，若 close_content 异常路径残留 renderer
@@ -1047,6 +1104,10 @@ class AppModel(_ToolOutputMixin):
         #   统一置 None，ensure_content 按需新建（与 close_content 语义
         #   一致，不破坏正常流程）。
         self.content_renderer = None
+        # ★ 复位块索引：重开后若本轮无内容输出，``close_content`` 不得回头
+        #   处理上一轮的已关闭块（旧索引会重复冻结/前向引用重渲染/提交）。
+        #   新内容到来时 ``ensure_content`` 重新绑定新块索引。
+        self.content_block_index = -1
 
     def finish_stream_render(self) -> None:
         """思考和回答都完成：收尾流式 markdown 渲染（渲染出所有 + 清空流式指示）。

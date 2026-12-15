@@ -963,8 +963,35 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                               {"preview": True})]
             return out
 
-        # ── Front Matter（未闭合预览：元信息卡片）──
+        # ── Front Matter（未闭合预览）──
         if st == _State.FRONT_MATTER:
+            closing_tail = bool(tail) and _is_front_matter_close(
+                tail, self._fm_delim)
+            if not closing_tail:
+                # ★ 未闭合的 Front Matter 在文档结束时按 ``_flush_front_matter``
+                #   回退为普通 Markdown（定界行 + 已收集行重新解析）。流式预览
+                #   必须与该回退语义一致——否则以 ``---`` 开头的普通 Markdown
+                #   （始终无闭合定界符）全程显示「元信息 (YAML)」卡片、提交
+                #   瞬间塌缩为分隔线 + 正文。此处只交「回退源文本」，由渲染层
+                #   用普通 Markdown 子渲染器预览（``_render_front_matter_preview``
+                #   的 fallback 分支）。
+                lines = [self._fm_delim] + list(self._fm_lines)
+                if tail:
+                    lines.append(tail)
+                limit = self._PREVIEW_MAX_LINES
+                dropped = 0
+                if len(lines) > limit:
+                    dropped = len(lines) - limit
+                    lines = lines[-limit:]
+                meta = {
+                    "fallback": True,
+                    "source": "\n".join(lines),
+                    "preview": True,
+                }
+                if dropped:
+                    meta["preview_dropped"] = dropped
+                out.append(Token(TokenType.FRONT_MATTER, "", meta))
+                return out
             # ★ 预览行数上限：Front Matter 流式期间每帧都会重建预览内容
             #   （``_front_matter_content`` 全文 join + 渲染层 YAML 解析），
             #   无上限时单帧成本 O(全文)、累计 O(n²)（20k 字符元信息块实测
@@ -972,17 +999,13 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             #   提示；提交路径不受影响（``_emit_front_matter`` 仍完整）。
             limit = self._PREVIEW_MAX_LINES
             fm = self._fm_lines
-            has_tail = (bool(tail)
-                        and not _is_front_matter_close(tail, self._fm_delim))
-            total = len(fm) + (1 if has_tail else 0)
+            total = len(fm)
             dropped = 0
             if total > limit:
                 dropped = total - limit
                 fm_lines = list(fm[:limit])
             else:
                 fm_lines = list(fm)
-                if has_tail:
-                    fm_lines.append(tail)
             saved = self._fm_lines
             self._fm_lines = fm_lines
             content = self._front_matter_content()
@@ -2348,15 +2371,31 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         return body
 
     def _flush_front_matter(self, tokens: list[Token]) -> None:
-        """未闭合的 Front Matter → 回退为普通 Markdown 重新解析（不丢内容）。"""
+        """未闭合的 Front Matter → 回退为普通 Markdown 重新解析（不丢内容）。
+
+        ★ 完整状态机重解析：用独立子解析器（置 ``_doc_started=True`` 跳过文档头
+        Front Matter 识别）feed + flush 整段回退文本——修复前逐行只调
+        ``_parse_normal_line``，无法处理跨行块状态（代码围栏/表格/引用/列表），
+        回退内容的行序/块形态错乱（如未闭合代码块行被拆到围栏后）。子解析器与流
+        式预览回退（``_render_markdown_fallback``）走完全相同的普通 Markdown
+        解析，保证「预览 == 提交」。
+        """
         delim = self._fm_delim or '---'
         lines = [delim] + list(self._fm_lines)
         self._state = _State.NORMAL
         self._doc_started = True
         self._fm_lines = []
         self._fm_delim = ''
-        for ln in lines:
-            self._parse_normal_line(ln + '\n', tokens)
+        try:
+            sub = RegexFreeBlockParser(ctx=self._ctx)
+            sub._doc_started = True
+            tokens.extend(sub.feed("\n".join(lines) + "\n"))
+            tokens.extend(sub.flush())
+        except Exception:
+            _logger.debug("Front Matter 回退解析异常，降级逐行段落", exc_info=True)
+            for ln in lines:
+                if ln.strip():
+                    tokens.append(Token(TokenType.PARAGRAPH, ln, {}))
 
     # ── 子块递归解析（details / fenced div 正文） ────────
 

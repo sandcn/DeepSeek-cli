@@ -147,6 +147,11 @@ def _last_url_prefix_pos(text: str) -> int:
 #: 空样式单例（纯文本段落行复用；``Style()`` 为不可变值对象，等价）。
 _EMPTY_STYLE = Style()
 
+#: 预览分段空行单例（列表项内块级容器预览补 ``TokenStreamOptimizer`` 挂起
+#: 的空行用）：跨帧复用同一只读行对象，``take_preview_lines`` 的元素身份快照
+#: 才能在「内容未变」帧命中（新建空行对象每帧身份不同 → 快照每帧失效）。
+_PREVIEW_BLANK_LINE = AnsiLine()
+
 #: 数学块预览的源码增长阈值（长源码的节流基数，见 ``_throttle_preview``）。
 _MATH_PREVIEW_REFRESH_STEP = 24
 
@@ -711,7 +716,21 @@ class AnsiStreamRenderer:
             # 状态机在收集期间不产出 pending token，若不做处理则「列表内
             # 代码块/引用/表格」在流式期间完全不可见（整块突发上屏）。
             if self._parser.list_block_active:
-                self._preview_lines = self._list_block_preview()
+                lines = self._list_block_preview()
+                # ★ 补分段空行：列表项内块级容器预览不走下方常规预览路径，
+                #   文档在容器前挂起的空行仍停留在 ``TokenStreamOptimizer`` 中
+                #   （列表项与容器间空行）——不自补则预览比提交少一行空行、
+                #   提交瞬间跳变。空行复用只读单例对象（快照身份可命中）。
+                try:
+                    pending_blanks = self._pipeline.collect_pending_blanks()
+                except Exception:
+                    pending_blanks = []
+                if lines and pending_blanks:
+                    lines = (
+                        [_PREVIEW_BLANK_LINE] * len(pending_blanks)
+                        + list(lines)
+                    )
+                self._preview_lines = lines
                 return
             ptokens = self._parser.peek_pending()
         except Exception:
@@ -1476,28 +1495,34 @@ class AnsiStreamRenderer:
         self._scan_active_window(content)
 
     def _scan_active_window(self, content: str) -> None:
-        """重扫「活动行尾部窗口」的行内触发位置（非追加路径）。
+        """重扫内容**尾部窗口**的行内触发位置（非追加路径）。
 
-        活动行 = 最后一个换行之后的文本；窗口 = 活动行尾部 ``_PREVIEW_MAX_LINE_CHARS``
-        字符（与 ``_preview_src_lines`` / ``_plain_active_window`` 的口径一致）。
-        三个触发位置（核心字符 / 裸 URL 前缀 / 智能排版）均以**全 content 绝对
-        下标**记录：窗口内无触发时记 ``win_start - 1``（小于窗口起点 → 判定
-        「窗口外」）。``_para_last_nl`` 同步为全文最后一个换行下标。
+        窗口 = 全文尾部 ``_PREVIEW_MAX_LINE_CHARS`` 字符（与
+        ``_plain_active_window`` / ``_window_has_core_markup`` 的判定窗口
+        **同一口径**）。三个触发位置（核心字符 / 裸 URL 前缀 / 智能排版）均
+        以**全 content 绝对下标**记录：窗口内无触发时记 ``win_start - 1``
+        （小于窗口起点 → 判定「窗口外」）。``_para_last_nl`` 同步为全文最后
+        一个换行下标。
 
-        仅扫描窗口而非整段：多行滑窗段落的窗口恰为最后一行（成本 O(行)），
-        单行超长段落的窗口为尾部 4096 字符（成本有界，与活动行预览窗口一致）。
+        仅扫描窗口而非整段：成本有界（<=4096 字符），且不会因活动行较短
+        记录下大于判定窗口起点的「无触发」哨兵（见方法体修复说明）。
         """
         nl = content.rfind("\n")
         self._para_last_nl = nl
-        active_start = nl + 1
         n = len(content)
         limit = _PREVIEW_MAX_LINE_CHARS
-        if limit > 0 and n - active_start > limit:
+        # ★ 窗口起点必须与判定函数（``_plain_active_window`` /
+        #   ``_window_has_core_markup``）**同一口径**（``max(0, n - limit)``）：
+        #   修复前活动行较短时 ``win_start = active_start``（> 判定窗口起点），
+        #   窗口内无触发时记录 ``win_start - 1`` 仍 >= 判定阈值 → 被误判为
+        #   「窗口内有行内标记」（纯文本活动行永久走格式解析慢路径）。
+        if limit > 0:
             win_start = n - limit
-            win = content[win_start:]
+            if win_start < 0:
+                win_start = 0
         else:
-            win_start = active_start
-            win = content[active_start:]
+            win_start = 0
+        win = content[win_start:]
         idx = _last_core_trigger_pos(win)
         self._para_last_core = win_start + idx if idx >= 0 else win_start - 1
         idx = _last_url_prefix_pos(win)
@@ -1907,6 +1932,20 @@ class AnsiStreamRenderer:
         （最多 ``len//8`` 行）。现节流状态额外记录 ``dropped``，仅行数变化
         时复用卡片正文并**替换省略提示行**（O(1)），数字始终准确。
         """
+        if token.meta.get("fallback"):
+            # ★ 未闭合 Front Matter 的普通 Markdown 回退预览（解析器在未见到
+            #   闭合定界符时走此路径，与 ``_flush_front_matter`` 的 EOF 回退
+            #   同语义）。``_throttle_preview`` 按源码前缀节流子渲染（长文档
+            #   不每帧全文重解析）。
+            src = str(token.meta.get("source") or "")
+            dropped = int(token.meta.get("preview_dropped", 0) or 0)
+            rows = self._throttle_preview(
+                ("front_matter_fallback",), src,
+                lambda: self._render_markdown_fallback(src),
+            )
+            if dropped:
+                return [self._omitted_line(dropped)] + rows
+            return rows
         src = token.content or ""
         dropped = int(token.meta.get("preview_dropped", 0) or 0)
         from . import blocks as _blocks
@@ -1925,6 +1964,27 @@ class AnsiStreamRenderer:
         rows = _blocks.render_front_matter(token)
         self._preview_throttle[key] = (src, dropped, rows)
         return rows
+
+    def _render_markdown_fallback(self, src: str) -> list[AnsiLine]:
+        """未闭合 Front Matter 的回退预览：按普通 Markdown 渲染源文本。
+
+        独立子渲染器（不改本渲染器状态）；子解析器先置 ``_doc_started=True``
+        跳过文档头 Front Matter 识别——否则首行定界符（``---``）会再次被识别
+        为 Front Matter 预览，导致递归。渲染异常降级为逐行文本。
+        """
+        try:
+            sub = AnsiStreamRenderer(width=self._width)
+            sub._parser._doc_started = True
+            sub.write(src)
+            sub.close()
+            return list(sub.take_lines())
+        except Exception:
+            import logging as _logging
+
+            _logging.getLogger(__name__).debug(
+                "Front Matter 回退预览异常，降级逐行文本", exc_info=True,
+            )
+            return [AnsiLine.of(line) for line in src.split("\n")]
 
     def _patch_omitted_row(self, rows: list[AnsiLine], prev_dropped: int,
                            dropped: int) -> list[AnsiLine]:

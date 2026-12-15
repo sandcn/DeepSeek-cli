@@ -319,7 +319,9 @@ class _ToolOutputMixin:
         width = _tool_md_content_width(getattr(self, "width", 0))
         source_so_far = block.extra.get("_tool_md_source", "")
         renderer = block.extra.get("_tool_md_renderer")
-        if renderer is None or block.extra.get("_tool_md_render_width") != width:
+        if (renderer is None
+                or block.extra.get("_tool_md_render_width") != width
+                or getattr(renderer, "_width", width) != width):
             # 首块 / 宽度变化：新建渲染器并把已累积源文本重放（流式状态连续；
             # 宽度变化时历史行按新宽度重排）。重放会重建**全部**已渲染行，
             # 故先清空行缓冲——避免与旧缓冲重复（宽度变化场景旧行已入缓冲）。

@@ -519,6 +519,11 @@ def _tool_md_body_lines(block, width) -> list:
         else:
             new_lines = renderer.take_lines()
             preview = renderer.take_preview_lines()
+            # ★ resize 后继续流式：把按新宽度重建的渲染器写回块——否则
+            #   ``append_tool_markdown`` 见 ``_tool_md_render_width`` 已等于新
+            #   宽度而复用旧宽度渲染器，后续 chunk 仍按旧宽度排版，与已按新
+            #   宽度重排的行混排（表格框线/换行错乱）。
+            block.extra["_tool_md_renderer"] = renderer
     except Exception:
         # 重渲染异常：回退上次缓冲（不中断卡片渲染）
         if lines is None:

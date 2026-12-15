@@ -287,8 +287,9 @@ async def test_handle_round_queues_plain_message(monkeypatch):
     state = SessionState(model="test-model")
     calls = []
 
-    async def fake_put(queue, msg, msg_done):
+    async def fake_put(queue, msg, msg_done, *, watch_task=None):
         calls.append(msg)
+        return True
 
     monkeypatch.setattr(loop, "_should_direct_command", lambda text: False)
     monkeypatch.setattr("src.app_loop._loop._put_and_wait", fake_put)
