@@ -222,7 +222,21 @@ class CommandUiAdapter:
                 "tokyo-night": "Tokyo Night 深蓝夜色",
                 "catppuccin": "Catppuccin 柔和粉紫",
             }
-            return [(n, desc.get(n, n)) for n in ThemeRegistry.names()]
+            try:
+                from ...config.loader import get_rc
+
+                rc = get_rc()
+                custom = rc.get("custom_themes") if isinstance(rc, dict) else None
+                custom_names = set(custom) if isinstance(custom, dict) else set()
+            except Exception:
+                custom_names = set()
+            out = []
+            for n in ThemeRegistry.names():
+                text = desc.get(n, n)
+                if n in custom_names:
+                    text = f"{text}（自定义）"
+                out.append((n, text))
+            return out
         except Exception:
             _logger.debug("get_theme_names_with_desc 读取 ThemeRegistry 异常", exc_info=True)
             return [("dark", "暗色"), ("light", "亮色"), ("high-contrast", "高对比")]

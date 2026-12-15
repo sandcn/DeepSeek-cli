@@ -943,12 +943,42 @@ class ThemeViewState(ListViewState):
         original: 打开时的主题名（Esc 取消 / 超时关闭时恢复）。
         applied_seq / applied: 早期跨线程应用协议兼容字段；当前 ThemeView
             直接调用 apply_theme（内存预览 + Enter 落盘），命令线程不再消费。
+        edit_mode: 是否处于主题编辑模式（``e`` 进入；编辑选中主题的配色槽位）。
+        edit_theme: 正在编辑的主题名。
+        edit_slot: 编辑模式当前选中的槽位索引（``_PALETTE_SLOTS`` 下标）。
+        edit_scroll: 编辑面板滚动偏移。
+        edit_spec: 编辑中的工作槽位规格（槽位 → 样式 dict）。
+        edit_original_spec: 进入编辑时的槽位规格快照（取消 / 重置用）。
+        edit_input_mode: 是否处于颜色输入模式（输入色号 / #rrggbb）。
+        edit_value: 颜色输入缓冲。
+        edit_cursor: 颜色输入光标（0..len）。
+        new_name_mode: 是否处于新主题名输入模式（浏览模式 ``a`` 进入）。
+        new_name_value: 新主题名输入缓冲。
+        new_name_cursor: 新主题名输入光标（0..len）。
+        edit_is_new: 当前编辑的是尚未保存的新建主题草稿（取消时撤销注册与条目）。
+        edit_return_index: 进入新建前选中的主题下标（取消草稿时恢复选中）。
+        edit_return_theme: 新建草稿的模板主题名（取消草稿时恢复当前主题）。
     """
 
     entries: list = field(default_factory=list)
     original: str = ""
     applied_seq: int = 0
     applied: Any = None
+    edit_mode: bool = False
+    edit_theme: str = ""
+    edit_slot: int = 0
+    edit_scroll: int = 0
+    edit_spec: dict = field(default_factory=dict)
+    edit_original_spec: dict = field(default_factory=dict)
+    edit_input_mode: bool = False
+    edit_value: str = ""
+    edit_cursor: int = 0
+    new_name_mode: bool = False
+    new_name_value: str = ""
+    new_name_cursor: int = 0
+    edit_is_new: bool = False
+    edit_return_index: int = 0
+    edit_return_theme: str = ""
 
 
 @dataclass

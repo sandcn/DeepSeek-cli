@@ -39,6 +39,7 @@ from typing import Any, Callable
 
 from src._compat import dataclass
 from src.tui._const import _SEMANTIC_COLOR
+from src.tui.core.color import TrueColor
 from src.tui.core.style import Style
 
 # ── 共享样式常量池 ────────────────────────────────────────────
@@ -120,6 +121,164 @@ def _validate_palette_slots(slots, field_names) -> None:
 
 
 _validate_palette_slots(_PALETTE_SLOTS, (f.name for f in _dc_fields(Palette)))
+
+
+# ═══════════════════════════════════════════════════════════
+# 主题配色规格（编辑 / 持久化 / 解析）
+# ═══════════════════════════════════════════════════════════
+# /theme 主题选择器编辑功能使用：Palette ↔ JSON 可存规格（槽位 → 样式 dict）。
+# 颜色值统一用「int 0-255（xterm 索引）或 "#rrggbb"（真彩）」表示，
+# 样式字型开关仅保存为 True 的项（False/缺省不落盘）。
+
+_STYLE_FLAG_FIELDS: tuple[str, ...] = (
+    "bold", "italic", "dim", "underline", "strikethrough", "inverse",
+)
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def color_to_spec(color):
+    """颜色值 → JSON 可存值（``int`` 0-255 或 ``"#rrggbb"``）；非法返回 None。"""
+    if isinstance(color, bool):
+        return None
+    if isinstance(color, int):
+        return color if 0 <= color <= 255 else None
+    if isinstance(color, TrueColor):
+        return f"#{color.r:02x}{color.g:02x}{color.b:02x}"
+    return None
+
+
+def format_color(color) -> str:
+    """颜色值 → 界面显示文本（``45`` / ``#ff8800``）；无颜色返回 ``-``。"""
+    spec = color_to_spec(color)
+    return str(spec) if spec is not None else "-"
+
+
+def parse_color_text(text) -> int | TrueColor | None:
+    """解析颜色输入文本（``0-255`` 色号或 ``#rrggbb``/``rrggbb`` 真彩）。
+
+    非法输入返回 None（调用方提示错误，不修改现有配色）。
+    """
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    if raw.startswith("#"):
+        hex_part = raw[1:]
+        if len(hex_part) == 6 and all(c in _HEX_DIGITS for c in hex_part):
+            try:
+                return TrueColor.from_hex(hex_part)
+            except Exception:
+                return None
+        return None
+    if raw.isdigit():
+        try:
+            number = int(raw)
+        except ValueError:
+            return None
+        if 0 <= number <= 255:
+            return number
+        if len(raw) == 6 and all(c in _HEX_DIGITS for c in raw):
+            return TrueColor.from_hex(raw)
+        return None
+    if len(raw) == 6 and all(c in _HEX_DIGITS for c in raw):
+        return TrueColor.from_hex(raw)
+    return None
+
+
+def _parse_color_spec(value):
+    """规格中的颜色值 → int/TrueColor；非法返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= 255 else None
+    if isinstance(value, TrueColor):
+        return value
+    if isinstance(value, str):
+        return parse_color_text(value)
+    return None
+
+
+def style_to_spec(style: Style) -> dict:
+    """``Style`` → JSON 可存规格 dict（颜色 + 为 True 的字型开关）。"""
+    spec: dict = {}
+    if not isinstance(style, Style):
+        return spec
+    for attr in ("fg", "bg"):
+        value = getattr(style, attr, None)
+        if value is None:
+            continue
+        encoded = color_to_spec(value)
+        if encoded is not None:
+            spec[attr] = encoded
+    for flag in _STYLE_FLAG_FIELDS:
+        if bool(getattr(style, flag, False)):
+            spec[flag] = True
+    return spec
+
+
+def style_from_spec(spec, base: Style | None = None) -> Style:
+    """规格 dict → ``Style``（缺省/非法字段沿用 ``base`` 对应字段）。"""
+    base_style = base if isinstance(base, Style) else Style()
+    if not isinstance(spec, dict):
+        return base_style
+    fg = base_style.fg
+    bg = base_style.bg
+    if "fg" in spec:
+        parsed = _parse_color_spec(spec.get("fg"))
+        if parsed is not None:
+            fg = parsed
+    if "bg" in spec:
+        parsed = _parse_color_spec(spec.get("bg"))
+        if parsed is not None:
+            bg = parsed
+    flags = {flag: bool(getattr(base_style, flag, False)) for flag in _STYLE_FLAG_FIELDS}
+    for flag in _STYLE_FLAG_FIELDS:
+        if flag in spec and isinstance(spec[flag], bool):
+            flags[flag] = spec[flag]
+    try:
+        return Style(fg=fg, bg=bg, **flags)
+    except Exception:
+        return base_style
+
+
+def palette_to_spec(palette: Palette) -> dict:
+    """``Palette`` → 完整槽位规格（JSON 可存 dict）。"""
+    source = palette if isinstance(palette, Palette) else Palette()
+    return {slot: style_to_spec(getattr(source, slot)) for slot in _PALETTE_SLOTS}
+
+
+def palette_from_spec(spec, base: Palette | None = None) -> Palette:
+    """槽位规格 dict → ``Palette``（缺失/非法槽位沿用 ``base``，默认 dark）。"""
+    base_palette = base if isinstance(base, Palette) else Palette()
+    data = spec if isinstance(spec, dict) else {}
+    kwargs = {}
+    for slot in _PALETTE_SLOTS:
+        base_style = getattr(base_palette, slot)
+        raw = data.get(slot)
+        kwargs[slot] = (
+            style_from_spec(raw, base_style) if isinstance(raw, dict) else base_style
+        )
+    try:
+        return Palette(**kwargs)
+    except Exception:
+        return base_palette
+
+
+def normalize_palette_spec(spec) -> dict:
+    """规格 dict → 清洗后的完整槽位规格（仅保留合法槽位；空/非法返回 {}）。"""
+    if not isinstance(spec, dict):
+        return {}
+    base_palette = Palette()
+    cleaned: dict = {}
+    for slot in _PALETTE_SLOTS:
+        raw = spec.get(slot)
+        if not isinstance(raw, dict):
+            continue
+        style = style_from_spec(raw, getattr(base_palette, slot))
+        cleaned[slot] = style_to_spec(style)
+    return cleaned
 
 
 def _light_palette() -> Palette:
@@ -278,6 +437,9 @@ _extension_themes: dict[str, Callable[[], Palette]] = {}
 #: 主题名 → Palette 实例缓存（保持「主题调色板实例长期稳定」既有语义，
 #: 组件以 palette 字段作 use_memo 依赖时引用长期命中）
 _palette_instances: dict[str, Palette] = {}
+#: 主题名 → 编辑中的临时预览调色板（/theme 编辑模式实时预览；不落盘，
+#: 退出编辑 / 取消 / 保存时清除）
+_theme_previews: dict[str, Palette] = {}
 
 
 def builtin_theme_names() -> list[str]:
@@ -323,6 +485,9 @@ def _invalidate_palette_instances() -> None:
 def _get_theme_palette(name: str) -> Palette | None:
     """按名取得（缓存的）调色板实例；不存在返回 None。"""
     with _theme_lock:
+        preview = _theme_previews.get(name)
+        if preview is not None:
+            return preview
         cached = _palette_instances.get(name)
         if cached is not None:
             return cached
@@ -443,6 +608,7 @@ def clear() -> None:
     with _theme_lock:
         _extension_themes.clear()
         _registered_builtin_themes.clear()
+        _theme_previews.clear()
     _invalidate_palette_instances()
 
 
@@ -453,12 +619,118 @@ def reset() -> None:
         _registered_builtin_themes.clear()
         _managed_builtin_themes.clear()
         _disabled_builtin_themes.clear()
+        _theme_previews.clear()
     _invalidate_palette_instances()
 
 
 def resolve_theme(name: str) -> Palette:
     """按名解析调色板（未知名回退 dark）。"""
     return ThemeRegistry.resolve(name)
+
+
+# ═══════════════════════════════════════════════════════════
+# 主题编辑：实时预览 / 自定义主题持久化 / 启动加载
+# ═══════════════════════════════════════════════════════════
+
+
+def preview_theme(name: str, palette: Palette) -> None:
+    """设置主题内存预览（编辑模式实时生效，不落盘）。
+
+    预览优先于注册表解析（``_get_theme_palette`` 首先返回预览），并使
+    调色板实例缓存与活动调色板缓存失效，下一次渲染即按预览配色绘制。
+    """
+    if not isinstance(name, str) or not name or not isinstance(palette, Palette):
+        return
+    with _theme_lock:
+        _theme_previews[name] = palette
+    _invalidate_palette_instances()
+    _invalidate_palette_cache()
+
+
+def _remove_theme_preview(name: str) -> bool:
+    """移除预览项（不触发缓存失效；内部/批量清理用）。"""
+    with _theme_lock:
+        return _theme_previews.pop(name, None) is not None
+
+
+def clear_theme_preview(name: str) -> bool:
+    """清除主题内存预览（保存 / 取消编辑 / 超时清理）；返回是否曾存在。"""
+    removed = _remove_theme_preview(name)
+    if removed:
+        _invalidate_palette_instances()
+        _invalidate_palette_cache()
+    return removed
+
+
+def save_custom_theme(name: str, spec, *, persist: bool = True) -> bool:
+    """保存自定义主题（写 RC ``custom_themes`` + 注册运行时调色板）。
+
+    Args:
+        name: 主题名（同名内置 / 扩展主题会被该自定义配色覆盖）。
+        spec: 槽位规格 dict（见 ``palette_to_spec``）。
+        persist: False 时只更新进程内 RC（不写盘）。
+
+    Returns:
+        True — 配置写入成功且运行时主题已注册；False — 非法名/规格或写入失败。
+    """
+    theme_name = str(name or "").strip()
+    if not theme_name or any(ch.isspace() for ch in theme_name):
+        return False
+    normalized = normalize_palette_spec(spec)
+    if not normalized:
+        return False
+    try:
+        from src.config.loader import get_rc, update_config
+
+        rc = get_rc()
+        raw = rc.get("custom_themes") if isinstance(rc, dict) else None
+        table = dict(raw) if isinstance(raw, dict) else {}
+        table[theme_name] = normalized
+        written = update_config("custom_themes", table, persist=persist)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).debug("保存自定义主题失败", exc_info=True)
+        return False
+    if written is False:
+        return False
+    _remove_theme_preview(theme_name)
+    palette = palette_from_spec(normalized)
+    register_theme(theme_name, lambda p=palette: p)
+    _invalidate_palette_cache()
+    return True
+
+
+def load_custom_themes(raw) -> Callable[[], None]:
+    """从 RC ``custom_themes`` 字典注册全部自定义主题；返回幂等撤销函数。"""
+    undos: list[Callable[[], None]] = []
+    if isinstance(raw, dict):
+        for name, spec in raw.items():
+            if not isinstance(name, str) or not name.strip():
+                continue
+            theme_name = name.strip()
+            if any(ch.isspace() for ch in theme_name) or not isinstance(spec, dict):
+                continue
+            normalized = normalize_palette_spec(spec)
+            if not normalized:
+                continue
+            palette = palette_from_spec(normalized)
+            try:
+                undos.append(register_theme(theme_name, lambda p=palette: p))
+            except Exception:
+                continue
+    if undos:
+        _invalidate_palette_cache()
+
+    def _undo() -> None:
+        for undo in reversed(undos):
+            try:
+                undo()
+            except Exception:
+                pass
+        if undos:
+            _invalidate_palette_cache()
+
+    return _undo
 
 
 #: 活动调色板 TTL 缓存（≤1Hz 刷新；读 config THEME 键）
@@ -631,6 +903,18 @@ __all__ = [
     "get_active_palette",
     "_invalidate_palette_cache",
     "_PALETTE_SLOTS",
+    "color_to_spec",
+    "format_color",
+    "parse_color_text",
+    "style_to_spec",
+    "style_from_spec",
+    "palette_to_spec",
+    "palette_from_spec",
+    "normalize_palette_spec",
+    "preview_theme",
+    "clear_theme_preview",
+    "save_custom_theme",
+    "load_custom_themes",
     "builtin_theme_names",
     "active_theme_factories",
     "register_builtin_theme",

@@ -120,7 +120,7 @@ _BUILTIN_SPECS: tuple = (
     ViewSpec("sandbox_records", "fullscreen", "src.tui.app.sandbox_records_view.SandboxRecordsView",
              description="变更记录流水（逐条变更 + 差异 + 回滚）"),
     ViewSpec("theme", "fullscreen", "src.tui.app.theme_view.ThemeView",
-             description="主题选择器（实时预览 + 应用）"),
+             description="主题选择器（实时预览 + 应用 + 新建/编辑配色）"),
     ViewSpec("skill", "fullscreen", "src.tui.app.skill_view.SkillView",
              description="技能浏览器（列表 / 详情 / 安装 / 更新 / 卸载）"),
     ViewSpec("mcp", "fullscreen", "src.tui.app.mcp_view.McpView",

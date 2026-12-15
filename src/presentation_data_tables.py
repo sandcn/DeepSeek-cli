@@ -319,7 +319,8 @@ CONFIG_ENTRY_DESC_MAP: dict[str, str] = {
     "REASONING_EFFORT": "全局默认思考级别（low/medium/high/max；/models 中可按模型覆盖）",
     "TEMPERATURE": "全局默认温度（0.0~2.0，越高越随机；/models 中可按模型覆盖）",
     "THINKING_ENABLED": "思考模式开关（默认开启；Ctrl+T 切换，关闭时 DeepSeek V4 请求注入 thinking.type=disabled；思考模式开启时 temperature 被官方忽略，故请求不携带温度）",
-    "THEME": "UI 配色主题（dark/light/high-contrast/nord/dracula/gruvbox/tokyo-night/catppuccin）",
+    "THEME": "UI 配色主题（dark/light/high-contrast/nord/dracula/gruvbox/tokyo-night/catppuccin；/theme 主题选择器按 e 可编辑配色）",
+    "CUSTOM_THEMES": "自定义主题配色（/theme 主题选择器编辑保存；主题名 → 槽位 → 样式规格）",
     # ── 数值配置 ──
     "MAX_CONTEXT_CHARS": "上下文最大字符数",
     "MAX_OUTPUT_CHARS": "单次输出最大字符数",

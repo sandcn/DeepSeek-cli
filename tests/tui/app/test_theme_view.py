@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from src.core.commands._config_cmd import (
     _cmd_theme,
     _open_theme_ui,
@@ -34,10 +36,10 @@ from src.tui.ink.reconciler import Reconciler
 
 
 class _Event:
-    def __init__(self, kind: str, char: str = "") -> None:
+    def __init__(self, kind: str, char: str = "", modifier: int = 0) -> None:
         self.kind = kind
         self.char = char
-        self.modifier = 0
+        self.modifier = modifier
         self.keycode = 0
         self.kitty_bits = -1
         self.event_type = ""
@@ -74,8 +76,8 @@ def _mount(model, width: int = 80):
     def redraw() -> None:
         reconciler.render(root, element, width, 24)
 
-    def press(kind: str, char: str = "") -> bool:
-        ok = routers[-1](_Event(kind, char))
+    def press(kind: str, char: str = "", modifier: int = 0) -> bool:
+        ok = routers[-1](_Event(kind, char, modifier))
         redraw()
         return ok
 
@@ -487,3 +489,405 @@ def test_open_theme_ui_without_themes_falls_back_to_text(monkeypatch) -> None:
     ctx = SimpleNamespace(ui_adapter=_Adapter())
     # 没有主题数据时不应打开空白全屏视图，交给 _cmd_theme 的文本列表兜底。
     assert _open_theme_ui(ctx) is False
+
+
+# ── 编辑主题功能（e 进入编辑 / 改色实时预览 / s 保存 / r·R 重置 / Esc 退出） ──
+
+
+def _patch_edit_io(monkeypatch):
+    """隔离编辑预览 / 清理 / 保存副作用，返回记录容器。"""
+    calls = {"preview": [], "clear": [], "save": []}
+
+    def fake_preview(name, spec):
+        calls["preview"].append((name, theme_view._copy_spec(spec)))
+        return True
+
+    def fake_clear(name):
+        calls["clear"].append(name)
+        return True
+
+    def fake_save(name, spec):
+        calls["save"].append((name, theme_view._copy_spec(spec)))
+        return True
+
+    monkeypatch.setattr(theme_view, "_preview_theme_spec", fake_preview)
+    monkeypatch.setattr(theme_view, "_clear_theme_preview", fake_clear)
+    monkeypatch.setattr(theme_view, "save_theme_spec", fake_save)
+    return calls
+
+
+def test_enter_edit_mode_and_render_slots(monkeypatch) -> None:
+    _patch_apply(monkeypatch)
+    calls = _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, snapshot = _mount(model)
+
+    assert press("char", "e") is True
+    tv = model.theme_view
+    assert tv.edit_mode is True
+    assert tv.edit_theme == "dark"
+    assert tv.edit_slot == 0
+    assert "accent" in tv.edit_spec
+    assert "accent_bold" in tv.edit_spec
+    assert tv.edit_original_spec == tv.edit_spec
+
+    text = snapshot()
+    assert "编辑主题：dark" in text
+    assert "accent" in text
+    assert "accent_bold" in text
+
+    # 槽位导航不改变主题列表选择，也不触发主题切换。
+    assert press("arrow_down") is True
+    assert tv.edit_slot == 1
+    assert tv.selected == 0
+    assert press("char", "G") is True
+    assert tv.edit_slot == len(tv.edit_spec) - 1
+    assert press("char", "g") is True
+    assert tv.edit_slot == 0
+    assert calls["preview"] == []
+
+
+def test_edit_slot_color_input_preview_and_save(monkeypatch) -> None:
+    _patch_apply(monkeypatch)
+    calls = _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+
+    press("char", "e")
+    press("arrow_down")  # accent_bold
+    press("enter")
+    tv = model.theme_view
+    assert tv.edit_input_mode is True
+    assert tv.edit_value == "45"
+
+    press("ctrl_key", "\x15")
+    for ch in "#ff8800":
+        press("char", ch)
+    press("enter")
+    assert tv.edit_input_mode is False
+    assert tv.edit_spec["accent_bold"]["fg"] == "#ff8800"
+    assert tv.edit_spec["accent_bold"]["bold"] is True
+    assert calls["preview"][-1][0] == "dark"
+    assert calls["preview"][-1][1]["accent_bold"]["fg"] == "#ff8800"
+    assert "已修改 accent_bold" in tv.status_message
+
+    press("char", "s")
+    assert calls["save"][-1][0] == "dark"
+    assert calls["save"][-1][1]["accent_bold"]["fg"] == "#ff8800"
+    assert tv.edit_original_spec["accent_bold"]["fg"] == "#ff8800"
+    assert "已保存主题：dark" in tv.status_message
+
+
+def test_color_input_ctrl_u_maps_to_kill_to_bol(monkeypatch) -> None:
+    """InputParser 把 Ctrl+U 解析为 delete+modifier=2；输入框须清空至行首。"""
+    _patch_apply(monkeypatch)
+    _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+
+    press("char", "e")
+    press("enter")
+    tv = model.theme_view
+    assert tv.edit_value == "45"
+    press("delete", modifier=2)
+    assert tv.edit_value == ""
+    assert tv.edit_cursor == 0
+    for ch in "128":
+        press("char", ch)
+    press("enter")
+    assert tv.edit_spec["accent"]["fg"] == 128
+
+
+def test_edit_color_input_rejects_invalid_value(monkeypatch) -> None:
+    _patch_apply(monkeypatch)
+    _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+
+    press("char", "e")
+    press("enter")
+    tv = model.theme_view
+    press("ctrl_key", "\x15")
+    for ch in "999":
+        press("char", ch)
+    press("enter")
+    assert tv.edit_input_mode is True
+    assert tv.edit_spec["accent"] == {"fg": 45}
+    assert "颜色无效" in tv.status_message
+
+    # Esc 取消输入（仍留编辑模式）
+    press("escape")
+    assert tv.edit_input_mode is False
+    assert tv.edit_mode is True
+    assert tv.done is False
+
+
+def test_edit_reset_slot_and_all(monkeypatch) -> None:
+    _patch_apply(monkeypatch)
+    calls = _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+
+    press("char", "e")
+    press("enter")
+    press("ctrl_key", "\x15")
+    press("char", "1")
+    press("char", "2")
+    press("char", "3")
+    press("enter")
+    tv = model.theme_view
+    assert tv.edit_spec["accent"]["fg"] == 123
+
+    press("char", "r")
+    assert tv.edit_spec["accent"] == tv.edit_original_spec["accent"]
+    assert calls["preview"][-1][1]["accent"] == tv.edit_original_spec["accent"]
+
+    # 改两处后 R 全部重置
+    press("enter")
+    press("ctrl_key", "\x15")
+    press("char", "2")
+    press("char", "0")
+    press("char", "0")
+    press("enter")
+    press("arrow_down")
+    press("enter")
+    press("ctrl_key", "\x15")
+    press("char", "1")
+    press("char", "0")
+    press("enter")
+    assert tv.edit_spec["accent_bold"]["fg"] == 10
+    press("char", "R")
+    assert tv.edit_spec == tv.edit_original_spec
+
+
+def test_edit_escape_exits_edit_without_closing_view(monkeypatch) -> None:
+    _patch_apply(monkeypatch)
+    calls = _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+
+    press("char", "e")
+    tv = model.theme_view
+    press("enter")
+    press("ctrl_key", "\x15")
+    press("char", "1")
+    press("char", "2")
+    press("char", "3")
+    press("enter")
+    assert tv.edit_spec["accent"]["fg"] == 123
+
+    press("escape")
+    assert tv.edit_mode is False
+    assert tv.done is False
+    assert tv.edit_theme == ""
+    assert tv.edit_spec == {}
+    assert calls["clear"]  # 清除编辑预览
+    assert "已退出编辑" in tv.status_message
+
+
+@pytest.fixture
+def _runtime_themes():
+    """记录测试中临时注册的草稿主题名，测试结束后从注册表清理。"""
+    created: list = []
+    yield created
+    from src.tui.core import _theme as theme_core
+
+    for name in created:
+        theme_core.unregister_theme(name)
+    theme_core._invalidate_palette_cache()
+
+
+@pytest.fixture
+def _no_custom_themes(monkeypatch):
+    monkeypatch.setattr(theme_view, "_custom_theme_names", lambda: ())
+
+
+def test_new_theme_create_edit_save_flow(
+    monkeypatch, _runtime_themes, _no_custom_themes,
+) -> None:
+    calls = _patch_apply(monkeypatch)
+    io = _patch_edit_io(monkeypatch)
+    from src.tui.core import _theme as theme_core
+
+    model = SimpleNamespace(theme_view=_state())
+    _, press, snapshot = _mount(model)
+    tv = model.theme_view
+
+    assert press("char", "a") is True
+    assert tv.new_name_mode is True
+    assert "输入新主题名" in snapshot()
+    for ch in "my-theme":
+        press("char", ch)
+    assert tv.new_name_value == "my-theme"
+    _runtime_themes.append("my-theme")
+    assert press("enter") is True
+    assert tv.new_name_mode is False
+    assert tv.edit_mode is True
+    assert tv.edit_is_new is True
+    assert tv.edit_theme == "my-theme"
+    assert tv.edit_spec == tv.edit_original_spec
+    assert tv.edit_spec["accent"]["fg"] == 45  # 模板 = 当前选中的 dark
+    assert tv.entries[-1]["name"] == "my-theme"
+    assert tv.entries[-1]["desc"] == "自定义主题（未保存）"
+    assert tv.selected == len(tv.entries) - 1
+    assert calls[-1] == "my-theme"
+    assert "my-theme" in theme_core.ThemeRegistry.names()
+    assert "新建主题：my-theme（未保存）" in snapshot()
+
+    # 改色 → 保存为新自定义主题
+    assert press("enter") is True
+    press("delete", modifier=2)
+    for ch in "200":
+        press("char", ch)
+    press("enter")
+    assert tv.edit_spec["accent"]["fg"] == 200
+    assert io["preview"][-1][0] == "my-theme"
+    assert press("char", "s") is True
+    assert io["save"][-1][0] == "my-theme"
+    assert io["save"][-1][1]["accent"]["fg"] == 200
+    assert tv.edit_is_new is False
+    assert tv.entries[-1]["desc"] == "my-theme（自定义）"
+    assert "已保存新主题" in tv.status_message
+    # 保存时先切回打开时主题落盘 custom_themes，保存后切回新主题预览
+    assert calls[-2:] == ["dark", "my-theme"]
+
+
+def test_new_theme_name_input_validation(
+    monkeypatch, _runtime_themes, _no_custom_themes,
+) -> None:
+    _patch_apply(monkeypatch)
+    _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+    tv = model.theme_view
+
+    press("char", "a")
+    press("enter")  # 空名
+    assert tv.new_name_mode is True
+    assert "不能为空" in tv.status_message
+
+    for ch in "a b":
+        press("char", ch)
+    press("enter")
+    assert "空白" in tv.status_message
+
+    press("delete", modifier=2)
+    for ch in "dark":
+        press("char", ch)
+    press("enter")
+    assert "已存在" in tv.status_message
+    assert tv.edit_mode is False
+
+    # Esc 取消输入
+    press("escape")
+    assert tv.new_name_mode is False
+    assert tv.new_name_value == ""
+    assert tv.done is False
+    assert "已取消新建主题" in tv.status_message
+
+    # 输入长度上限 32
+    press("char", "a")
+    for ch in "x" * 40:
+        press("char", ch)
+    assert len(tv.new_name_value) == 32
+    assert len(_runtime_themes) == 0
+
+
+def test_new_theme_escape_cancels_draft(
+    monkeypatch, _runtime_themes, _no_custom_themes,
+) -> None:
+    calls = _patch_apply(monkeypatch)
+    io = _patch_edit_io(monkeypatch)
+    from src.tui.core import _theme as theme_core
+
+    model = SimpleNamespace(theme_view=_state())
+    _, press, _ = _mount(model)
+    tv = model.theme_view
+    original_len = len(tv.entries)
+
+    press("char", "a")
+    for ch in "draft-x":
+        press("char", ch)
+    _runtime_themes.append("draft-x")
+    press("enter")
+    assert tv.edit_mode is True and tv.edit_is_new is True
+    assert "draft-x" in theme_core.ThemeRegistry.names()
+
+    press("escape")
+    assert tv.edit_mode is False
+    assert tv.edit_is_new is False
+    assert len(tv.entries) == original_len
+    assert all(e.get("name") != "draft-x" for e in tv.entries)
+    assert tv.selected == 0
+    assert tv.done is False
+    assert calls[-1] == "dark"
+    assert "已取消新主题：draft-x" in tv.status_message
+    assert io["clear"]
+    assert "draft-x" not in theme_core.ThemeRegistry.names()
+
+
+def test_new_theme_clears_search_filter_so_entry_visible(
+    monkeypatch, _runtime_themes, _no_custom_themes,
+) -> None:
+    _patch_apply(monkeypatch)
+    _patch_edit_io(monkeypatch)
+    model = SimpleNamespace(theme_view=_state())
+    _, press, snapshot = _mount(model)
+    tv = model.theme_view
+
+    for ch in "/dark":
+        press("char", ch)
+    press("enter")
+    press("char", "f")
+    assert tv.search_filter is True
+
+    press("char", "a")
+    for ch in "fresh-theme":
+        press("char", ch)
+    _runtime_themes.append("fresh-theme")
+    press("enter")
+    assert tv.search_filter is False
+    assert tv.search_matches == []
+    assert tv.selected == len(tv.entries) - 1
+    assert "fresh-theme" in snapshot()
+
+
+def test_validate_new_theme_name_rules(monkeypatch) -> None:
+    monkeypatch.setattr(theme_view, "_custom_theme_names", lambda: ())
+
+    name, err = theme_view._validate_new_theme_name("", [])
+    assert name == "" and "不能为空" in err
+
+    name, err = theme_view._validate_new_theme_name("  ok-name  ", [])
+    assert name == "ok-name" and err == ""
+
+    name, err = theme_view._validate_new_theme_name("x" * 40, [])
+    assert name == "" and "过长" in err
+
+    name, err = theme_view._validate_new_theme_name("a\tb", [])
+    assert name == "" and "空白" in err
+
+    name, err = theme_view._validate_new_theme_name("dark", [])
+    assert name == "" and "已存在" in err
+
+    name, err = theme_view._validate_new_theme_name("pending", [{"name": "pending"}])
+    assert name == "" and "已存在" in err
+
+
+def test_discard_theme_edit_clears_preview_and_fields(monkeypatch) -> None:
+    cleared = []
+    monkeypatch.setattr(theme_view, "_clear_theme_preview", lambda name: cleared.append(name))
+    state = _state(edit_mode=True, edit_theme="dark", edit_slot=3, edit_scroll=2,
+                   edit_spec={"accent": {"fg": 1}}, edit_original_spec={"accent": {"fg": 45}},
+                   edit_input_mode=True, edit_value="12", edit_cursor=2)
+    theme_view.discard_theme_edit(state)
+    assert cleared == ["dark"]
+    assert state.edit_mode is False
+    assert state.edit_theme == ""
+    assert state.edit_slot == 0
+    assert state.edit_scroll == 0
+    assert state.edit_spec == {}
+    assert state.edit_original_spec == {}
+    assert state.edit_input_mode is False
+    assert state.edit_value == ""
+    assert state.edit_cursor == 0

@@ -73,6 +73,16 @@ class AppService(Service):
             self._output_consumer = OutputConsumer(chat_ui_managed=True)
         self._start_observability()
         self._output_consumer.start()
+        # 全部插件就绪后重载自定义主题（/theme 编辑保存）——确保同名自定义
+        # 配色覆盖插件在启动期注册的扩展主题。
+        if self.ctx.has("themes"):
+            themes = self.ctx.service("themes")
+            reload_fn = getattr(themes, "reload_custom_themes", None)
+            if callable(reload_fn):
+                try:
+                    reload_fn()
+                except Exception:
+                    _logger.debug("重载自定义主题失败", exc_info=True)
         self._bootstrapped = True
 
     def _start_observability(self) -> None:

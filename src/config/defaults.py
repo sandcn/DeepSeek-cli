@@ -218,6 +218,10 @@ DEFAULTS = {
     # 空列表 → 不连接任何外部 server（零开销）；应用启动时 setup_mcp() 读取。
     "mcp_servers": [],
     "theme": "dark",
+    # 自定义 / 编辑后的主题配色（/theme 主题选择器编辑功能持久化）：
+    # {主题名: {槽位名: {"fg"|"bg": 色号(0-255 或 "#rrggbb"), "bold": true, ...}}}
+    # 启动时由 themes 服务加载并注册进 ThemeRegistry（同名主题覆盖内置主题）。
+    "custom_themes": {},
     # TUI 拖放文件路径规范化（用户需求 2026-10-07：输入框支持拖动文件输入
     # 文件路径）。True（默认）= 拖动文件到输入框时把终端注入的路径文本
     # 规范化（去引号/还原反斜杠转义/file URI 解析/Windows→POSIX，多文件每行
@@ -371,6 +375,12 @@ CONFIG_KEYS = {
         "rc_path": ("theme",),
         "type": str,
         "default": "dark",
+        "cacheable": True,
+    },
+    "CUSTOM_THEMES": {
+        "rc_path": ("custom_themes",),
+        "type": dict,
+        "default": {},
         "cacheable": True,
     },
     # ---- 数值配置 ----

@@ -147,10 +147,20 @@ def _open_theme_ui(ctx) -> bool:
                 state.selected = i
                 break
 
+    def _on_timeout(state) -> bool:
+        # 编辑模式可能留有内存预览：超时关闭须先清除，避免污染后续主题解析。
+        try:
+            from ...tui.app.theme_view import discard_theme_edit
+
+            discard_theme_edit(state)
+        except Exception:
+            _logger.debug("theme 超时清理编辑态失败", exc_info=True)
+        return _restore_original_theme(adapter, state)
+
     return open_fullscreen_view(
         ctx, view_id="theme", state_attr="theme_view",
         state_cls=get_theme_view_state_cls(), setup=setup,
-        on_timeout=lambda state: _restore_original_theme(adapter, state),
+        on_timeout=_on_timeout,
         close_hint="主题选择器已关闭", timeout_hint="主题选择器超时关闭",
     )
 

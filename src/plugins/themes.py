@@ -39,6 +39,32 @@ class ThemesService(Service):
         if disabled:
             undo_disabled = disable_builtin_themes(disabled)
             ctx.effect(lambda: undo_disabled)
+        # 用户自定义主题（/theme 主题选择器编辑保存）——启动加载 + 卸载撤销。
+        self._custom_undo = None
+        ctx.effect(lambda: self._undo_custom_themes)
+        self.reload_custom_themes()
+
+    def _undo_custom_themes(self) -> None:
+        if self._custom_undo is not None:
+            try:
+                self._custom_undo()
+            except Exception:
+                import logging
+                logging.getLogger(__name__).debug("撤销自定义主题失败", exc_info=True)
+            self._custom_undo = None
+
+    def reload_custom_themes(self) -> None:
+        """从 RC ``custom_themes`` 重新加载自定义主题（启动/运行时同步）。"""
+        self._undo_custom_themes()
+        try:
+            from ..tui.core._theme import load_custom_themes
+
+            cfg = self.ctx.service("config") if self.ctx.has("config") else None
+            raw = cfg.get("custom_themes", {}) if cfg is not None else {}
+            self._custom_undo = load_custom_themes(raw if isinstance(raw, dict) else {})
+        except Exception:
+            import logging
+            logging.getLogger(__name__).debug("加载自定义主题失败", exc_info=True)
 
     # ── 自省 ─────────────────────────────────────────────
 

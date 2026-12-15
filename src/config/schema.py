@@ -307,6 +307,29 @@ def _validate_rc(rc):
     # /loop 续跑提词配置：同一收敛规则（缺字段回退默认、数值夹到合法区间）。
     rc["loop_prompt"] = _clean_loop_prompt(rc.get("loop_prompt"))
 
+    # 自定义主题配色（/theme 主题选择器编辑功能持久化）：仅保留结构合法的
+    # 条目（主题名 → 槽位 → 样式 dict）；颜色取值合法性由主题层解析时兜底，
+    # 配置加载永不失败。
+    if "custom_themes" in rc:
+        raw_themes = rc["custom_themes"]
+        if not isinstance(raw_themes, dict):
+            rc["custom_themes"] = {}
+        else:
+            cleaned_themes = {}
+            for name, spec in raw_themes.items():
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                if not isinstance(spec, dict):
+                    continue
+                cleaned_slots = {
+                    slot: dict(style_spec)
+                    for slot, style_spec in spec.items()
+                    if isinstance(slot, str) and isinstance(style_spec, dict)
+                }
+                if cleaned_slots:
+                    cleaned_themes[name.strip()] = cleaned_slots
+            rc["custom_themes"] = cleaned_themes
+
     if rc.get("max_retries", 1) < 0:
         rc["max_retries"] = DEFAULTS["max_retries"]
     # 空响应自动重发上限：0 = 无限、正数 = 有界；负值无意义，回退默认（0）
