@@ -22,6 +22,7 @@ from .base import Func, print_to_terminal
 from . import _conpty
 from ._bash_support import (
     _has_dangerous_command,
+    _has_full_command_danger,
     is_shell_like_exe,
     _INTERRUPT_CHECK_INTERVAL,
     _READ_CHUNK_SIZE,
@@ -324,7 +325,8 @@ def _command_exe_hint(command: str) -> str | None:
 #: 只做文本输出 / 查询的命令：其参数不参与危险判定（``echo sudo`` 应放行）。
 _TEXT_ONLY_PROGRAMS = frozenset({
     "echo", "printf", "grep", "egrep", "fgrep", "rg", "true", "false",
-    "test", "[", ":", "which", "type",
+    "test", "[", ":", "which", "type", "man", "info", "help", "apropos",
+    "whatis",
 })
 
 #: 能接收「脚本文本」参数的解释器：危险命令可能藏在脚本文本里，需递归扫描。
@@ -340,10 +342,112 @@ _INTERPRETER_PROGRAMS = frozenset({
 _SCRIPT_FLAGS = frozenset({"-c", "/c", "/k", "-command", "-e"})
 
 #: 提权命令：只要出现在执行链上就拒绝（不论其参数是什么）
-_PRIVILEGE_PROGRAMS = frozenset({"sudo", "su", "doas", "pkexec"})
+_PRIVILEGE_PROGRAMS = frozenset({
+    "sudo", "sudoedit", "su", "doas", "pkexec", "runas", "gsudo",
+})
+
+#: 帮助 / 版本类选项：带这些参数时只是查看信息，不按破坏性程序拦截。
+#: 注意不能把 ``-h`` 放进这里：``shutdown -h`` 是「关机」，不是帮助。
+_HELP_FLAGS = frozenset({
+    "--help", "-help", "/?", "-?", "--version", "-V",
+})
+
+#: 程序位本身就是破坏性操作的命令（无参数豁免时出现即拦截）。
+_DESTRUCTIVE_PROGRAMS: dict[str, str] = {
+    "mke2fs": "格式化文件系统",
+    "mkswap": "创建交换分区（mkswap）",
+    "shred": "安全擦除文件（shred）",
+    "blkdiscard": "丢弃块设备数据（blkdiscard）",
+    "diskpart": "磁盘分区管理（diskpart）",
+    "bcdedit": "修改引导配置（bcdedit）",
+    "bootrec": "修改引导记录（bootrec）",
+    "shutdown": "关机/重启系统",
+    "reboot": "关机/重启系统",
+    "poweroff": "关机/重启系统",
+    "halt": "关机/重启系统",
+    "killall5": "终止所有进程（killall5）",
+    "stop-computer": "关机/重启系统（PowerShell）",
+    "restart-computer": "关机/重启系统（PowerShell）",
+    "format-volume": "格式化磁盘卷（Format-Volume）",
+    "iex": "动态执行表达式（Invoke-Expression）",
+    "invoke-expression": "动态执行表达式（Invoke-Expression）",
+}
+
+#: 磁盘分区 / 文件系统工具：带只读查看选项（``-l`` / ``--list`` / ``-n``）时放行。
+_DISK_TOOLS = frozenset({
+    "fdisk", "sfdisk", "cfdisk", "parted", "gdisk", "sgdisk", "wipefs",
+})
 
 #: 命令替换语法（``$(...)`` / 反引号）：纯文本命令的参数里也可能藏命令
 _COMMAND_SUBST_RE = re.compile(r"\$\((.*?)\)|`([^`]*)`", re.S)
+
+
+def _has_flag(tokens: list[str], flags) -> bool:
+    """参数列表里是否出现给定选项（大小写不敏感）。"""
+    wanted = {str(flag).lower() for flag in flags}
+    return any(token in wanted for token in tokens)
+
+
+def _destructive_program_danger(stem: str, args: list[str]) -> str | None:
+    """按「程序位 + 参数」判定破坏性程序，返回描述或 None。
+
+    与整段正则兜底的区别：只看命令的程序位与自身参数，``man fdisk`` /
+    ``git commit -m "shutdown"`` 这类参数文本不会被误判；同时做参数感知的
+    只读豁免（``fdisk -l`` / ``parted --list`` / ``wipefs -n`` /
+    ``Remove-Item`` 未带 ``-Recurse`` / ``crontab`` 未带 ``-r``）。
+
+    Args:
+        stem: 程序名（小写 basename，已去 ``.exe``）。
+        args: 该程序位之后的原始参数 token。
+
+    Returns:
+        命中的危险描述；未命中为 ``None``。
+    """
+    if not stem:
+        return None
+    tokens = [_hint_token(raw).lower() for raw in args if _hint_token(raw)]
+    if _has_flag(tokens, _HELP_FLAGS):
+        return None
+    if stem == "mkfs" or stem.startswith("mkfs."):
+        return "格式化文件系统"
+    if stem in _DISK_TOOLS:
+        if _has_flag(tokens, {"-l", "--list", "-n", "--no-act"}):
+            return None
+        return "磁盘分区/格式化操作"
+    if stem == "dd":
+        if any(token.startswith("of=/dev/") for token in tokens):
+            return "磁盘直接写入（dd of=/dev/）"
+        return None
+    if stem == "format":
+        if any(
+            re.match(r"^[a-z]:", token)
+            or token.startswith(("/fs:", "/q", "/y", "/v:"))
+            for token in tokens
+        ):
+            return "格式化磁盘（format）"
+        return None
+    if stem == "systemctl":
+        if any(token in {
+            "poweroff", "reboot", "halt", "kexec", "rescue", "emergency",
+        } for token in tokens):
+            return "systemctl 关机/重启"
+        return None
+    if stem == "init":
+        if any(token in {"0", "6"} for token in tokens):
+            return "切换运行级别（init 0/6）"
+        return None
+    if stem == "crontab":
+        if any(
+            token == "-r" or (token.startswith("-") and "r" in token[1:])
+            for token in tokens
+        ):
+            return "清空定时任务（crontab -r）"
+        return None
+    if stem == "remove-item":
+        if _has_flag(tokens, {"-recurse", "-r", "-rf"}):
+            return "递归删除目录树（Remove-Item -Recurse）"
+        return None
+    return _DESTRUCTIVE_PROGRAMS.get(stem)
 
 
 def _command_substitutions(text: str) -> list[str]:
@@ -394,32 +498,43 @@ def _program_candidates(tokens: list[str]) -> list[tuple[str, int]]:
 
 
 def _scan_dangerous_command(command: str, depth: int = 0) -> str | None:
-    """按「命令位」判定危险命令，返回描述或 ``None``。
+    """按「命令位 + 参数」判定危险命令，返回描述或 ``None``。
 
-    ``_bash_support._has_dangerous_command`` 是整串正则兜底；本函数在其之上
-    区分「程序」与「参数」，避免 ``echo sudo`` 这类误报：
+    ``_bash_support._has_dangerous_command`` 是整段正则兜底；本函数在其之上
+    区分「程序」与「参数」，避免 ``echo sudo`` / ``man fdisk`` 这类误报：
 
-      - 执行链上的提权命令（``sudo`` / ``su`` / ``doas`` / ``pkexec``）直接拒绝；
-      - 最终程序是纯文本命令（``echo`` / ``printf`` / ``grep`` …）：参数不参与
-        匹配，只递归扫描 ``$(...)`` / 反引号里的命令替换；
+      - 整串级别的危险模式（Fork 炸弹、``curl ... | sh`` / PowerShell IEX）：
+        在切分简单命令之前先检查（``|`` / ``;`` / ``&`` 会被切分）；
+      - 执行链上的提权命令（``sudo`` / ``su`` / ``doas`` / ``pkexec`` /
+        ``runas`` / ``gsudo`` 等）直接拦截；
+      - 执行链上的破坏性程序（``mkfs`` / ``fdisk`` / ``parted`` / ``shred`` /
+        ``shutdown`` / ``reboot`` / ``systemctl poweroff`` / ``dd of=/dev/...``
+        / ``Remove-Item -Recurse`` 等）按程序位与参数判定，只读查看选项
+        （``-l`` / ``--list`` / ``-n``）与帮助/版本选项放行；
+      - 最终程序是纯文本命令（``echo`` / ``printf`` / ``grep`` / ``man`` …）：
+        参数不参与匹配，只递归扫描 ``$(...)`` / 反引号里的命令替换；
       - 最终程序是解释器（``bash -c`` / ``cmd /c`` / ``powershell -Command`` /
         ``python -c`` …）：递归扫描被执行的脚本文本；
       - 其余程序位对整段文本做正则兜底（``rm -rf /`` / ``find . -exec rm -rf /``
-        / ``chmod -R 777 .``）。
+        / ``chmod -R 777 .`` / ``git reset --hard`` 等）。
 
     Args:
         command: 用户命令（可含 ``&&`` / ``;`` / ``|`` 多段）。
         depth: 递归深度（解释器包装 / 命令替换），上限 3 层。
 
     Returns:
-        命中的危险描述（与 ``_DANGEROUS_PATTERNS`` 文案一致）；未命中为 None。
+        命中的危险描述（与 ``_DANGEROUS_PATTERNS`` / 破坏性程序表文案一致）；
+        未命中为 None。
     """
     text = str(command or "")
     if not text.strip():
         return None
     if depth > 2:
         # 嵌套过深（``bash -c "bash -c '...'"``）：退回整串兜底
-        return _has_dangerous_command(text)
+        return _has_full_command_danger(text) or _has_dangerous_command(text)
+    full_danger = _has_full_command_danger(text)
+    if full_danger:
+        return full_danger
     for segment in _split_segments(text):
         try:
             tokens = shlex.split(segment, comments=False, posix=True)
@@ -431,12 +546,19 @@ def _scan_dangerous_command(command: str, depth: int = 0) -> str | None:
             if danger:
                 return danger
             continue
-        # 1) 执行链上的提权命令：无论参数是什么都拒绝
+        # 1) 执行链上的提权命令：无论参数是什么都拦截
         for program, _index in candidates:
             if _hint_stem(program) in _PRIVILEGE_PROGRAMS:
                 danger = _has_dangerous_command(_hint_stem(program))
                 if danger:
                     return danger
+        # 1b) 执行链上的破坏性程序（参数感知；只读 / 帮助选项放行）
+        for program, program_index in candidates:
+            danger = _destructive_program_danger(
+                _hint_stem(program), tokens[program_index + 1:],
+            )
+            if danger:
+                return danger
         program, index = candidates[-1]
         stem = _hint_stem(program)
         # 2) 纯文本命令：参数只是数据，只扫命令替换
@@ -1447,6 +1569,9 @@ class BashFunc(Func):
     # 前台命令超过该秒数未完成 → 自动转后台执行（不终止进程），
     # 返回 {"task_id": ...} JSON，可用 bash_opt 工具继续管理。
     _AUTO_BG_TIMEOUT: int = 60
+    #: 危险命令确认弹窗的选项标签（复用 user_select 弹窗交互）。
+    _DANGER_CONFIRM_LABEL = "确认执行"
+    _DANGER_CANCEL_LABEL = "取消执行"
 
     @classmethod
     def to_tool_schema(cls):
@@ -1459,7 +1584,8 @@ class BashFunc(Func):
                     "命令在当前工作目录运行。仅用于内部工具覆盖不了的场景："
                     "编译构建、跑测试、装依赖、git、进程/系统信息查询；"
                     "禁止用 bash 读写或搜索文件（改用 read/write/edit/cp/mv/rm/grep/glob/ls），"
-                    "危险命令（rm -rf / sudo / mkfs / dd 等）会被拒绝执行。"
+                    "危险命令（rm -rf / sudo / mkfs / dd 等）会弹窗让用户确认是否执行，"
+                    "取消/超时默认拒绝。"
                     "命令在伪终端中执行，stdout/stderr 合并到 stdout（stderr 通常为空）；"
                     "returncode 为命令退出码（信号终止为 128+信号号，-1 表示未真正执行）。"
                     "stdout 最多保留 1000 行（超出保留尾部并标注截断）；"
@@ -1568,6 +1694,10 @@ class BashFunc(Func):
         #: （终端驱动的本地回显 / 程序自身回显都会把输入重复输出）。
         #: 用可变 dict 是为了「前台转后台」后仍与任务记录里的队列共享同一对象。
         self._echo_filter: dict = {"lines": []}
+        #: 危险命令确认结论缓存（None=未判定；True=用户已确认执行；
+        #: False=已拒绝）。同一实例的 ``display``/``execute`` 与后台入口
+        #: 共用一次确认，避免重复弹窗。
+        self._danger_decision: "bool | None" = None
         # 无 cwd 参数：命令始终在当前工作目录执行。
         # 无 pty 参数：所有命令统一在伪终端（PTY）中执行。
         # 无 timeout 参数：前台执行超过 _AUTO_BG_TIMEOUT 秒自动转后台
@@ -2678,11 +2808,12 @@ class BashFunc(Func):
         需要当前 BashFunc 实例关联了 Agent（registry.dispatch 会自动 set_agent）。
         返回 JSON 字符串（task_id/status），供大模型识别后台任务。
         """
-        # ★ 危险命令检查：execute() / display() 已在上层检查，这里是后台入口
-        #   的双保险；用按「命令位」判定的扫描（``echo sudo`` 不误报）。
-        danger = _scan_dangerous_command(self.command)
-        if danger:
-            return self._error_result(f"(拒绝执行危险命令: {danger})")
+        # ★ 危险命令确认：execute() / display() 已在上层走过同一道闸门；
+        #   这里是后台入口的双保险。同一实例的确认结论已缓存
+        #   （self._danger_decision），不会重复弹窗。
+        blocked = await self._reject_dangerous()
+        if blocked is not None:
+            return blocked
 
         agent = getattr(self, 'agent', None)
         if agent is None or not hasattr(agent, '_register_background_task'):
@@ -2968,25 +3099,103 @@ class BashFunc(Func):
     # execute() → 无 UI 副作用，只返回结果
     # display() → 负责 UI 展示（实时输出到终端）
 
+    async def _confirm_dangerous(self, danger: str) -> bool:
+        """危险命令确认弹窗：复用 user_select 弹窗让用户选择是否执行。
+
+        选项为 ``取消执行``（默认项，放首位）与 ``确认执行``。只有用户在弹窗中
+        明确提交 ``确认执行``（``action == "confirmed"`` 且 selected 含该标签）
+        才放行；以下情况一律按拒绝处理（安全侧默认）：
+          - 非交互环境（无活跃 ChatUI / stdin 不可交互）；
+          - 空闲超时（返回 default_options=取消执行）；
+          - 用户 Esc 取消 / 选择取消执行；
+          - 用户自定义输入了非 ``确认执行`` 的文本；
+          - 弹窗构造或执行异常（fail-safe）。
+
+        Args:
+            danger: :func:`_scan_dangerous_command` 返回的危险描述。
+
+        Returns:
+            True — 用户明确确认执行；False — 拒绝执行。
+        """
+        command = str(self.command or "")
+        if len(command) > 500:
+            command = command[:500] + "..."
+        title = f"检测到危险命令（{danger}），是否仍要执行？"
+        options = [
+            {
+                "label": self._DANGER_CANCEL_LABEL,
+                "description": "不执行该命令，返回拒绝结果（推荐）",
+            },
+            {
+                "label": self._DANGER_CONFIRM_LABEL,
+                "description": (
+                    f"危险原因: {danger}\n"
+                    f"命令: {command}\n"
+                    "确认后将立即执行该命令"
+                ),
+            },
+        ]
+        try:
+            from .user_select import UserSelectFunc
+
+            selector = UserSelectFunc(
+                title=title,
+                header="危险命令",
+                options=options,
+                default_options=[self._DANGER_CANCEL_LABEL],
+            )
+            result = json.loads(await selector.execute())
+        except Exception:
+            logger.warning(
+                "危险命令确认弹窗异常，按拒绝处理: %s",
+                _redact_command(self.command), exc_info=True,
+            )
+            return False
+        if not isinstance(result, dict):
+            return False
+        action = str(result.get("action", "") or "")
+        selected = [str(item) for item in (result.get("selected") or [])]
+        return (
+            action == "confirmed"
+            and self._DANGER_CONFIRM_LABEL in selected
+        )
+
     async def _reject_dangerous(self) -> str | None:
-        """危险命令运行时防护（``execute`` / ``display`` 共用唯一入口）。
+        """危险命令运行时防护（``execute`` / ``display`` / 后台入口共用）。
 
         ★ 2026-10-24（review 修复）：检查原先只在 ``execute()`` 与后台入口，
         而主 Agent 的 bash 走 ``display()``（``_tool_callbacks._run_with_capture``
         → ``func.display()``）——生产主路径完全没有防护。现在两个入口共用本
         方法，任何路径都先过一遍。
 
-        判定用 :func:`_scan_dangerous_command`（按命令位），``echo sudo`` 这类
-        参数不会被误判。
+        判定用 :func:`_scan_dangerous_command`（按命令位 + 参数），
+        ``echo sudo`` / ``man fdisk`` 这类参数不会被误判。命中时不再直接
+        拒绝，而是经 :meth:`_confirm_dangerous` 弹出与 user_select 相同的
+        选择窗口让用户决定是否执行（默认项「取消执行」，非交互 / 超时 /
+        取消一律拒绝）。确认结论按实例缓存（``_danger_decision``），避免
+        ``display()`` → ``_execute_background()`` 重复弹窗。
 
         Returns:
-            None 表示放行；否则为已上屏红色警告的工具级错误 JSON。
+            None 表示放行（非危险命令，或用户明确确认执行）；
+            否则为已上屏红色警告的工具级错误 JSON。
         """
         danger = _scan_dangerous_command(self.command)
         if not danger:
             return None
+        if self._danger_decision is not None:
+            if self._danger_decision:
+                return None
+            return self._error_result(f"(拒绝执行危险命令: {danger})")
         await print_to_terminal(
             f"{RED}$ {self.command}{RESET}\n"
+            f"{RED}(检测到危险命令: {danger}，等待用户确认){RESET}\n")
+        allowed = await self._confirm_dangerous(danger)
+        self._danger_decision = bool(allowed)
+        if allowed:
+            await print_to_terminal(
+                f"{RED}(用户已确认执行危险命令: {danger}){RESET}\n")
+            return None
+        await print_to_terminal(
             f"{RED}(拒绝执行危险命令: {danger}){RESET}\n")
         return self._error_result(f"(拒绝执行危险命令: {danger})")
 
@@ -3000,7 +3209,7 @@ class BashFunc(Func):
         执行异常 / 中断取消 / 平台不支持 PTY）时 stdout 为空、stderr 放
         错误说明、returncode 为 -1。
 
-        有 UI 副作用（危险命令时终端输出红色警告）。
+        有 UI 副作用（危险命令时终端输出红色警告并弹出选择窗口由用户确认）。
         使用 asyncio 子进程 / ConPTY 避免阻塞事件循环。
         """
         # ★ P0 安全防护：运行时检查危险命令（schema 侧 + 运行时侧双保险）
@@ -3033,7 +3242,8 @@ class BashFunc(Func):
 
     async def display(self):
         """异步执行命令并实时输出到终端"""
-        # ★ 与 execute() 同一道危险命令防护（主 Agent 的唯一生产路径）
+        # ★ 与 execute() 同一道危险命令防护（主 Agent 的唯一生产路径）：
+        #   命中危险命令时弹出选择窗口，用户明确确认后才继续执行。
         blocked = await self._reject_dangerous()
         if blocked is not None:
             return blocked

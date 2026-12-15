@@ -31,29 +31,96 @@ logger = logging.getLogger(__name__)
 _DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r'\brm\s+(-rf|--recursive)\s+/\*', '递归删除根目录（通配符 /*）'),
     (r'\brm\s+(-rf|--recursive)\s+/', '递归删除根目录 /'),
-    (r'\bmkfs\.', '格式化文件系统'),
+    # ── 递归删除的变体（参数重排 / 家目录 / 通配符 / 当前目录） ──
+    (r'\brm\s+[^|;&\n]*\s/\*(?:\s|$)', '递归删除根目录（通配符 /*）'),
+    (r'\brm\s+[^|;&\n]*\s/(?:\s|$)', '递归删除根目录 /'),
+    (r'\brm\s+[^|;&\n]*--no-preserve-root\b', '递归删除根目录（--no-preserve-root）'),
+    (r'\brm\s+[^|;&\n]*(?:~|\$HOME|\$\{HOME\})', '删除家目录'),
+    (r'\brm\s+[^|;&\n]*\s\*(?:\s|$)', '删除通配符 *'),
+    (r'\brm\s+[^|;&\n]*\s(?:\.|\.\.)(?:\s|$)', '删除当前/上级目录'),
+    # ── Windows 递归删除 / 目录树删除 ──
+    (r'(?i)\b(?:rd|rmdir)\s+(?:/[a-z]\s+)*[a-z]:(?:\\|\s|$|\*)', '递归删除磁盘根目录（rd/rmdir）'),
+    (r'(?i)\bdel\s+(?:/[a-z]\s+)*[a-z]:(?:\\|\s|$|\*)', '删除磁盘根目录文件（del）'),
+    (r'(?i)\bremove-item\s+[^|;&\n]*-recurse\b[^|;&\n]*(?:[a-z]:\\|\\|/|(?:^|\s)\.\.?(?:\s|$))', '递归删除目录树（Remove-Item -Recurse）'),
+    # ── 文件系统 / 磁盘破坏 ──
+    (r'\bmkfs(?:\.\w+)?\b', '格式化文件系统'),
+    (r'\bmke2fs\b', '格式化文件系统'),
     (r'\bdd\s+if=', '磁盘直接写入（dd）'),
+    (r'\bdd\s+[^|;&\n]*of=/dev/', '磁盘直接写入（dd of=/dev）'),
+    (r'(?i)\bformat\s+[a-z]:', '格式化磁盘（format）'),
+    # ── 权限提升 ──
     (r'\bsudo\b', 'sudo 提权'),
+    (r'\bsudoedit\b', 'sudoedit 提权'),
     (r'\bsu\b', 'su 提权'),
     (r'\bdoas\b', 'doas 提权'),
     (r'\bpkexec\b', 'pkexec 提权'),
+    (r'(?i)\brunas\b', 'runas 提权'),
+    (r'\bgsudo\b', 'gsudo 提权'),
+    # ── 权限 / 所有权 ──
     (r'\bchown\b', '修改文件所有者'),
     (r'\bchmod\s+.*777\b', 'chmod 777 权限开放'),
+    # ── 进程 / 定时任务 / 防火墙 ──
+    (r'\bkill\s+(?:-[^\s]+\s+)*-1(?:\s|$)', '终止所有进程（kill -1）'),
+    (r'(?i)\btaskkill\s+[^|;&\n]*/im\s+\*', '终止所有进程（taskkill /im *）'),
+    (r'\bcrontab\s+(?:-[^\s]*r[^\s]*\b|-r\b)', '清空定时任务（crontab -r）'),
+    (r'(?i)\b(?:iptables|ip6tables)\s+(?:-[FX]\b|--flush\b)', '清空防火墙规则'),
+    (r'(?i)\bufw\s+disable\b', '关闭防火墙（ufw disable）'),
+    # ── Git 破坏性操作 ──
+    (r'\bgit\s+reset\s+--hard\b', '丢弃工作区改动（git reset --hard）'),
+    (r'\bgit\s+clean\s+(?:-[a-z]*f[a-z]*\b|--force\b)', '删除未跟踪文件（git clean -f）'),
+    (r'\bgit\s+push\b[^|;&\n]*(?:\s--force(?:-with-lease)?\b|\s-f\b)', '强制推送（git push --force）'),
 ]
 """危险命令模式列表：每个条目为 (正则, 描述)。匹配时拒绝执行。"""
+
+
+# 跨简单命令分隔符的危险模式（``|`` / ``;`` / ``&`` 会先被
+# :func:`_scan_dangerous_command` 切开，必须在整串文本上先检查一次）。
+_FULL_COMMAND_DANGEROUS_PATTERNS: list[tuple[str, str]] = [
+    (r':\s*\(\s*\)\s*\{[^}]*\|[^}]*&[^}]*\}', 'Fork 炸弹'),
+    (r'(?i)\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|python[0-9.]*|node|perl|ruby|php)\b',
+     '下载并直接执行脚本（curl/wget | shell）'),
+    (r'\b(?:sh|bash|zsh|dash|ksh|fish)\s+<\(\s*(?:curl|wget)\b',
+     '下载并直接执行脚本（进程替换）'),
+    (r'(?i)\b(?:irm|iwr|invoke-webrequest|invoke-restmethod)\b[^|;\n]*\|\s*(?:iex|invoke-expression)\b',
+     '下载并直接执行脚本（PowerShell IEX）'),
+    (r'>>?\s*/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|nvme\d|mmcblk\d|disk\d|loop\d|md\d|dm-\d)',
+     '直接写入磁盘设备'),
+    (r'>>?\s*/(?:etc/(?:passwd|shadow|sudoers|fstab|hosts|groups|gshadow|ssh/sshd_config)|boot/(?:grub|efi))',
+     '覆盖系统关键配置文件'),
+]
+"""整串命令级别的危险模式（跨 ``|`` / ``;`` / ``&`` 的管道、Fork 炸弹）。"""
 
 
 def _has_dangerous_command(command: str) -> str | None:
     """检查命令是否包含危险模式，返回描述或 None。
 
     覆盖的危险模式：
-      - rm -rf / 及其通配符变体 rm -rf /*
-      - 文件系统破坏：mkfs、dd
-      - 权限提升：sudo、su、doas、pkexec
-      - 权限开放：chmod 777、chown
+      - rm 删除根目录 / 通配符 / 家目录 / 当前目录（含参数重排与 --no-preserve-root）
+      - Windows 递归删除磁盘根目录（rd / rmdir / del / Remove-Item -Recurse）
+      - 文件系统破坏：mkfs / mke2fs / dd / 写入磁盘设备 / shred / format
+      - 权限提升：sudo / sudoedit / su / doas / pkexec / runas / gsudo
+      - 权限 / 所有权开放：chmod 777、chown
+      - kill -1 / taskkill /im *、crontab -r、清空防火墙规则
+      - Git 破坏性操作：reset --hard、clean -f、push --force
     """
     for pattern, desc in _DANGEROUS_PATTERNS:
         if _re.search(pattern, command):
+            return desc
+    return None
+
+
+def _has_full_command_danger(command: str) -> str | None:
+    """检查跨分隔符的危险模式（Fork 炸弹 / 下载管道执行），未命中返回 None。
+
+    与 :func:`_has_dangerous_command` 的区别：``|`` / ``;`` / ``&`` 既是
+    shell 命令分隔符也是危险模式的组成部分（``curl ... | sh``、``:(){ :|:& };:``），
+    按简单命令切开后再匹配会漏报，因此必须在切分前对整串文本检查。
+    """
+    text = str(command or "")
+    if not text:
+        return None
+    for pattern, desc in _FULL_COMMAND_DANGEROUS_PATTERNS:
+        if _re.search(pattern, text):
             return desc
     return None
 
