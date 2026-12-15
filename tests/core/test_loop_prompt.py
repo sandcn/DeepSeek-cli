@@ -82,6 +82,11 @@ def test_human_user_texts_filters_machine_messages():
         {"role": "user", "content": f"{LOOP_PROMPT_MARKER}继续修复"},
         {"role": "user", "content": json.dumps({"task_id": "bg-1", "stdout": "ok"})},
         {"role": "user", "content": json.dumps({"stdout": "ok", "returncode": 0})},
+        # 多条后台结果合并后的 JSON 数组（bash + subagent 混合）同样不是人类消息
+        {"role": "user", "content": json.dumps([
+            {"task_id": "bg-1", "stdout": "ok", "stderr": "", "returncode": 0},
+            {"task_id": "sa-1", "command": "subagent(盘点)", "output": "完成"},
+        ])},
         {"role": "user", "content": "[图片]"},
         {"role": "user", "content": "再补测试"},
     ]

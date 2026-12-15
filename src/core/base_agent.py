@@ -121,6 +121,34 @@ def _build_tool_calls_payload(tool_calls: list[dict]) -> list[dict]:
     return processed
 
 
+def _merge_background_result_messages(messages: list[str]) -> str:
+    """把多条后台任务结果合并为一条用户消息内容。
+
+    合并规则：
+      - 空列表 → 空串（调用方不插入消息）；
+      - 单条 → 原样返回（保持既有单个 JSON 对象格式，单任务场景零变化）；
+      - 多条 → JSON 数组（每项与单条 JSON 对象格式一致）；任一条不是合法
+        JSON 时回退为换行拼接，保证结果不丢。
+
+    Args:
+        messages: 后台任务结果消息列表（JSON 字符串）
+
+    Returns:
+        合并后的用户消息文本；空列表时为空串。
+    """
+    if not messages:
+        return ""
+    if len(messages) == 1:
+        return messages[0]
+    parsed: list[Any] = []
+    for content in messages:
+        try:
+            parsed.append(json.loads(content))
+        except (TypeError, ValueError):
+            return "\n".join(messages)
+    return json.dumps(parsed, ensure_ascii=False)
+
+
 # 非ABC：为 Agent/SubAgent 提供共享消息操作
 class BaseAgent:
     """消息管理基类（非ABC）——为 Agent/SubAgent 提供 add_user_message/_append_tool_result 等共享的消息操作。注意：这不是抽象基类，不含抽象方法。"""
@@ -444,13 +472,17 @@ class BaseAgent:
     # - bash 后台任务注册到 self._background_tasks（bash_opt 专用表）
     # - subagent 后台任务注册到 self._subagent_tasks（subagent_opt 专用表）
     # - 两表完全独立，各配一套 *_background_task / *_subagent_task 方法；
-    #   一轮对话完成后由 _process_background_tasks()（bash 表）与
-    #   _process_subagent_tasks()（subagent 表）分别检查处理：
+    #   一轮对话完成后由 _collect_background_task_messages()（bash 表）与
+    #   _collect_subagent_task_messages()（subagent 表）分别收集结果，
+    #   由 _append_background_result_messages() 合并为**一条**用户消息插入：
     #   ① 有已完成的后台任务 → 收集结果（JSON：task_id + 命令输出按
-    #      stdout/stderr/returncode 三元展开）作为用户消息插入对话，
-    #      返回 True（调用方应继续一轮对话让模型处理）
-    #   ② 无已完成但仍有运行中 → 等待全部完成 → 插入结果消息 → 返回 True
-    #   ③ 无任何后台任务 → 返回 False（对话可正常结束）
+    #      stdout/stderr/returncode 三元展开）合并为一条用户消息插入对话，
+    #      调用方继续一轮对话让模型处理
+    #   ② 无已完成但仍有运行中 → 等待全部完成 → 合并插入结果消息 → 继续
+    #   ③ 无任何后台任务 → 无结果（对话可正常结束）
+    #   _process_background_tasks() / _process_subagent_tasks() 保留为
+    #   「收集 + 插入一条用户消息」的薄包装（SubAgent / 兼容调用方使用）；
+    #   主 Agent 在 Agent.run 中同时收集两表后一次插入，避免同轮多条 user 消息。
 
     def _release_sandbox_locks(self) -> int:
         """释放本 Agent 持有的全部文件沙盒锁（Agent 结束 / 被删除时调用）。
@@ -803,13 +835,18 @@ class BaseAgent:
         return messages
 
     def _append_background_result_messages(self, messages: list[str]) -> None:
-        """将后台任务结果消息插入对话（user 角色），并同步沙盒/上下文缓存。
+        """将后台任务结果合并为**一条**用户消息插入对话，并同步沙盒/上下文缓存。
+
+        多条结果（多个 bash 任务 / 多个 subagent 任务 / 两类混合）合并为
+        单条 user 消息（JSON 数组，每项与原单条 JSON 对象格式一致）；
+        仅一条时保持原有单个 JSON 对象格式不变。空列表不插入消息。
 
         Args:
             messages: 后台任务结果 JSON 消息列表
         """
-        for content in messages:
-            self.add_user_message(content)
+        if not messages:
+            return
+        self.add_user_message(_merge_background_result_messages(messages))
 
         self._sync_sandbox_index()
         # 主 Agent 有 context_manager，插入消息后使缓存失效保持一致
@@ -905,31 +942,47 @@ class BaseAgent:
     async def _process_background_tasks(self) -> bool:
         """一轮对话完成后处理 **bash** 后台任务（主 Agent 与 SubAgent 共用）。
 
-        仅处理 self._background_tasks（bash 表）；返回 True 表示已把 bash
-        后台任务结果插入用户消息，需要继续一轮对话；返回 False 表示 bash
-        表无后台任务可处理。
+        仅处理 self._background_tasks（bash 表）；返回 True 表示已把收集到的
+        bash 后台任务结果作为**一条**用户消息插入，需要继续一轮对话；返回
+        False 表示本次没有需要插入的结果（无后台任务 / 无结果 / 用户输入
+        抢占 / 中断）。
+
+        实际收集逻辑见 ``_collect_background_task_messages``；本方法是
+        「收集 + 合并插入一条用户消息」的包装（SubAgent 使用；主 Agent 在
+        ``Agent.run`` 中同时收集 bash 与 subagent 两表结果后统一插入一条消息）。
+        """
+        messages = await self._collect_background_task_messages()
+        if not messages:
+            return False
+        self._append_background_result_messages(messages)
+        return True
+
+    async def _collect_background_task_messages(self) -> list[str]:
+        """收集 **bash** 后台任务本轮要插入对话的结果消息（不插入消息）。
+
+        仅操作 self._background_tasks（bash 表）；返回结果消息列表（每条为
+        JSON 字符串）；空列表表示本轮没有结果需要插入。
 
         防卡死：等待运行中后台任务完成带 _BACKGROUND_WAIT_TIMEOUT 超时。
         超时后仍在运行的任务被标记为 ``managed_by_tool=True``（不再自动等待），
-        并插入「仍在运行」用户消息——模型已在前台 bash 工具返回中拿到
+        并返回「仍在运行」结果消息——模型已在前台 bash 工具返回中拿到
         task_id，可经 bash_opt 工具继续 wait/kill 管理。
 
-        ★ 用户输入优先：等待期间消息队列一有用户消息即停止等待并返回
-        False（不标记 managed_by_tool、不插入「仍在运行」消息、不清表），
-        让当前轮尽快结束、由消息队列消费者处理该条用户消息。
+        ★ 用户输入优先：等待期间消息队列一有用户消息即停止等待并返回空列表
+        （不标记 managed_by_tool、不生成「仍在运行」消息、不清表），让当前轮
+        尽快结束、由消息队列消费者处理该条用户消息。
 
-        注（review P3）：与 _process_subagent_tasks 高度同构（同一处理模板，
-        仅表名/字段不同）——刻意保留两份以独立演进两表语义（bash 三元结果
-        展开 vs subagent 输出），重构提取公共模板收益低且引入回归风险。
+        注（review P3）：与 _collect_subagent_task_messages 高度同构（同一处理
+        模板，仅表名/字段不同）——刻意保留两份以独立演进两表语义（bash 三元
+        结果展开 vs subagent 输出），重构提取公共模板收益低且引入回归风险。
         """
         if not hasattr(self, "_background_tasks") or not self._background_tasks:
-            return False
+            return []
 
-        # ① 有已完成的后台任务 → 收集结果插入用户消息
+        # ① 有已完成的后台任务 → 收集结果（由调用方合并插入用户消息）
         done_msgs = self._collect_done_background_messages()
         if done_msgs:
-            self._append_background_result_messages(done_msgs)
-            return True
+            return done_msgs
 
         # ② 无已完成，但有运行中的后台任务 → 等待全部完成后处理（带超时）
         pending = self._pending_background_tasks()
@@ -951,20 +1004,19 @@ class BaseAgent:
                 # ★ 用户输入优先（2026-10-19 用户需求）：等待期间消息队列
                 #   出现用户消息 → 本轮不处理后台任务（不标记
                 #   managed_by_tool、不插入「仍在运行」消息、不清表），
-                #   立即返回 False 结束本轮，让消息队列消费者尽快取走并
+                #   立即返回空列表结束本轮，让消息队列消费者尽快取走并
                 #   处理该条用户消息。后台任务保留在表中，由后续轮次继续
                 #   自动等待/收集。
                 self._background_wait_preempted = False
-                return False
+                return []
             done_msgs = self._collect_done_background_messages()
             if done_msgs:
-                self._append_background_result_messages(done_msgs)
-                return True
+                return done_msgs
             if unfinished:
                 # ★ 超时未完成（长时/挂起后台任务）：
                 #   1. 标记 managed_by_tool——后续不再自动等待其完成
                 #      （模型已拿到 task_id，可经 bash_opt 继续管理）；
-                #   2. 插入「仍在运行」用户消息，让模型知道任务未结束，
+                #   2. 返回「仍在运行」结果消息，让模型知道任务未结束，
                 #      可选择继续管理或结束对话（不再无限阻塞）。
                 running_msgs: list[str] = []
                 for task in unfinished:
@@ -988,9 +1040,8 @@ class BaseAgent:
                             }, ensure_ascii=False))
                             break
                 if running_msgs:
-                    self._append_background_result_messages(running_msgs)
                     self._publish_background_task_event()
-                    return True
+                    return running_msgs
                 # 防御：running_msgs 为空（极端时序下 unfinished 任务已被
                 # bash_opt 移除或刚完成）→ 仅移除这些任务的残留记录，
                 # 不清空全表（避免误删其他仍在管理的任务记录）。
@@ -1029,36 +1080,53 @@ class BaseAgent:
                 if stale_ids:
                     self._publish_background_task_event()
 
-        return False
+        return []
 
     async def _process_subagent_tasks(self) -> bool:
         """一轮对话完成后处理 **subagent** 后台任务（仅主 Agent 需要）。
 
-        仅处理 self._subagent_tasks（subagent 表）；返回 True 表示已把
-        subagent 后台任务结果插入用户消息，需要继续一轮对话；返回 False
-        表示 subagent 表无后台任务可处理。
+        仅处理 self._subagent_tasks（subagent 表）；返回 True 表示已把收集到
+        的 subagent 后台任务结果作为**一条**用户消息插入，需要继续一轮对话；
+        返回 False 表示本次没有需要插入的结果（无后台任务 / 无结果 / 用户
+        输入抢占 / 中断）。
+
+        实际收集逻辑见 ``_collect_subagent_task_messages``；本方法是
+        「收集 + 合并插入一条用户消息」的包装。
 
         与 _process_background_tasks（bash 表）完全独立：本方法不触碰
         _background_tasks，只消费 subagent 后台任务（task_id 恒为 "sa-xxx"，
         由 subagent 工具直接后台派发注册）。
+        """
+        messages = await self._collect_subagent_task_messages()
+        if not messages:
+            return False
+        self._append_background_result_messages(messages)
+        return True
+
+    async def _collect_subagent_task_messages(self) -> list[str]:
+        """收集 **subagent** 后台任务本轮要插入对话的结果消息（不插入消息）。
+
+        与 _collect_background_task_messages（bash 表）完全独立：本方法不触碰
+        _background_tasks，只消费 subagent 后台任务（task_id 恒为 "sa-xxx"，
+        由 subagent 工具直接后台派发注册）；返回结果消息列表（每条为 JSON
+        字符串），空列表表示本轮没有结果需要插入。
 
         防卡死：等待运行中后台任务完成带 _BACKGROUND_WAIT_TIMEOUT 超时。
         超时后仍在运行的任务被标记为 ``managed_by_tool=True``（不再自动等待），
-        并插入「仍在运行」用户消息——模型已在 subagent 工具返回中拿到
+        并返回「仍在运行」结果消息——模型已在 subagent 工具返回中拿到
         task_id，可经 subagent_opt 工具继续 read/wait/kill 管理。
 
-        ★ 用户输入优先：等待期间消息队列一有用户消息即停止等待并返回
-        False（不标记 managed_by_tool、不插入「仍在运行」消息、不清表），
-        让当前轮尽快结束、由消息队列消费者处理该条用户消息。
+        ★ 用户输入优先：等待期间消息队列一有用户消息即停止等待并返回空列表
+        （不标记 managed_by_tool、不生成「仍在运行」消息、不清表），让当前轮
+        尽快结束、由消息队列消费者处理该条用户消息。
         """
         if not hasattr(self, "_subagent_tasks") or not self._subagent_tasks:
-            return False
+            return []
 
-        # ① 有已完成的后台任务 → 收集结果插入用户消息
+        # ① 有已完成的后台任务 → 收集结果（由调用方合并插入用户消息）
         done_msgs = self._collect_done_subagent_messages()
         if done_msgs:
-            self._append_background_result_messages(done_msgs)
-            return True
+            return done_msgs
 
         # ② 无已完成，但有运行中的后台任务 → 等待全部完成后处理（带超时）
         pending = self._pending_subagent_tasks()
@@ -1080,20 +1148,19 @@ class BaseAgent:
                 # ★ 用户输入优先（2026-10-19 用户需求）：等待期间消息队列
                 #   出现用户消息 → 本轮不处理后台任务（不标记
                 #   managed_by_tool、不插入「仍在运行」消息、不清表），
-                #   立即返回 False 结束本轮，让消息队列消费者尽快取走并
+                #   立即返回空列表结束本轮，让消息队列消费者尽快取走并
                 #   处理该条用户消息。后台任务保留在表中，由后续轮次继续
                 #   自动等待/收集。
                 self._background_wait_preempted = False
-                return False
+                return []
             done_msgs = self._collect_done_subagent_messages()
             if done_msgs:
-                self._append_background_result_messages(done_msgs)
-                return True
+                return done_msgs
             if unfinished:
                 # ★ 超时未完成（长时/挂起后台 subagent）：
                 #   1. 标记 managed_by_tool——后续不再自动等待其完成
                 #      （模型已拿到 task_id，可经 subagent_opt 继续管理）；
-                #   2. 插入「仍在运行」用户消息，让模型知道任务未结束，
+                #   2. 返回「仍在运行」结果消息，让模型知道任务未结束，
                 #      可选择继续管理或结束对话（不再无限阻塞）。
                 running_msgs: list[str] = []
                 for task in unfinished:
@@ -1111,9 +1178,8 @@ class BaseAgent:
                             }, ensure_ascii=False))
                             break
                 if running_msgs:
-                    self._append_background_result_messages(running_msgs)
                     self._publish_background_task_event()
-                    return True
+                    return running_msgs
                 # 防御：running_msgs 为空（极端时序下 unfinished 任务已被
                 # subagent_opt 移除或刚完成）→ 仅移除这些任务的残留记录，
                 # 不清空全表（避免误删其他仍在管理的任务记录）。
@@ -1143,7 +1209,7 @@ class BaseAgent:
                 if stale_ids:
                     self._publish_background_task_event()
 
-        return False
+        return []
 
     # ═══════════════════════════════════════════════════════════
     # ESC 中断：杀掉全部后台任务（bash + subagent）
@@ -1217,6 +1283,7 @@ class BaseAgent:
             preserved = self._collect_done_background_messages()
             preserved += self._collect_done_subagent_messages()
             if preserved:
+                # bash + subagent 的已完成结果统一合并为一条用户消息插入
                 self._append_background_result_messages(preserved)
         except Exception:
             _logger.debug("ESC 杀后台任务时保全已完成结果失败", exc_info=True)

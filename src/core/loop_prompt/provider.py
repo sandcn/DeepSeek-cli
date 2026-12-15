@@ -147,20 +147,34 @@ def _message_text(content: Any) -> str:
         return str(content)
 
 
+def _is_background_result_item(item: Any) -> bool:
+    """单条后台结果项的判定（bash 三元结果或 subagent 任务结果 JSON 对象）。"""
+    if not isinstance(item, dict):
+        return False
+    if "task_id" in item:
+        return True
+    return "stdout" in item and "returncode" in item
+
+
 def _is_background_result(text: str) -> bool:
-    """是否为后台 bash/subagent 结果 JSON（``role=user`` 的机器载荷）。"""
+    """是否为后台 bash/subagent 结果 JSON（``role=user`` 的机器载荷）。
+
+    多条后台任务结果会合并为一条用户消息（JSON 数组，见
+    ``src.core.base_agent._merge_background_result_messages``），此处两种
+    形态都识别为机器载荷，避免被当作人类用户消息进入 /loop 提词输入。
+    """
     stripped = str(text or "").strip()
-    if not stripped.startswith("{"):
+    if not stripped or stripped[0] not in "{[":
         return False
     try:
         data = json.loads(stripped)
     except Exception:
         return False
-    if not isinstance(data, dict):
-        return False
-    if "task_id" in data:
-        return True
-    return "stdout" in data and "returncode" in data
+    if isinstance(data, dict):
+        return _is_background_result_item(data)
+    if isinstance(data, list):
+        return bool(data) and all(_is_background_result_item(item) for item in data)
+    return False
 
 
 def is_human_user_text(text: str) -> bool:

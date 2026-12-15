@@ -328,9 +328,10 @@ class Agent(BaseAgent):
 
         循环处理后台任务：一轮对话完成后，若存在后台任务（bash background=True），
         - 有已完成的后台任务 → 把结果（JSON：task_id + 命令输出按
-          stdout/stderr/returncode 三元展开）作为用户消息插入，
+          stdout/stderr/returncode 三元展开）合并为**一条**用户消息插入，
           继续一轮对话让模型处理；
-        - 无已完成但仍有运行中的后台任务 → 等待全部完成后插入结果，再来一轮对话。
+        - 无已完成但仍有运行中的后台任务 → 等待全部完成后合并插入结果，
+          再来一轮对话。
         """
         await self._interrupt_port.reset()
 
@@ -368,11 +369,14 @@ class Agent(BaseAgent):
             await self._maybe_generate_loop_prompt()
             # ── 后台任务处理：一轮对话完成后检查后台任务结果 ──
             # bash 后台任务（_background_tasks）与 subagent 后台任务
-            # （_subagent_tasks）分表独立，各自检查处理；任一表有结果插入
-            # 用户消息（返回 True）即继续一轮对话让模型处理。
-            bg_handled = await self._process_background_tasks()
-            sa_handled = await self._process_subagent_tasks()
-            if not bg_handled and not sa_handled:
+            # （_subagent_tasks）分表独立收集；两类结果（含多个任务）统一
+            # 合并为**一条**用户消息插入（`_append_background_result_messages`
+            # 负责合并），再继续一轮对话让模型处理。
+            bg_msgs = await self._collect_background_task_messages()
+            sa_msgs = await self._collect_subagent_task_messages()
+            if bg_msgs or sa_msgs:
+                self._append_background_result_messages(bg_msgs + sa_msgs)
+            else:
                 # ★ ESC 在等待后台任务期间杀任务（_wait_background_tasks 的
                 #   kill 分支）后，会话层保持中断语义：返回 interrupted=True
                 #   ——_finalize_round 据此发射中断事件 / 保存 checkpoint /
