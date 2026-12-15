@@ -1114,3 +1114,24 @@ def test_empty_prompt_fixes_bottom_layer_when_both_possible() -> None:
     assert "本款是〈工作方式〉「禁止最小化方案（红线）」" in content
     assert "例 21｜上层与底层都能修时改底层" in content
     assert "上层与底层都能修同一缺陷的，按下一款强制改底层" in content
+
+
+def test_empty_prompt_forbids_bash_python_writing_project_code_files() -> None:
+    """空模式：不得用 `bash` / `python` 写项目代码文件（四条硬红线与工具条款同步）。"""
+    content = builder._load_prompt("prompts_export_main_empty")
+
+    # 红线第 2 条显式写出禁令本体，并覆盖 bash / python 的常见写文件方式。
+    assert "2. **禁止 shell 改写文件**：**不得用 `bash` / `python` 写项目代码文件**" in content
+    assert "`cat >` / heredoc 写文件" in content
+    assert "`python -c` / `python` 脚本 / `node -e` 写文件" in content
+    assert "`git checkout --` 等" in content
+
+    # 回滚例外与日志 / 临时文件例外不得被新禁令顶掉。
+    assert "回滚本轮误改是唯一例外（见〈自检与违规回滚〉）" in content
+    assert "把命令输出重定向到日志 / 临时文件不受此限" in content
+
+    # 工具条款处同步禁令，避免只在红线一处成立。
+    assert "**不得用 `bash` / `python` 写项目代码文件**，不得夹带改写源文件" in content
+
+    # 示例反例同步覆盖 python 脚本写项目代码文件。
+    assert "`python` 脚本写项目代码文件" in content
