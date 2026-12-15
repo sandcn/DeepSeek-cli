@@ -9,7 +9,7 @@
 
     {
         "provider": "deepseek",       # 提供商（deepseek/anthropic/glm/mimo/custom）
-        "api_type": "completions",    # API 类型（"completions" 默认 / "responses"）
+        "api_type": "completions",    # API 类型（"completions" 默认 / "responses" / "anthropic"）
         "model": "deepseek-v4-pro",   # 必填（API 请求的 model 字段）
         "api_key": "sk-...",          # 可选（空 = 不带认证密钥，仅适用于无需鉴权的服务）
         "base_url": "https://...",    # 接口地址（新增时按提供商自动填好，一般无需改）
@@ -24,12 +24,15 @@ API 类型，默认 Completions」）：每个档案可显式选择 ``api_type``
 
 - ``"completions"``（默认）：OpenAI 兼容 ``/chat/completions`` 端点；
 - ``"responses"``：OpenAI **Responses API** ``/responses`` 端点（请求体用
-  ``input`` / ``instructions``，流式解析 ``response.*`` 事件）。
+  ``input`` / ``instructions``，流式解析 ``response.*`` 事件）；
+- ``"anthropic"``：Anthropic **Messages API** ``/messages`` 端点（``x-api-key``
+  认证、消息/工具格式由 ``AnthropicAdapter`` 转换，流式解析 ``message_*`` /
+  ``content_block_*`` 事件）。
 
 缺失 / 非法值统一回退 ``"completions"``（历史档案零迁移）。请求层按**当前
 生效档案**的该字段选择端点与消息格式；``/models`` 切换 API 类型时接口地址
 同步联动（:func:`base_url_for_api_type`，``.../chat/completions`` ↔
-``.../responses`` 互转）。
+``.../responses`` ↔ ``.../messages`` 互转）。
 
 **按模型生成参数**（2026-10-17 用户需求「/models 支持设置对应的温度跟思考
 级别」）：每个档案可独立设置 ``temperature`` / ``reasoning_effort``，
@@ -71,11 +74,14 @@ __all__ = [
     "TEMPERATURE_RANGE",
     "API_TYPE_CHAT_COMPLETIONS",
     "API_TYPE_RESPONSES",
+    "API_TYPE_ANTHROPIC",
     "normalize_api_type",
     "api_type_choices",
     "profile_api_type",
     "current_api_type",
     "base_url_for_api_type",
+    "default_anthropic_base_url",
+    "anthropic_messages_url",
     "field_by_key",
     "empty_profile",
     "normalize_profile",
@@ -120,8 +126,10 @@ __all__ = [
 
 from .defaults import REASONING_EFFORT_LEVELS, TEMPERATURE_RANGE
 from ._values import (
+    API_TYPE_ANTHROPIC,
     API_TYPE_CHAT_COMPLETIONS,
     API_TYPE_RESPONSES,
+    API_TYPES,
     normalize_api_type,
     normalize_multimodal as _normalize_multimodal,
 )
@@ -133,7 +141,7 @@ PROFILE_FIELDS: tuple = (
     {"key": "provider", "label": "提供商", "sensitive": False, "required": False,
      "kind": "select", "hint": "先选提供商（接口地址将自动填好）"},
     {"key": "api_type", "label": "API 类型", "sensitive": False, "required": False,
-     "kind": "select", "hint": "该模型使用的 API 协议：Completions（默认）/ Responses"},
+     "kind": "select", "hint": "该模型使用的 API 协议：Completions（默认）/ Responses / Anthropic"},
     {"key": "model", "label": "模型名", "sensitive": False, "required": True,
      "kind": "input", "hint": "API 请求使用的模型名（Enter 进入后可按 ↑/↓ 选择该提供商内置模型）"},
     {"key": "api_key", "label": "API 密钥", "sensitive": True, "required": False,
@@ -165,10 +173,12 @@ _MULTIMODAL_DESCS: dict = {
     "false": "不支持——不加载 read_image 工具",
 }
 
-#: API 类型候选（completions = 默认 Chat Completions，responses = Responses API）。
+#: API 类型候选（completions = 默认 Chat Completions，responses = Responses API，
+#: anthropic = Anthropic Messages API）。
 _API_TYPE_DESCS: dict = {
     API_TYPE_CHAT_COMPLETIONS: "Completions API — /chat/completions（默认，兼容性最好）",
     API_TYPE_RESPONSES: "Responses API — /responses（OpenAI Responses 协议）",
+    API_TYPE_ANTHROPIC: "Anthropic API — /messages（Anthropic Messages 协议）",
 }
 
 #: 档案字段键（顺序同 ``PROFILE_FIELDS``）。
@@ -224,15 +234,24 @@ def api_type_choices() -> list[tuple[str, str]]:
     """API 类型候选 ``[(值, 说明)]``（表单「API 类型」字段的选择界面）。"""
     return [
         (value, _API_TYPE_DESCS[value])
-        for value in (API_TYPE_CHAT_COMPLETIONS, API_TYPE_RESPONSES)
+        for value in API_TYPES
     ]
 
 
 def profile_api_type(profile) -> str:
-    """档案的 API 类型（缺失/非法 → 默认 ``completions``）。"""
+    """档案的 API 类型（缺失/非法 → 默认 ``completions``）。
+
+    ``provider=anthropic`` 且 ``api_type`` 缺失/为默认 completions 的旧档案
+    按 ``anthropic`` 处理：Anthropic 官方没有 ``/chat/completions`` 端点
+    （旧档案在加入 Anthropic API 类型前保存，请求曾靠模型名路由到
+    AnthropicAdapter）——统一在此收口，展示、API 类型联动与请求路由同源。
+    """
     if not isinstance(profile, dict):
         return API_TYPE_CHAT_COMPLETIONS
-    return normalize_api_type(profile.get("api_type", ""))
+    api = normalize_api_type(profile.get("api_type", ""))
+    if api == API_TYPE_CHAT_COMPLETIONS and resolve_provider(profile, "") == "anthropic":
+        return API_TYPE_ANTHROPIC
+    return api
 
 
 def current_api_type(rc=None) -> str:
@@ -244,34 +263,132 @@ def current_api_type(rc=None) -> str:
     return profile_api_type(active_profile(rc))
 
 
-def base_url_for_api_type(base_url: str, api_type: str) -> str:
-    """按 API 类型调整接口地址端点（幂等，不破坏自定义根地址）。
+def default_anthropic_base_url(provider: str) -> str:
+    """提供商 Anthropic 兼容端点 base（未配置返回空串）。
 
-    规则：
+    各厂商 Anthropic 兼容协议按官方文档提供**独立 base**（与 OpenAI 兼容
+    地址路径不同）：DeepSeek ``https://api.deepseek.com/anthropic``、智谱
+    ``https://open.bigmodel.cn/api/anthropic``、MiMo
+    ``https://token-plan-cn.xiaomimimo.com/anthropic``、Anthropic 官方
+    ``https://api.anthropic.com/v1``。请求端点见
+    :func:`anthropic_messages_url`。
+    """
+    try:
+        from .defaults import PROVIDERS
+        return str((PROVIDERS.get(provider) or {}).get("anthropic_base_url", "") or "")
+    except Exception:
+        return ""
 
-    - ``responses``：``.../chat/completions`` → ``.../responses``；其它地址
-      若不以 ``/responses`` 结尾则追加 ``/responses``；
-    - ``completions``：仅当地址以 ``/responses`` 结尾时替换为
-      ``/chat/completions``，其它地址原样返回（避免把 Anthropic ``/v1`` 等
-      自定义根地址改写为不存在的端点）；
-    - 空串 → 空串（调用方回退提供商默认地址）。
 
-    这是「API 类型 ↔ 接口地址」的唯一真源：``/models`` 表单切换 API 类型时
-    据此联动接口地址，请求层 ``_responses_url`` 也委托本函数，避免两套推导
-    逻辑分叉。
+def anthropic_messages_url(base_url: str) -> str:
+    """Anthropic Messages 请求端点：base → ``.../v1/messages``（幂等）。
+
+    各厂商 Anthropic 兼容 base 形态：
+
+    - ``https://api.deepseek.com/anthropic`` → ``.../anthropic/v1/messages``
+    - ``https://open.bigmodel.cn/api/anthropic`` → ``.../api/anthropic/v1/messages``
+    - ``https://token-plan-cn.xiaomimimo.com/anthropic`` → ``.../anthropic/v1/messages``
+    - ``https://api.anthropic.com/v1``（项目既有约定，含 ``/v1``）→
+      ``.../v1/messages``
+    - 已以 ``/messages`` 结尾（历史完整端点）→ 原样返回。
+
+    与 ``base_url_for_api_type`` 分工：后者负责「表单/档案里展示的厂商 base
+    地址」，本函数负责「实际 POST 的 Messages 端点」。
     """
     base = str(base_url or "").strip().rstrip("/")
     if not base:
         return ""
     lowered = base.lower()
-    if normalize_api_type(api_type) == API_TYPE_RESPONSES:
+    if lowered.endswith("/messages"):
+        return base
+    if lowered.endswith("/v1"):
+        return base + "/messages"
+    return base + "/v1/messages"
+
+
+def base_url_for_api_type(base_url: str, api_type: str, provider: str = "") -> str:
+    """按 API 类型调整接口地址（幂等，优先使用提供商专属端点 base）。
+
+    规则：
+
+    - ``anthropic``：
+      - 传入 ``provider`` 且该厂商配置了 ``anthropic_base_url``（DeepSeek /
+        智谱 / MiMo / Anthropic）时，当前地址为空 / 等于该厂商默认 chat 或
+        responses 地址 / 等于厂商 Anthropic base 时，返回厂商 Anthropic base
+        （如 DeepSeek → ``https://api.deepseek.com/anthropic``）；
+      - 否则（自定义地址 / 未传 provider）按端点后缀转换：
+        ``.../chat/completions`` / ``.../responses`` → ``.../messages``；
+        已是 ``/messages`` 或 ``/anthropic`` 结尾时原样返回；
+      - 根地址（无已知后缀）保持原样（由请求层补 ``/v1/messages``）。
+    - ``responses``：``.../chat/completions`` / ``.../messages`` →
+      ``.../responses``；厂商 Anthropic base → 该厂商 chat 地址转 responses；
+      其它地址若不以 ``/responses`` 结尾则追加 ``/responses``；
+    - ``completions``：仅当命中厂商 Anthropic base 或地址以 ``/responses`` /
+      ``/messages`` 结尾时改回对应地址，其它地址原样返回；
+    - 空串 → 空串（调用方回退提供商默认地址）。
+
+    这是「API 类型 ↔ 接口地址」的唯一真源：``/models`` 表单切换 API 类型时
+    据此联动接口地址，请求层 ``_responses_url`` 也委托本函数；Anthropic 的
+    实际请求端点由 :func:`anthropic_messages_url` 从本函数产出的 base 推导。
+    """
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    lowered = base.lower()
+    api = normalize_api_type(api_type)
+    provider_name = str(provider or "").strip()
+    provider_chat = default_base_url(provider_name).rstrip("/") if provider_name else ""
+    provider_anthropic = (
+        default_anthropic_base_url(provider_name).rstrip("/") if provider_name else ""
+    )
+    anthropic_lower = provider_anthropic.lower()
+    chat_lower = provider_chat.lower()
+    if api == API_TYPE_ANTHROPIC:
+        # 厂商 Anthropic 兼容 base 与 chat 地址路径不同（DeepSeek / 智谱 /
+        # MiMo）：此前按后缀机械生成的 ``.../v1/messages``（chat 根 + /messages）
+        # 不是厂商 Anthropic 端点，编辑旧档案时收敛回厂商官方 base。
+        legacy_anthropic = ""
+        if (
+            provider_anthropic and provider_chat
+            and anthropic_lower != chat_lower
+            and chat_lower.endswith("/chat/completions")
+        ):
+            legacy_anthropic = (
+                provider_chat[: -len("/chat/completions")] + "/messages"
+            ).lower()
+        if lowered.endswith("/messages"):
+            if legacy_anthropic and lowered == legacy_anthropic:
+                return provider_anthropic
+            return base
+        if provider_anthropic:
+            hits = {anthropic_lower}
+            if provider_chat:
+                hits.add(chat_lower)
+                hits.add(
+                    base_url_for_api_type(
+                        provider_chat, API_TYPE_RESPONSES,
+                    ).rstrip("/").lower()
+                )
+            if lowered in hits:
+                return provider_anthropic
+        for suffix in ("/chat/completions", "/responses"):
+            if lowered.endswith(suffix):
+                return base[: -len(suffix)] + "/messages"
+        return base
+    if api == API_TYPE_RESPONSES:
         if lowered.endswith("/responses"):
             return base
-        if lowered.endswith("/chat/completions"):
-            return base[: -len("/chat/completions")] + "/responses"
+        if provider_anthropic and lowered == anthropic_lower and provider_chat:
+            return base_url_for_api_type(provider_chat, API_TYPE_RESPONSES)
+        for suffix in ("/chat/completions", "/messages"):
+            if lowered.endswith(suffix):
+                return base[: -len(suffix)] + "/responses"
         return base + "/responses"
-    if lowered.endswith("/responses"):
-        return base[: -len("/responses")] + "/chat/completions"
+    if provider_anthropic and lowered == anthropic_lower and provider_chat:
+        return provider_chat
+    for suffix in ("/responses", "/messages"):
+        if lowered.endswith(suffix):
+            return base[: -len(suffix)] + "/chat/completions"
     return base
 
 
@@ -389,12 +506,23 @@ def default_base_url(provider: str) -> str:
 
 
 def effective_base_url(profile, provider: str = "") -> str:
-    """档案有效接口地址（空 = 提供商默认地址）。"""
+    """档案有效接口地址（空 = 提供商默认地址；按档案 API 类型推导）。
+
+    ``api_type == "anthropic"`` 且 ``base_url`` 为空时取提供商 Anthropic 兼容
+    base（如 DeepSeek ``https://api.deepseek.com/anthropic``）；非空地址按
+    :func:`base_url_for_api_type` 与提供商联动规范化。
+    """
     url = (profile.get("base_url") or "").strip()
-    if url:
-        return url
     provider = provider or resolve_provider(profile)
-    return default_base_url(provider)
+    api_type = profile_api_type(profile)
+    if not url:
+        if api_type == API_TYPE_ANTHROPIC:
+            url = default_anthropic_base_url(provider) or default_base_url(provider)
+        else:
+            url = default_base_url(provider)
+    if url:
+        url = base_url_for_api_type(url, api_type, provider=provider)
+    return url
 
 
 def _global_temperature(rc) -> float:
@@ -819,7 +947,7 @@ def build_model_entries(rc=None) -> list[dict]:
         effective_base_url  有效接口地址（显示用）
         api_key        密钥（渲染层脱敏）
         provider       提供商
-        api_type       API 类型（"completions" 默认 / "responses"）
+        api_type       API 类型（"completions" 默认 / "responses" / "anthropic"）
         temperature    档案温度（空 = 沿用全局默认）
         reasoning_effort  档案思考级别（空 = 沿用全局默认）
         multimodal     多模态读图开关（"true"/"false"）
@@ -848,7 +976,7 @@ def build_model_entries(rc=None) -> list[dict]:
             "effective_base_url": effective_base_url(prof, provider),
             "api_key": prof.get("api_key", ""),
             "provider": provider,
-            "api_type": normalize_api_type(prof.get("api_type", "")),
+            "api_type": profile_api_type(prof),
             "temperature": (prof.get("temperature") or "").strip(),
             "reasoning_effort": (prof.get("reasoning_effort") or "").strip(),
             "multimodal": _normalize_multimodal(prof.get("multimodal", "")),

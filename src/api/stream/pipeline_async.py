@@ -846,7 +846,7 @@ def _responses_parsed_to_chunk(parsed: dict) -> dict:
     if parsed.get("refusal"):
         delta["refusal"] = parsed["refusal"]
     if parsed.get("tool_calls"):
-        delta["tool_calls"] = parsed["tool_calls"]
+        delta["tool_calls"] = _normalize_unified_tool_calls(parsed["tool_calls"])
     chunk: dict = {"choices": [{"delta": delta}] if delta else []}
     if parsed.get("usage"):
         chunk["usage"] = parsed["usage"]
@@ -864,6 +864,43 @@ def _responses_parsed_to_chunk(parsed: dict) -> dict:
 
 #: 统一增量结构（Anthropic / Responses 适配器 parse_stream_chunk 产物）字段。
 _UNIFIED_DELTA_KEYS = ("content", "reasoning_content", "tool_calls")
+
+
+def _normalize_unified_tool_calls(tool_calls) -> list:
+    """统一工具调用条目 → 管线 ``ToolCallsHandler`` 期望的 OpenAI delta 形状。
+
+    Anthropic ``parse_stream_chunk`` 产出的工具条目是
+    ``{"index", "id", "name", "arguments": dict}``，而流式工具处理器按
+    ``tc["function"]["name"] / ["arguments"]`` 读取并累积参数——此前直接把
+    原结构当 delta 传入，导致工具名 / 参数全部丢失（Anthropic 流式工具调用
+    失效）。此处统一补齐 ``index`` / ``type`` / ``function``（字典参数序列化
+    为 JSON 字符串），已符合 OpenAI delta 形状的条目原样透传。
+    """
+    normalized: list = []
+    for fallback_index, tc in enumerate(tool_calls or []):
+        if not isinstance(tc, dict):
+            continue
+        if isinstance(tc.get("function"), dict):
+            normalized.append(tc)
+            continue
+        args = tc.get("arguments", "")
+        if not isinstance(args, str):
+            try:
+                args = json.dumps(args if args is not None else {}, ensure_ascii=False)
+            except (TypeError, ValueError):
+                args = "{}"
+        item: dict = {
+            "index": tc.get("index", fallback_index),
+            "type": "function",
+            "function": {
+                "name": str(tc.get("name") or ""),
+                "arguments": args,
+            },
+        }
+        if tc.get("id"):
+            item["id"] = str(tc.get("id"))
+        normalized.append(item)
+    return normalized
 
 
 def _same_tool_arguments(left: str, right: str) -> bool:
@@ -928,12 +965,19 @@ async def stream_call_async(
     model = model or default_model
 
     # 通过适配器构建请求参数（含 thinking 参数注入等适配逻辑）
-    from .._adapter_manager import get_adapter
     from ..adapters.base import effective_api_type
-    adapter = get_adapter(model)
-    # API 类型按**当前生效档案**选择：responses → /responses 端点与
-    # input/instructions 结构；其余（默认）→ 既有 Chat Completions 路径。
+    # API 类型按**当前生效档案**选择：
+    # - responses  → /responses 端点与 input/instructions 结构；
+    # - anthropic  → 强制 Anthropic Messages 协议（即使模型名不匹配
+    #   claude/anthropic，或在其它 provider 下临时选 Anthropic API）；
+    # - 其余（默认）→ 按模型名路由适配器（兼容历史 anthropic 档案）。
     api_type = effective_api_type()
+    if api_type == "anthropic":
+        from ..adapters.anthropic import AnthropicAdapter
+        adapter = AnthropicAdapter()
+    else:
+        from .._adapter_manager import get_adapter
+        adapter = get_adapter(model)
     if api_type == "responses":
         kwargs = adapter.build_responses_request_kwargs(
             messages=messages,
@@ -1037,9 +1081,11 @@ async def stream_call_async(
                         ctx.stream_failure_message = str(state.get("failure_message") or "")
                     raise
             response_iter = _responses_to_unified(raw_iter)
-        elif getattr(adapter, '_protocol', '') == 'anthropic':
-            raw_iter = await chat_completions_async_anthropic(
-                base_url=adapter._base_url, **kwargs)
+        elif api_type == "anthropic" or getattr(adapter, '_protocol', '') == 'anthropic':
+            # base_url 不传 adapter._base_url（那是适配器构造默认值，不随
+            # /models 档案变化）——交由客户端读取当前生效档案 BASE_URL，
+            # 并在端点规范化后请求 .../messages。
+            raw_iter = await chat_completions_async_anthropic(**kwargs)
             # ★ 转换层：将 Anthropic SSE chunks 转换为统一格式（OpenAI 兼容），
             #    使 AsyncStreamPipeline.process() 能按 choices[0].delta.content 路径解析。
             # ★ 并发安全：为每条流创建独立的工具累积状态 dict——适配器实例被

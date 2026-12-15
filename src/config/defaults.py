@@ -14,6 +14,10 @@ OUTPUT_HISTORY_FILE = CONFIG_DIR / "output_history"
 PROVIDERS = {
     "deepseek": {
         "base_url": "https://api.deepseek.com/v1/chat/completions",
+        # Anthropic 兼容端点 base（官方文档
+        # https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/）：
+        # 请求端点为 base + /v1/messages。
+        "anthropic_base_url": "https://api.deepseek.com/anthropic",
         "default_model": "deepseek-v4-pro",
         # 最新一代（官方 Models & Pricing，2026-10）：
         #   deepseek-flash   — DeepSeek-V4.1 Flash（最新一代 Flash，原生多模态视觉）；
@@ -36,12 +40,16 @@ PROVIDERS = {
     },
     "custom": {
         "base_url": "",
+        "anthropic_base_url": "",
         "default_model": "",
         "models": [],
         "token_prices": {}
     },
     "anthropic": {
         "base_url": "https://api.anthropic.com/v1",
+        # Anthropic 官方 Messages base（项目既有约定：base 以 /v1 结尾，
+        # 请求端点为 base + /messages）。
+        "anthropic_base_url": "https://api.anthropic.com/v1",
         # 最新一代（官方模型概览 / 定价，2026-10）：
         #   claude-opus-5-5   — 官方推荐默认（1M 上下文 / 128K 输出）；
         #   claude-sonnet-5-5 — 速度与智能最佳平衡；
@@ -77,6 +85,10 @@ PROVIDERS = {
     },
     "glm": {
         "base_url": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        # Claude API 兼容 base（智谱官方文档
+        # https://docs.bigmodel.cn/cn/guide/develop/claude/introduction）：
+        # 请求端点为 base + /v1/messages。
+        "anthropic_base_url": "https://open.bigmodel.cn/api/anthropic",
         # 最新一代（智谱模型概览 / 定价，2026-10）：
         #   glm-5.3        — 旗舰（复杂软件工程 / Agent 任务；仅文本，1M 上下文）；
         #   glm-5.3-flash  — 首个原生多模态模型（图片 / 视频 / 文件 / 文本）；
@@ -98,6 +110,9 @@ PROVIDERS = {
     },
     "mimo": {
         "base_url": "https://token-plan-cn.xiaomimimo.com/v1/chat/completions",
+        # Anthropic 兼容协议 base（小米 MiMo Token Plan 文档）：
+        # 请求端点为 base + /v1/messages。
+        "anthropic_base_url": "https://token-plan-cn.xiaomimimo.com/anthropic",
         # 最新一代（Xiaomi MiMo 开放平台模型列表，2026-10）：
         #   mimo-v2.6-pro            — 旗舰（文本生成 / 全模态理解 / 深度思考）；
         #   mimo-v2.6-flash          — 专业办公高频调用与规模化任务；

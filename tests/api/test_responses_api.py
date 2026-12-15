@@ -26,6 +26,7 @@ from src.api.adapters.base import (
 from src.api.adapters.deepseek import DeepSeekAdapter
 from src.api.client_async import _responses_url
 from src.config.model_profiles import (
+    API_TYPE_ANTHROPIC,
     API_TYPE_CHAT_COMPLETIONS,
     API_TYPE_RESPONSES,
     FIELD_KEYS,
@@ -59,7 +60,7 @@ def test_profile_field_and_defaults():
 
     assert api_type_choices()[0][0] == API_TYPE_CHAT_COMPLETIONS
     assert [value for value, _ in api_type_choices()] == [
-        API_TYPE_CHAT_COMPLETIONS, API_TYPE_RESPONSES,
+        API_TYPE_CHAT_COMPLETIONS, API_TYPE_RESPONSES, API_TYPE_ANTHROPIC,
     ]
 
 

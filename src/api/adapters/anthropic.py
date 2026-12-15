@@ -319,10 +319,18 @@ class AnthropicAdapter(BaseLLMAdapter):
         """解析 Anthropic SSE 流式 chunk 为统一增量格式
 
         处理如下 Anthropic SSE 事件类型：
-          - content_block_start：工具块开始，记录 id/name
-          - content_block_delta：文本增量 (text_delta) 或工具参数增量 (input_json_delta)
+          - message_start：清空本流累积状态并记录 message.usage 的输入 token
+          - content_block_start：工具块开始，记录 id/name（完整 input 直接输出）
+          - content_block_delta：文本增量 (text_delta)、思考增量 (thinking_delta)
+            或工具参数增量 (input_json_delta)
           - content_block_stop：工具块结束，输出累积的完整 tool_call
-          - message_delta：用量信息
+          - message_delta：用量信息（输入用量回退 message_start 记录值）
+
+        工具调用条目为统一结构
+        ``{"index", "id", "name", "arguments": dict}``——由管线归一化为
+        OpenAI delta 形状（``function.name`` / ``function.arguments``）后交给
+        ``ToolCallsHandler``（修复此前 Anthropic 工具调用因缺少 ``function``
+        字段导致流式累积丢名 / 丢参数的问题）。
 
         Args:
             chunk: Anthropic SSE 事件 dict。
@@ -336,16 +344,30 @@ class AnthropicAdapter(BaseLLMAdapter):
         累积状态，防止因前一次调用中途中断（content_block_stop
         未触发）导致工具参数残留污染本次调用。
         """
+        chunk_type = chunk.get("type", "")
+
         # 每流独立累积状态：state 显式传入时用它（并发安全）；
         # 否则回退实例级字典（向后兼容）。
-        acc = state if state is not None else self._stream_tool_acc
-
-        chunk_type = chunk.get("type", "")
         if chunk_type == "message_start":
             if state is not None:
                 state.clear()
+                acc = state
             else:
                 self._stream_tool_acc = {}
+                acc = self._stream_tool_acc
+            message = chunk.get("message")
+            usage = message.get("usage") if isinstance(message, dict) else None
+            if isinstance(usage, dict):
+                try:
+                    acc["_input_tokens"] = int(usage.get("input_tokens", 0) or 0)
+                    acc["_cache_read_input_tokens"] = int(
+                        usage.get("cache_read_input_tokens", 0) or 0
+                    )
+                except (TypeError, ValueError):
+                    acc["_input_tokens"] = 0
+                    acc["_cache_read_input_tokens"] = 0
+        else:
+            acc = state if state is not None else self._stream_tool_acc
 
         result: dict = {
             "content": "",
@@ -356,66 +378,98 @@ class AnthropicAdapter(BaseLLMAdapter):
 
         if chunk_type == "content_block_delta":
             delta = chunk.get("delta", {})
-            if delta.get("type") == "text_delta":
+            dtype = delta.get("type")
+            if dtype == "text_delta":
                 result["content"] = delta.get("text", "")
-            elif delta.get("type") == "input_json_delta":
+            elif dtype == "thinking_delta":
+                # Anthropic extended thinking：思考增量（模型开启 thinking 块时）
+                result["reasoning_content"] = delta.get("thinking", "")
+            elif dtype == "input_json_delta":
                 # 累积增量 JSON 片段
                 partial_json = delta.get("partial_json", "")
                 index = chunk.get("index", 0)
                 key = f"tool_{index}"
-                if key not in acc:
-                    acc[key] = {"partial": "", "id": "", "name": ""}
-                acc[key]["partial"] += partial_json
+                entry = acc.get(key)
+                if not isinstance(entry, dict):
+                    entry = {
+                        "partial": "", "id": "", "name": "",
+                        "index": index, "emitted": False,
+                    }
+                    acc[key] = entry
+                if not entry.get("emitted"):
+                    entry["partial"] += partial_json
 
         elif chunk_type == "content_block_start":
             block = chunk.get("content_block", {})
             if block.get("type") == "tool_use":
                 index = chunk.get("index", 0)
                 key = f"tool_{index}"
-                acc[key] = {
+                entry = {
                     "partial": "",
                     "id": block.get("id", ""),
                     "name": block.get("name", ""),
+                    "index": index,
+                    "emitted": False,
                 }
-                # 若 input 已完整下发（含空对象 {}——空参数工具调用）直接输出。
-                # ★ 用存在性判断 "input" in block 而非真值判断：空参数工具
-                #   （input={}）下 block.get("input") 为 {}，真值判断会漏掉
-                #   整个工具调用（消息序列缺 tool 消息 → 下一轮 API 400）。
-                # 注：Anthropic 官方流式中 start 事件要么携带完整 input（此后
-                # 无 input_json_delta，stop 时 partial 为空不会重复输出），
-                # 要么不带 input 走 delta 累积路径——两条路径互斥，不会重复。
-                if "input" in block and block.get("input") is not None:
+                acc[key] = entry
+                # 仅当 input 是**非空对象**时视为已完整下发（部分网关在
+                # start 中直接给完整参数）。Anthropic 官方流式的 start 事件
+                # 对工具调用固定携带 ``"input": {}`` 占位，随后再以
+                # input_json_delta 发送参数——把空 {} 当完整参数会提前产出
+                # 一个空工具调用，stop 时再产出完整参数 → 参数拼接成
+                # ``{}{...}`` 非法 JSON（工具调用流式失败根因）。
+                full_input = block.get("input")
+                if isinstance(full_input, dict) and full_input:
+                    entry["emitted"] = True
                     result["tool_calls"] = [{
-                        "id": block.get("id", ""),
-                        "name": block.get("name", ""),
-                        "arguments": block.get("input", {}),
+                        "index": index,
+                        "id": entry["id"],
+                        "name": entry["name"],
+                        "arguments": full_input,
                     }]
 
         elif chunk_type == "content_block_stop":
             index = chunk.get("index", 0)
             key = f"tool_{index}"
             acc_entry = acc.pop(key, None)
-            if acc_entry and acc_entry["partial"]:
-                try:
-                    arguments = json.loads(acc_entry["partial"])
-                except json.JSONDecodeError:
-                    arguments = {"raw": acc_entry["partial"]}
+            if isinstance(acc_entry, dict) and not acc_entry.get("emitted"):
+                partial = str(acc_entry.get("partial") or "")
+                if partial:
+                    try:
+                        arguments = json.loads(partial)
+                    except json.JSONDecodeError:
+                        arguments = {"raw": partial}
+                else:
+                    arguments = {}
+                if not isinstance(arguments, dict):
+                    arguments = {"value": arguments}
                 result["tool_calls"] = [{
-                    "id": acc_entry["id"],
-                    "name": acc_entry["name"],
+                    "index": index,
+                    "id": acc_entry.get("id", ""),
+                    "name": acc_entry.get("name", ""),
                     "arguments": arguments,
                 }]
 
         elif chunk_type == "message_delta":
             usage = chunk.get("usage", {})
-            if usage:
-                read = usage.get("cache_read_input_tokens", 0) or 0
-                plain = usage.get("input_tokens", 0) or 0
+            if isinstance(usage, dict) and usage:
+                plain = usage.get("input_tokens")
+                if plain is None:
+                    plain = acc.get("_input_tokens", 0)
+                read = usage.get("cache_read_input_tokens")
+                if read is None:
+                    read = acc.get("_cache_read_input_tokens", 0)
+                try:
+                    plain_i = int(plain or 0)
+                    read_i = int(read or 0)
+                    output_i = int(usage.get("output_tokens", 0) or 0)
+                except (TypeError, ValueError):
+                    plain_i = read_i = output_i = 0
                 result["usage"] = {
-                    "input": plain + read,
-                    "output": usage.get("output_tokens", 0),
-                    "input_cache_hit": read,
-                    "input_cache_miss": plain,
+                    "input": plain_i + read_i,
+                    "output": output_i,
+                    "input_cache_hit": read_i,
+                    "input_cache_miss": plain_i,
                 }
 
         return result

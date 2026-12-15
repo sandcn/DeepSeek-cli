@@ -23,7 +23,7 @@ import httpx
 from ..config import (
     HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, HTTP_WRITE_TIMEOUT,
     HTTP_MAX_CONNECTIONS, HTTP_MAX_CONNECTIONS_PER_HOST, HTTP_KEEP_ALIVE_TIMEOUT,
-    HTTP_ENABLE_POOL, HTTP_ENABLE_HTTP2, API_KEY,
+    HTTP_ENABLE_POOL, HTTP_ENABLE_HTTP2,
 )
 from .errors import (  # noqa: F401  （re-export 保持既有导入路径兼容）
     APIError, RateLimitError, ServerError, classify_http_error, classify_stream_error,
@@ -140,29 +140,50 @@ _api_key_warned = False
 _api_key_warned_lock = threading.Lock()
 
 
+def _current_api_key() -> str:
+    """当前生效档案的 API 密钥（每次读取，切换模型档案后立即生效）。
+
+    不能把 ``config.API_KEY`` 在模块导入时绑定成常量——``/models`` 切换档案
+    只更新当前生效档案指针与 RC，绑定值会继续使用旧密钥（切到 Anthropic
+    档案后仍带旧 key → 401）。
+    """
+    from .. import config as _cfg
+    return str(_cfg.API_KEY or "")
+
+
 def _headers() -> dict[str, str]:
     global _api_key_warned
-    if not API_KEY:
+    api_key = _current_api_key()
+    if not api_key:
         with _api_key_warned_lock:
             if not _api_key_warned:
                 _api_key_warned = True
                 _logger.warning("未设置 API 密钥。请在 /models 模型档案中填写 API 密钥。")
     return {
-        "Authorization": f"Bearer {API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
 
 def _headers_anthropic() -> dict[str, str]:
-    """构建 Anthropic API 请求头（x-api-key 认证 + anthropic-version）。"""
+    """构建 Anthropic API 请求头（x-api-key 认证 + anthropic-version）。
+
+    同时携带 ``Authorization: Bearer`` 与 ``api-key`` 兼容头：Anthropic 官方
+    以 ``x-api-key`` 为准，DeepSeek Anthropic 兼容端点支持 ``x-api-key`` /
+    ``Authorization``，MiMo Anthropic 兼容协议使用 ``api-key``——同时发送可
+    避免切换到兼容厂商时 401（各厂商均忽略不认识的请求头）。
+    """
     global _api_key_warned
-    if not API_KEY:
+    api_key = _current_api_key()
+    if not api_key:
         with _api_key_warned_lock:
             if not _api_key_warned:
                 _api_key_warned = True
                 _logger.warning("未设置 API 密钥。请在 /models 模型档案中填写 API 密钥。")
     return {
-        "x-api-key": API_KEY,
+        "x-api-key": api_key,
+        "api-key": api_key,
+        "Authorization": f"Bearer {api_key}",
         "anthropic-version": "2023-06-01",
         "Content-Type": "application/json",
     }
@@ -238,6 +259,34 @@ def _has_finish_reason(chunk: dict) -> bool:
         return False
 
 
+#: 各协议的流终止事件类型（非 OpenAI 兼容协议没有 finish_reason）。
+_TERMINAL_EVENT_TYPES = frozenset({
+    "message_stop",                          # Anthropic Messages API
+    "response.completed",                    # OpenAI Responses API
+    "response.incomplete",
+    "response.failed",
+})
+
+
+def is_stream_terminal_event(chunk: dict) -> bool:
+    """chunk 是否表示 SSE 流结束（应在 yield 当前 chunk 后停止迭代）。
+
+    覆盖三类协议：
+
+    - OpenAI / DeepSeek：非空 ``choices[0].finish_reason``；
+    - Anthropic：``{"type": "message_stop"}``（官方消息流终止事件；不发送
+      ``[DONE]``，若连接不主动关闭会一直等到 120s 空闲超时 → 「切换
+      Anthropic 后流式卡住」）；
+    - Responses：``response.completed`` / ``response.incomplete`` /
+      ``response.failed``（部分兼容网关发完终态后不关闭连接）。
+    """
+    if not isinstance(chunk, dict):
+        return False
+    if _has_finish_reason(chunk):
+        return True
+    return str(chunk.get("type") or "") in _TERMINAL_EVENT_TYPES
+
+
 # ── 公开接口 ────────────────────────────────────────────────
 
 async def chat_completions_async(
@@ -287,10 +336,18 @@ async def chat_completions_async_anthropic(
     base_url: str | None = None,
     **extra: Any,
 ) -> dict | AsyncIterator[dict]:
-    """异步调用 Anthropic /v1/messages 接口。
+    """异步调用 Anthropic Messages 接口。
 
-    使用 x-api-key 头和 /v1/messages 端点，区别于 OpenAI 的
-    Bearer token + /v1/chat/completions 格式。
+    使用 x-api-key 头和 ``.../v1/messages`` 端点，区别于 OpenAI 的
+    Bearer token + ``.../chat/completions`` 格式。
+
+    ``base_url`` 缺省时读取当前生效模型档案的 ``BASE_URL``（动态读取，
+    切换模型档案后立即生效）；其为各厂商 Anthropic 兼容 base（如
+    ``https://api.deepseek.com/anthropic`` / ``https://open.bigmodel.cn/api/anthropic``
+    / ``https://api.anthropic.com/v1``），经
+    :func:`config.model_profiles.anthropic_messages_url` 补全为实际请求端点
+    （``.../v1/messages``；base 已带 ``/v1`` 时补 ``/messages``；已是完整
+    ``.../messages`` 端点时幂等）。
 
     非流式返回解析后的 JSON dict；
     流式返回 async generator，逐个 yield 解析后的 chunk dict。
@@ -305,8 +362,15 @@ async def chat_completions_async_anthropic(
                     if k not in ("model", "messages", "stream", "tools")})
 
     from .. import config as _cfg
-    api_base = (base_url or _cfg.BASE_URL).rstrip("/")
-    url = f"{api_base}/messages"
+    from ..config.model_profiles import anthropic_messages_url
+
+    effective_base = str(base_url or _cfg.BASE_URL or "").strip()
+    url = anthropic_messages_url(effective_base)
+    if not url:
+        raise APIError(
+            400,
+            "未配置 Anthropic API 接口地址：请在 /models 中为该模型填写接口地址",
+        )
     headers = _headers_anthropic()
 
     if not stream:
@@ -482,11 +546,11 @@ async def _stream_iter_async(
                     error_payload = parsed.get("error") if isinstance(parsed, dict) else None
                     if error_payload:
                         raise classify_stream_error({"error": error_payload})
-                    # finish_reason 结束检查：非空时置 stop（先 yield 当前 chunk
-                    # 再结束，确保最后一个 delta 被下游处理）。覆盖完整行与残余
-                    # 行两条解析路径；对不发送 [DONE] 且连接不关闭的服务端，
+                    # 流结束事件检查：finish_reason / Anthropic message_stop /
+                    # Responses 终态（先 yield 当前 chunk 再结束，确保最后一个
+                    # delta 被下游处理）。对不发送 [DONE] 且连接不关闭的服务端，
                     # 避免流挂起至空闲超时。
-                    return parsed, True, _has_finish_reason(parsed)
+                    return parsed, True, is_stream_terminal_event(parsed)
 
                 # ★ 2026-10-13 修复（「模型返回空响应（无正文、无推理、无工具
                 #   调用）」根因）：官方 API 的 SSE 响应带 ``Content-Encoding:
@@ -515,7 +579,8 @@ async def _stream_iter_async(
                 # 循环结束后残余 buffer（尾部 data 行无 \n，原实现从不解析）——
                 # 修复尾 token 丢失：残余行按与完整行相同逻辑处理（含 [DONE]/
                 # finish_reason 结束检查；解析失败按既有策略跳过，不抛错）。
-                if buffer:
+                # 已命中终止事件（done=True）时不再解析残余（终止后的事件忽略）。
+                if buffer and not done:
                     line_bytes = buffer.rstrip(b"\r\n")
                     buffer = b""
                     parsed, should_yield, stop = _process_sse_line(line_bytes)

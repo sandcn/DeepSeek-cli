@@ -11,13 +11,19 @@ from __future__ import annotations
 API_TYPE_CHAT_COMPLETIONS = "completions"
 #: 模型档案 API 类型：OpenAI Responses API。
 API_TYPE_RESPONSES = "responses"
+#: 模型档案 API 类型：Anthropic Messages API（``/messages``）。
+API_TYPE_ANTHROPIC = "anthropic"
 
 #: 允许的 API 类型（顺序即 /models 选择界面顺序：默认项在前）。
-API_TYPES: tuple[str, ...] = (API_TYPE_CHAT_COMPLETIONS, API_TYPE_RESPONSES)
+API_TYPES: tuple[str, ...] = (
+    API_TYPE_CHAT_COMPLETIONS,
+    API_TYPE_RESPONSES,
+    API_TYPE_ANTHROPIC,
+)
 
 
 def normalize_api_type(value) -> str:
-    """模型档案 API 类型 → ``"completions"`` / ``"responses"``。
+    """模型档案 API 类型 → ``"completions"`` / ``"responses"`` / ``"anthropic"``。
 
     缺失 / 空值 / 非法值一律回退默认 ``"completions"``——历史档案没有该
     字段时行为与旧版完全一致（继续走 Chat Completions 端点）。
@@ -37,6 +43,7 @@ def normalize_multimodal(value) -> str:
 __all__ = [
     "API_TYPE_CHAT_COMPLETIONS",
     "API_TYPE_RESPONSES",
+    "API_TYPE_ANTHROPIC",
     "API_TYPES",
     "normalize_api_type",
     "normalize_multimodal",

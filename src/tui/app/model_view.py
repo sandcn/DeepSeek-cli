@@ -83,6 +83,8 @@ from src.tui.ink.hooks import use_input, usePaste, use_memo
 from src.tui.ink.helpers import truncate_runs, truncate_runs_ellipsis
 from src.tui.ink.widgets.listview import ListView
 from src.config.model_profiles import (
+    API_TYPE_ANTHROPIC,
+    API_TYPE_CHAT_COMPLETIONS,
     API_TYPE_RESPONSES,
     FIELD_KEYS,
     PROFILE_FIELDS,
@@ -90,6 +92,7 @@ from src.config.model_profiles import (
     api_type_choices,
     base_url_for_api_type,
     build_model_entries,
+    default_anthropic_base_url,
     default_base_url,
     empty_profile,
     field_by_key,
@@ -99,6 +102,7 @@ from src.config.model_profiles import (
     multimodal_choices,
     normalize_api_type,
     normalize_profile,
+    profile_api_type,
     provider_choices,
     provider_model_choices,
     reasoning_effort_choices,
@@ -151,6 +155,19 @@ _SEARCH_QUERY_MAX = 200
 #: 带内置模型候选的字段（「模型名」——候选按当前提供商给出，见
 #: ``config.model_profiles.provider_model_choices``）。
 _MODEL_FIELD = "model"
+
+#: API 类型短标签（列表详情行展示）。
+_API_TYPE_SHORT_LABELS: dict = {
+    API_TYPE_RESPONSES: "API Responses",
+    API_TYPE_ANTHROPIC: "API Anthropic",
+}
+
+#: API 类型说明（选择确认提示）。
+_API_TYPE_COMMIT_DESCS: dict = {
+    API_TYPE_CHAT_COMPLETIONS: "Completions API — /chat/completions（默认）",
+    API_TYPE_RESPONSES: "Responses API — /responses",
+    API_TYPE_ANTHROPIC: "Anthropic API — /messages（Anthropic Messages 协议）",
+}
 
 
 def _viewport_rows() -> int:
@@ -275,10 +292,17 @@ def _copy_entry(mv, entry) -> None:
 
 
 def _current_provider() -> str:
-    """当前生效的提供商（读 RC；异常回退空串）。"""
+    """当前生效档案的提供商（异常回退空串）。
+
+    ★ 修复（「切换 Anthropic 后接口地址没切换」根因之一）：此前读 RC 顶层
+    ``provider`` 键——该键已在旧配置清理中移除，恒为空串，导致新增表单
+    默认 provider 恒回退 deepseek，以及 API 类型切换时的 provider 兜底失效
+    （base_url 为空时无从推导 Anthropic 默认地址）。改为按模型档案取当前
+    生效档案的 provider（与 LLM 访问参数唯一来源一致）。
+    """
     try:
-        from src.config.loader import get_rc
-        return str(get_rc().get("provider", "") or "")
+        from src.config.model_profiles import current_provider
+        return str(current_provider() or "")
     except Exception:
         return ""
 
@@ -410,13 +434,40 @@ def _start_form(mv, entry=None) -> None:
         provider = _current_provider() or "deepseek"
         values = empty_profile()
         values["provider"] = provider
-        values["base_url"] = default_base_url(provider)
+        # Anthropic 提供商默认走 Anthropic Messages 协议（显式写 api_type，
+        # 避免自定义模型名时按模型名路由到 OpenAI 兼容适配器）。
+        api_type_value = (
+            API_TYPE_ANTHROPIC if provider == "anthropic"
+            else API_TYPE_CHAT_COMPLETIONS
+        )
+        values["api_type"] = api_type_value
+        base = default_base_url(provider)
+        values["base_url"] = (
+            base_url_for_api_type(base, api_type_value, provider=provider)
+            if base else ""
+        )
         mv.form_values = values
     else:
         mv.form_is_new = False
         mv.form_index = entry.get("index")
         for key in FIELD_KEYS:
             mv.form_values[key] = "" if entry.get(key) is None else str(entry.get(key))
+        # 按档案实际 API 类型回填表单（旧 anthropic 档案 api_type 缺失时按
+        # Anthropic API 处理），并把接口地址规范化到对应厂商端点（如
+        # deepseek 的 chat 地址 → ``https://api.deepseek.com/anthropic``，
+        # Anthropic 官方 ``.../v1`` → 保持）——与请求层实际使用的地址一致，
+        # 避免编辑时看到的地址与切换 API 类型后的地址不一致（空地址保持空
+        # = 用提供商默认地址）。
+        api_type_value = profile_api_type(mv.form_values)
+        mv.form_values["api_type"] = api_type_value
+        provider_value = str(mv.form_values.get("provider") or "").strip()
+        base_url = str(mv.form_values.get("base_url") or "").strip()
+        if base_url and api_type_value != API_TYPE_CHAT_COMPLETIONS:
+            normalized_url = base_url_for_api_type(
+                base_url, api_type_value, provider=provider_value,
+            )
+            if normalized_url:
+                mv.form_values["base_url"] = normalized_url
     # 补全缺失字段
     values = dict(mv.form_values or {})
     for key in FIELD_KEYS:
@@ -491,27 +542,49 @@ def _commit_select(mv) -> None:
     values = dict(mv.form_values or {})
     values[key] = value
     base_url_note = ""
+    api_type_note = ""
     if key == "provider":
         # 接口地址按提供商自动给定（用户无需输入；仍可在表单里修改）。
-        # 当前 API 类型为 responses 时同步给 responses 端点，保证地址与类型一致。
+        # 选择 Anthropic 提供商时**无条件**切到 Anthropic API 与
+        # ``/messages`` 端点——无论此前 API 类型是 completions 还是
+        # responses（responses 在 anthropic 下无法保存且端点不存在；此前只在
+        # completions 时切换，导致「切换 Anthropic 后接口地址仍是
+        # .../responses」）。
+        api_type_value = normalize_api_type(values.get("api_type", ""))
+        if value == "anthropic" and api_type_value != API_TYPE_ANTHROPIC:
+            api_type_value = API_TYPE_ANTHROPIC
+            values["api_type"] = api_type_value
+            api_type_note = " · API 类型已设为 Anthropic API"
         base = default_base_url(value)
-        if normalize_api_type(values.get("api_type", "")) == API_TYPE_RESPONSES:
-            base = base_url_for_api_type(base, API_TYPE_RESPONSES)
+        if base and api_type_value != API_TYPE_CHAT_COMPLETIONS:
+            base = base_url_for_api_type(base, api_type_value, provider=value)
         values["base_url"] = base
+        if base:
+            base_url_note = f" · 接口地址已更新为 {base}"
     elif key == "api_type":
         # API 类型 ↔ 接口地址联动（2026-12-01 用户需求「选择对应的 api 完成后，
-        # 对应的接口地址也要改变」）：completions ↔ responses 端点互转。
+        # 对应的接口地址也要改变」）：completions ↔ responses ↔ anthropic
+        # 端点互转。
         provider = str(values.get("provider", "") or "").strip()
         if not provider:
             provider = (
                 infer_provider(str(values.get("model", "") or ""))
                 or _current_provider()
             )
-        current_url = str(values.get("base_url", "") or "").strip()
+        original_url = str(values.get("base_url", "") or "").strip()
+        current_url = original_url
         if not current_url:
             current_url = default_base_url(provider)
-        new_url = base_url_for_api_type(current_url, value)
-        if new_url and new_url != current_url:
+        if not current_url and normalize_api_type(value) == API_TYPE_ANTHROPIC:
+            # provider 未知/custom 且地址为空：选 Anthropic 时兜底厂商默认
+            # Anthropic base（DeepSeek/智谱/MiMo/官方），保证接口地址字段
+            # 自动切到对应地址。
+            current_url = (
+                default_anthropic_base_url(provider)
+                or default_anthropic_base_url("anthropic")
+            )
+        new_url = base_url_for_api_type(current_url, value, provider=provider)
+        if new_url and new_url != original_url:
             values["base_url"] = new_url
             base_url_note = f" · 接口地址已更新为 {new_url}"
     mv.form_values = values
@@ -521,18 +594,17 @@ def _commit_select(mv) -> None:
         # 模型名候选引导：进入「模型名」字段后可按 ↑/↓ 从该提供商内置模型选择
         count = len(provider_model_choices(value))
         mv.message = (
-            f"提供商: {value} · 进入「模型名」可按 ↑/↓ 从 {count} 个内置模型选择"
+            f"提供商: {value}{api_type_note}{base_url_note} · 进入「模型名」可按 ↑/↓ 从 {count} 个内置模型选择"
             if count
-            else f"提供商: {value}（该提供商无内置模型，直接输入模型名）"
+            else f"提供商: {value}{api_type_note}{base_url_note}（该提供商无内置模型，直接输入模型名）"
         )
     elif key == "reasoning_effort":
         mv.message = f"思考级别: {value or '沿用全局默认'}"
     elif key == "api_type":
-        mv.message = (
-            f"API 类型: {value}"
-            f"（{'Responses API — /responses' if value == 'responses' else 'Completions API — /chat/completions（默认）'}）"
-            f"{base_url_note}"
+        desc = _API_TYPE_COMMIT_DESCS.get(
+            normalize_api_type(value), _API_TYPE_COMMIT_DESCS[API_TYPE_CHAT_COMPLETIONS],
         )
+        mv.message = f"API 类型: {value}（{desc}）{base_url_note}"
     elif key == "temperature":
         # 记录提示：温度是否真的生效（思考模式开启时 DeepSeek 忽略温度）
         mv.message = _temperature_warning()
@@ -817,10 +889,10 @@ def _detail_runs(entry, width: int) -> list:
     multimodal = str(entry.get("multimodal", "false") or "false").strip().lower()
     runs.append(StyledRun(sep, _S_DETAIL_SEP))
     runs.append(StyledRun(f"多模态读图 {multimodal}", _S_DETAIL_LABEL))
-    api_type = str(entry.get("api_type", "completions") or "completions").strip().lower()
+    api_type = normalize_api_type(entry.get("api_type", "completions"))
     runs.append(StyledRun(sep, _S_DETAIL_SEP))
     runs.append(StyledRun(
-        "API Responses" if api_type == "responses" else "API Completions",
+        _API_TYPE_SHORT_LABELS.get(api_type, "API Completions"),
         _S_DETAIL_LABEL,
     ))
     provider = str(entry.get("provider") or "")

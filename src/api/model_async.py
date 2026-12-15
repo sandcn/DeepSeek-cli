@@ -33,6 +33,20 @@ from ..core.attachments import resolve_attachment_blocks
 _logger = logging.getLogger(__name__)
 
 
+def _select_request_adapter(api_type: str, model: str):
+    """按当前生效档案的 API 类型选择请求适配器。
+
+    ``api_type == "anthropic"`` 时强制使用 ``AnthropicAdapter``（消息转换 /
+    流式解析均按 Anthropic Messages 协议），不再依赖模型名路由——支持任意
+    模型名 / provider 下显式选择 Anthropic API；其余类型沿用模型名路由
+    （保留历史 anthropic 档案按 ``claude`` 模型名走 Anthropic 的兼容路径）。
+    """
+    if api_type == "anthropic":
+        from .adapters.anthropic import AnthropicAdapter
+        return AnthropicAdapter()
+    return get_adapter(model)
+
+
 def _optimize_messages_for_upload(messages: list) -> dict:
     """上传前图片瘦身（「一切皆插件」：内核 ``ctx.multimodal`` 优先，回退直接调用）。
 
@@ -86,7 +100,8 @@ async def call_model_async(
             provider 不发送该字段；Anthropic 使用其最大输出常量）。
     """
     model = model or MODEL
-    adapter = get_adapter(model)
+    api_type = _effective_api_type()
+    adapter = _select_request_adapter(api_type, model)
     messages_copy = copy.deepcopy(messages)
     messages_copy = adapter.prepare_messages(messages_copy, model)
     # 附件图片引用 → image_url data URI（只作用于发送副本，存档保留引用）。
@@ -122,7 +137,8 @@ async def call_model_sync_async(
     不做无限重试）。
     """
     model = model or MODEL
-    adapter = get_adapter(model)
+    api_type = _effective_api_type()
+    adapter = _select_request_adapter(api_type, model)
     messages_copy = copy.deepcopy(messages)
     messages_copy = adapter.prepare_messages(messages_copy, model)
     # 附件图片引用 → image_url data URI（同 call_model_async）。
@@ -216,8 +232,8 @@ async def _call_sync_async(
     if await is_interrupted_async():
         return "", "(已中断)", {"input": 0, "output": 0}, []
 
-    adapter = get_adapter(model)
     api_type = _effective_api_type()
+    adapter = _select_request_adapter(api_type, model)
 
     start_time = time.monotonic()
     if api_type == "responses":
@@ -234,9 +250,10 @@ async def _call_sync_async(
             model=model,
             tools=tools,
         )
-        if getattr(adapter, '_protocol', '') == 'anthropic':
-            response = await chat_completions_async_anthropic(
-                base_url=adapter._base_url, **kwargs)
+        if api_type == "anthropic" or getattr(adapter, '_protocol', '') == 'anthropic':
+            # 不传 adapter._base_url（适配器默认值）——客户端读取当前生效
+            # 档案 BASE_URL 并规范化 .../messages 端点。
+            response = await chat_completions_async_anthropic(**kwargs)
         else:
             response = await chat_completions_async(**kwargs)
     api_duration = time.monotonic() - start_time
