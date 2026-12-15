@@ -1290,7 +1290,7 @@ metadata:                        # 可选，任意附加元数据
 ```
 
 3. **用户 `/name` 手势** — 消息中以词边界输入 `/code-review` 即直接加载该技能（仅 `user-invocable` 技能），正文以 `<skill_content>` user 消息注入会话。路径（`/usr/bin`）、分数（`5/8`）、URL 不会误匹配。
-4. **`/skill` 命令** — 管理技能：`/skill list`（含 installed）/ `/skill info <名>` / `/skill refresh`（技能变更后自动重建系统提示词）。
+4. **`/skill` 命令** — 管理技能：`/skill list`（含 installed）/ `/skill info <名>` / `/skill refresh`（技能变更后自动重建系统提示词）。TUI 中 `/skill` 打开技能浏览器：`a` 新增技能、`e` 编辑选中技能（表单逐项编辑名称/描述/何时使用/调用开关/正文，正文按 Enter 用 `$EDITOR` 编辑；`s` 保存并写回 SKILL.md，改名同步重命名文件/目录）、`i`/`u`/`x` 安装/更新/卸载。
 
 ### 从 GitHub 安装技能
 
@@ -1328,6 +1328,7 @@ metadata:                        # 可选，任意附加元数据
 | `models.py` | 数据结构、kebab-case 校验、调用策略（InvocationPolicy） |
 | `frontmatter.py` | YAML frontmatter 解析（零依赖内置解析器，PyYAML 存在时优先） |
 | `discovery.py` | 技能根扫描（目录包 / 扁平 Markdown / 单技能根） |
+| `store.py` | 技能文件写入（新增目录包 / 编辑 / 改名重命名 / 保留额外 frontmatter） |
 | `registry.py` | 注册表：多根合并、rank 裁决、mtime 缓存、运行时注册 |
 | `render.py` | `<skill_content>` 规范渲染（工具结果与手势注入同形） |
 | `prompt_section.py` | 系统提示词技能章节（环境信息之后注入一次，主 Agent 与 SubAgent 均注入） |

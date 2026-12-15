@@ -80,8 +80,38 @@ def _do_skill_op(report: dict) -> str:
     return ""
 
 
+def _tick_refresh(state) -> None:
+    """刷新技能列表（组件 refresh_seq 变化）：失效缓存 → 重建条目 → 定位。
+
+    - 组件侧保存成功（新增 / 编辑 / 改名）已写入结果消息（如「已保存技能 x」）
+      时不覆盖为「已刷新」；
+    - 组件保存后设置 ``focus_name`` 时选中该技能并清空（改名后定位新名）。
+    """
+    try:
+        from ...skills import default_registry
+
+        default_registry().invalidate()
+    except Exception:
+        _logger.debug("忽略异常（best-effort 路径）", exc_info=True)
+    state.entries = _build_skill_entries()
+    focus_name = str(getattr(state, "focus_name", "") or "")
+    if focus_name:
+        for idx, entry in enumerate(state.entries):
+            if isinstance(entry, dict) and str(entry.get("name", "")) == focus_name:
+                state.selected = idx
+                break
+        state.focus_name = ""
+    if not state.status_message or state.status_message == "已刷新":
+        state.status_message = "已刷新"
+
+
 def _open_skill_ui(ctx) -> bool:
-    """打开全屏技能浏览器视图（有 ChatUI 时）。返回是否已打开处理。"""
+    """打开全屏技能浏览器视图（有 ChatUI 时）。返回是否已打开处理。
+
+    视图内操作（install / update / remove）经 ``applied_seq`` 回传由 tick
+    执行；新增 / 编辑保存由视图经 ``src.skills.store`` 同步落盘后递增
+    ``refresh_seq``，由本线程失效缓存并重建列表。
+    """
     from ..adapters.ui_runtime import get_skill_view_state_cls
     from ._view_opener import open_fullscreen_view
 
@@ -94,14 +124,7 @@ def _open_skill_ui(ctx) -> bool:
     def tick(state) -> bool:
         if state.refresh_seq > refresh_seq["v"]:
             refresh_seq["v"] = state.refresh_seq
-            try:
-                from ...skills import default_registry
-
-                default_registry().invalidate()
-            except Exception:
-                _logger.debug("忽略异常（best-effort 路径）", exc_info=True)
-            state.entries = _build_skill_entries()
-            state.status_message = "已刷新"
+            _tick_refresh(state)
             return False
         if state.applied_seq > applied_seq["v"]:
             applied_seq["v"] = state.applied_seq
@@ -131,4 +154,4 @@ def open_skill_ui_safe(ctx) -> bool:
         return False
 
 
-__all__ = ["open_skill_ui_safe", "_build_skill_entries", "_open_skill_ui"]
+__all__ = ["open_skill_ui_safe", "_build_skill_entries", "_open_skill_ui", "_tick_refresh"]

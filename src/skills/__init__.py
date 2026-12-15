@@ -49,6 +49,14 @@ from .models import (
 from .prompt_section import build_skills_prompt_section
 from .registry import SkillRegistry, default_registry, reset_default_registry
 from .render import escape_text, render_skill_content
+from .store import (
+    SkillStoreError,
+    create_skill,
+    load_skill_extra,
+    render_skill_markdown,
+    update_skill,
+    validate_skill_fields,
+)
 
 __all__ = [
     "GithubSkillInstaller",
@@ -59,8 +67,10 @@ __all__ = [
     "SkillDefinition",
     "SkillInstallError",
     "SkillRegistry",
+    "SkillStoreError",
     "SkillSummary",
     "build_skills_prompt_section",
+    "create_skill",
     "default_registry",
     "escape_text",
     "inject_skill_gestures",
@@ -69,9 +79,13 @@ __all__ = [
     "is_user_invocable",
     "parse_frontmatter",
     "parse_github_spec",
+    "load_skill_extra",
     "parse_skill_file",
     "render_skill_content",
+    "render_skill_markdown",
     "reset_default_registry",
     "scan_skill_gestures",
     "scan_skill_root",
+    "update_skill",
+    "validate_skill_fields",
 ]

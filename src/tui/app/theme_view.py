@@ -52,6 +52,7 @@ from ._view_common import (
     run_search,
     split_panes,
     status_runs,
+    text_input_event,
     viewport_rows,
 )
 
@@ -460,56 +461,14 @@ def _set_edit_slot(tv, slot: int, vh: int) -> None:
 def _edit_text_event(event, value: str, cursor: int, max_len: int) -> tuple[str, int, str]:
     """单行文本输入通用按键处理（颜色输入 / 新主题名输入共用）。
 
+    实现收敛到 ``_view_common.text_input_event``（与技能编辑表单共用
+    同一套输入语义，避免两份漂移的按键处理）。
+
     Returns:
         ``(value, cursor, action)``——action 为 ``"edit"``（继续输入）、
         ``"confirm"``（Enter 提交）或 ``"cancel"``（Esc 取消）。
     """
-    kind = getattr(event, "kind", "")
-    ch = getattr(event, "char", "") or ""
-    if kind == "escape" or (kind == "ctrl_key" and ch == "\x1b"):
-        return value, cursor, "cancel"
-    cur = _clamp_int(cursor, 0, len(value))
-    if kind == "ctrl_key":
-        if ch == "\x15":  # Ctrl+U
-            return "", 0, "edit"
-        if ch == "\x01":  # Ctrl+A
-            return value, 0, "edit"
-        if ch == "\x05":  # Ctrl+E
-            return value, len(value), "edit"
-        return value, cur, "edit"
-    if kind == "enter":
-        return value, cur, "confirm"
-    if kind == "char":
-        if ch and "\n" not in ch and "\r" not in ch and len(value) < max_len:
-            return value[:cur] + ch + value[cur:], cur + 1, "edit"
-        return value, cur, "edit"
-    if kind == "backspace":
-        if cur > 0:
-            return value[:cur - 1] + value[cur:], cur - 1, "edit"
-        return value, cur, "edit"
-    if kind == "delete":
-        # InputParser 将 Ctrl+U(2)/Ctrl+K(3)/Ctrl+W(1) 统一解析为 delete + modifier。
-        modifier = getattr(event, "modifier", 0) or 0
-        if modifier == 2:  # Ctrl+U：删至行首
-            return value[cur:], 0, "edit"
-        if modifier == 3:  # Ctrl+K：删至行尾
-            return value[:cur], cur, "edit"
-        if modifier == 1:  # Ctrl+W：删前一词
-            head = value[:cur].rstrip()
-            cut = head.rfind(" ") + 1
-            return head[:cut] + value[cur:], cut, "edit"
-        if cur < len(value):
-            return value[:cur] + value[cur + 1:], cur, "edit"
-        return value, cur, "edit"
-    if kind == "arrow_left":
-        return value, max(0, cur - 1), "edit"
-    if kind == "arrow_right":
-        return value, min(len(value), cur + 1), "edit"
-    if kind == "home":
-        return value, 0, "edit"
-    if kind == "end":
-        return value, len(value), "edit"
-    return value, cur, "edit"
+    return text_input_event(event, value, cursor, max_len)
 
 
 def _handle_color_input(event, tv) -> bool:

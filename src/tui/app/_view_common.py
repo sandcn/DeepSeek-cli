@@ -51,6 +51,7 @@ __all__ = [
     "pad_to_width",
     "memo_key",
     "use_data_refresher",
+    "text_input_event",
     "SEARCH_QUERY_MAX",
     # 兼容面：ink 侧截断辅助 re-export
     "truncate_runs",
@@ -336,6 +337,74 @@ def handle_search_input(event, state: ListViewState, *,
                 state.search_query = q + ch
         return "consume"
     return "consume"
+
+
+def text_input_event(event, value: str, cursor: int, max_len: int) -> tuple[str, int, str]:
+    """单行文本输入通用按键处理（字段输入 / 颜色输入 / 名称输入共用）。
+
+    支持字符插入、退格 / Delete（含 Ctrl+U / Ctrl+K / Ctrl+W 删词）、
+    ←/→ / Home/End 光标移动、Ctrl+U/A/E。
+
+    Args:
+        event: 输入事件（读 ``kind`` / ``char`` / ``modifier``）。
+        value: 当前输入缓冲文本。
+        cursor: 当前光标位置（0..len，越界会被钳制）。
+        max_len: 输入缓冲上限（字符数）。
+
+    Returns:
+        ``(value, cursor, action)``——action 为 ``"edit"``（继续输入）、
+        ``"confirm"``（Enter 提交）或 ``"cancel"``（Esc 取消）。
+    """
+    kind = getattr(event, "kind", "")
+    ch = getattr(event, "char", "") or ""
+    if kind == "escape" or (kind == "ctrl_key" and ch == "\x1b"):
+        return value, cursor, "cancel"
+    try:
+        cur = int(cursor)
+    except (TypeError, ValueError, OverflowError):
+        cur = len(value)
+    cur = max(0, min(cur, len(value)))
+    if kind == "ctrl_key":
+        if ch == "\x15":  # Ctrl+U
+            return "", 0, "edit"
+        if ch == "\x01":  # Ctrl+A
+            return value, 0, "edit"
+        if ch == "\x05":  # Ctrl+E
+            return value, len(value), "edit"
+        return value, cur, "edit"
+    if kind == "enter":
+        return value, cur, "confirm"
+    if kind == "char":
+        if ch and "\n" not in ch and "\r" not in ch and len(value) < max_len:
+            return value[:cur] + ch + value[cur:], cur + 1, "edit"
+        return value, cur, "edit"
+    if kind == "backspace":
+        if cur > 0:
+            return value[:cur - 1] + value[cur:], cur - 1, "edit"
+        return value, cur, "edit"
+    if kind == "delete":
+        # InputParser 将 Ctrl+U(2)/Ctrl+K(3)/Ctrl+W(1) 统一解析为 delete + modifier。
+        modifier = getattr(event, "modifier", 0) or 0
+        if modifier == 2:  # Ctrl+U：删至行首
+            return value[cur:], 0, "edit"
+        if modifier == 3:  # Ctrl+K：删至行尾
+            return value[:cur], cur, "edit"
+        if modifier == 1:  # Ctrl+W：删前一词
+            head = value[:cur].rstrip()
+            cut = head.rfind(" ") + 1
+            return head[:cut] + value[cur:], cut, "edit"
+        if cur < len(value):
+            return value[:cur] + value[cur + 1:], cur, "edit"
+        return value, cur, "edit"
+    if kind == "arrow_left":
+        return value, max(0, cur - 1), "edit"
+    if kind == "arrow_right":
+        return value, min(len(value), cur + 1), "edit"
+    if kind == "home":
+        return value, 0, "edit"
+    if kind == "end":
+        return value, len(value), "edit"
+    return value, cur, "edit"
 
 
 def char_of(event) -> str:

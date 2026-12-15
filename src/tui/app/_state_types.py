@@ -994,6 +994,18 @@ class SkillViewState(ListViewState):
         input_cursor: 输入光标（0..len）。
         busy: 是否有操作正在进行（命令线程置位；运行中拒绝新操作）。
         refresh_seq: 刷新计数（组件递增，命令线程据此重读技能列表）。
+        editing: 是否处于新增 / 编辑技能表单（a 新增 / e 编辑进入）。
+        edit_mode: 表单子模式（"form"=字段列表；"field"=当前字段单行输入）。
+        form_values: 表单字段值（name/description/when_to_use/
+            model_invocable/user_invocable/content）。
+        form_selected: 表单当前选中字段索引。
+        form_edit_value: 字段输入缓冲（字符累积/退格删除）。
+        form_edit_cursor: 字段输入光标位置（0..len）。
+        form_is_new: 是否新增（决定保存时 create_skill 还是 update_skill）。
+        form_target: 编辑中的原技能名（新增时 ""；保存时作为改名旧名）。
+        form_path: 编辑中的技能文件路径（新增时 ""）。
+        edit_error: 表单校验 / 保存错误提示（空串不渲染）。
+        focus_name: 保存后待定位的技能名（命令线程刷新列表后选中并清空）。
     """
 
     entries: list = field(default_factory=list)
@@ -1004,6 +1016,17 @@ class SkillViewState(ListViewState):
     input_cursor: int = 0
     busy: bool = False
     refresh_seq: int = 0
+    editing: bool = False
+    edit_mode: str = ""
+    form_values: dict = field(default_factory=dict)
+    form_selected: int = 0
+    form_edit_value: str = ""
+    form_edit_cursor: int = 0
+    form_is_new: bool = False
+    form_target: str = ""
+    form_path: str = ""
+    edit_error: str = ""
+    focus_name: str = ""
 
 
 @dataclass
