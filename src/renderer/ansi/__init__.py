@@ -2064,9 +2064,20 @@ class AnsiStreamRenderer:
         else:
             full_lines, reset_rows = self._code_lines_from_content(token.content or "")
 
+        # 逻辑总行数 = 解析器预览缓冲丢弃的最旧行 + 当前仍保留的行。
+        # ``full_lines`` 是滑窗后的尾部窗口（行号从 ``dropped + 1`` 起），
+        # 与 ``_committed_code_lines``（块内绝对已提交行数）不在同一坐标系
+        # ——修复前直接 ``skip = min(committed, len(full_lines))``，当
+        # ``dropped > 0`` 时会跳过尚未提交的行（甚至把预览全部吞掉）。
+        total_source_lines = dropped + len(full_lines)
         # 超长代码块的分段提交：已提交的前 skip 行由 committed 显示，预览只
         # 呈现尚未提交的尾部（否则同一批行在 committed 与 preview 中重复显示）。
-        skip = min(self._committed_code_lines, len(full_lines))
+        # 已提交行在 ``full_lines`` 坐标系中的偏移 = committed - dropped。
+        skip = self._committed_code_lines - dropped
+        if skip < 0:
+            skip = 0
+        elif skip > len(full_lines):
+            skip = len(full_lines)
         src_lines = full_lines[skip:] if skip else full_lines
         hl_raw = token.meta.get("highlight_lines") or ()
         hl = list(hl_raw) if hl_raw else None
@@ -2075,7 +2086,7 @@ class AnsiStreamRenderer:
         lineno_step = int(token.meta.get("lineno_step", 1) or 1)
         # 行号列宽随总行数位数变化（2→3 位时历史行需重建以保持对齐）——
         # 纳入缓存键，宽度变化时整体重渲染一次（跨越 99/999 行的罕见时刻）。
-        num_width = (self._code_num_width(skip + len(full_lines),
+        num_width = (self._code_num_width(total_source_lines,
                                           lineno_start, lineno_step)
                      if linenos else 0)
         # 首行纳入缓存键：内容「滑窗」（列表项内块级预览截断为尾部窗口）时
@@ -2117,8 +2128,9 @@ class AnsiStreamRenderer:
         #   预览滞后不超过尾部窗口的一半）。中等长度行（数 KB 级）保持逐帧
         #   实时——「活动行最新内容可见」的契约不受影响；提交路径始终完整渲染。
         if self._code_active_throttled(n, src_lines):
-            return self._code_preview_output(rows, skip, title, lang, dropped,
-                                             closed)
+            return self._code_preview_output(
+                rows, skip, title, lang, dropped, closed,
+                total_source_lines, self._committed_code_lines)
         changed = False
         if len(rows) > stable_prev:
             del rows[stable_prev:]
@@ -2134,9 +2146,9 @@ class AnsiStreamRenderer:
                     _code.highlight_code_lines(
                         src_lines[stable_prev:stable_new], lang, self._code_theme,
                         highlight_lines=hl,
-                        start_index=skip + stable_prev + 1,
+                        start_index=dropped + skip + stable_prev + 1,
                         linenos=linenos,
-                        total_lines=skip + len(src_lines),
+                        total_lines=total_source_lines,
                         linenostart=lineno_start,
                         linenostep=lineno_step,
                     )
@@ -2154,9 +2166,9 @@ class AnsiStreamRenderer:
                     self._code_active_window(src_lines, stable_new, n),
                     lang, self._code_theme,
                     highlight_lines=hl,
-                    start_index=skip + stable_new + 1,
+                    start_index=dropped + skip + stable_new + 1,
                     linenos=linenos,
-                    total_lines=skip + len(src_lines),
+                    total_lines=total_source_lines,
                     linenostart=lineno_start,
                     linenostep=lineno_step,
                     use_cache=False,
@@ -2165,8 +2177,9 @@ class AnsiStreamRenderer:
         self._code_preview_n = n
         if changed:
             self._code_preview_version += 1
-        return self._code_preview_output(rows, skip, title, lang, dropped,
-                                         closed)
+        return self._code_preview_output(
+            rows, skip, title, lang, dropped, closed,
+            total_source_lines, self._committed_code_lines)
 
     def _code_active_throttled(self, n: int, src_lines: list[str]) -> bool:
         """超长活动行的帧成本节流：判断是否可沿用上一帧的活动行。
@@ -2197,7 +2210,9 @@ class AnsiStreamRenderer:
         return False
 
     def _code_preview_output(self, rows: list, skip: int, title: str, lang: str,
-                             dropped: int, closed: bool) -> list[AnsiLine]:
+                             dropped: int, closed: bool,
+                             total_lines: int = 0,
+                             committed: int = 0) -> list[AnsiLine]:
         """拼装代码块预览行（围栏/标题 + 省略提示 + 尾部窗口 + 关闭围栏）。
 
         ★ 输出缓存：活动行被节流 / 预览内容未变化的帧复用同一列表对象——
@@ -2207,14 +2222,24 @@ class AnsiStreamRenderer:
         from .._block_parser import RegexFreeBlockParser
 
         limit = RegexFreeBlockParser._PREVIEW_MAX_LINES
+        committed = max(0, int(committed or 0))
+        total_lines = max(int(total_lines or 0), committed)
         out_key = (self._code_preview_version, skip, title, lang, dropped,
-                   closed, limit)
+                   closed, limit, total_lines, committed)
         cached = self._code_preview_out
         if cached is not None and out_key == self._code_preview_out_key:
             return cached
-        omitted = max(0, len(rows) - limit) + dropped
+        if len(rows) > limit:
+            visible = rows[-limit:]
+        else:
+            visible = rows
+        # 省略行数 = 逻辑总行数 - 已提交（已在 committed 显示）- 预览实际
+        # 显示的行数。修复前用 ``len(rows) - limit + dropped``：分段提交后
+        # 已提交行会被重复计入省略提示（且 ``rows`` 因 skip 坐标系错误可能
+        # 为空）。
+        omitted = max(0, total_lines - committed - len(visible))
         out: list[AnsiLine] = []
-        if not skip:
+        if committed == 0:
             # 打开围栏/标题已随首段提交时不重复
             if title:
                 out.append(self._preview_title_line(title))
@@ -2222,7 +2247,7 @@ class AnsiStreamRenderer:
         if omitted:
             # ★ 复用按省略数缓存的行对象（与 UI 行级 styled 缓存键口径一致）
             out.append(self._omitted_line(omitted))
-        out.extend(rows[-limit:] if omitted else rows)
+        out.extend(visible)
         if closed:
             out.append(self._preview_close_fence_line())
         self._code_preview_out_key = out_key
@@ -2280,8 +2305,15 @@ class AnsiStreamRenderer:
         if snap is not None and len(snap) == len(lines) and all(
                 a is b for a, b in zip(snap, lines)):
             return snap
-        self._preview_snapshot = lines
-        return lines
+        # ★ 快照必须与内部可变列表分离：``_preview_lines`` 可能直接是
+        #   ``LinePreviewCache._rows`` 等在下次 write 中被原地 del/extend 的
+        #   列表。修复前把 ``lines`` 本身存为快照——内容原地变化后 snap 与
+        #   lines 是同一对象，身份比较恒真、返回的快照已原地变化 → TUI 侧
+        #   「preview_lines 引用不变 = 内容不变」的缓存/use_memo 全部失效
+        #   （流式预览冻结在旧内容，提交时才跳变）。这里复制一层稳定快照，
+        #   内容变化时返回新 list（行对象仍复用 → 行级 styled 缓存命中）。
+        self._preview_snapshot = list(lines)
+        return self._preview_snapshot
 
     def close(self) -> None:
         """关闭渲染器：flush 解析器残差并渲染（幂等）。
@@ -2488,7 +2520,22 @@ class AnsiStreamRenderer:
             for r in line.runs:
                 text = r.text or ""
                 if not has_dangerous_control(text):
-                    new_line.append(text, r.style, getattr(r, "link", None))
+                    # 干净 run 原样保留（含 Run.block——行内二维公式布局，
+                    # 修复前 append 只传 text/style/link 会丢掉 block）。
+                    new_line.append_run(r)
+                    continue
+                block = getattr(r, "block", None)
+                if block is not None:
+                    # 含控制字符且带多行块：清洗后合并为单一 run 并保留 block
+                    # （block 的 text 是展平降级文本；拆成多 run 会重复显示
+                    # 降级文本，因为行内解析会跳过带 block 的 run 的 text）。
+                    cleaned_parts: list[str] = []
+                    for sub in ansi_to_runs(text, r.style):
+                        clean = sanitize_control_text(sub.text)
+                        if clean:
+                            cleaned_parts.append(clean)
+                    new_line.append("".join(cleaned_parts), r.style,
+                                    getattr(r, "link", None), block)
                     continue
                 for sub in ansi_to_runs(text, r.style):
                     clean = sanitize_control_text(sub.text)

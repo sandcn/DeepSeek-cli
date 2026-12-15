@@ -252,16 +252,20 @@ class EventDispatcher:
         #   已收敛至 ``_should_render_main_agent``（单一真源，见其 docstring）。
         if not self._should_render_main_agent(event):
             return
+        tool_id = event.tool_id or event.label
+        # ★ 工具卡内 markdown 输出：事件带 ``markdown=True``（工具经
+        #   ``Func._publish_tool_markdown`` 发布）时走流式 markdown 渲染
+        #   通道（ToolMarkdownCmd → AnsiStreamRenderer → 工具卡正文），
+        #   而非纯文本行（ToolOutputCmd）。
+        #   ★ 保留原始 chunk 的换行：markdown 源文本是增量累积的（可逐块
+        #   发布），对每个事件 ``rstrip("\n")`` 会删掉块尾换行、丢弃纯空行
+        #   chunk → 多 chunk 发布时标题/段落/代码块粘连成一行。
+        if bool(getattr(event, "markdown", False)):
+            if event.text:
+                self._push_cmd(ToolMarkdownCmd(text=event.text, tool_id=tool_id))
+            return
         text = event.text.rstrip("\n")
         if text:
-            tool_id = event.tool_id or event.label
-            # ★ 工具卡内 markdown 输出：事件带 ``markdown=True``（工具经
-            #   ``Func._publish_tool_markdown`` 发布）时走流式 markdown 渲染
-            #   通道（ToolMarkdownCmd → AnsiStreamRenderer → 工具卡正文），
-            #   而非纯文本行（ToolOutputCmd）。
-            if bool(getattr(event, "markdown", False)):
-                self._push_cmd(ToolMarkdownCmd(text=text, tool_id=tool_id))
-                return
             self._push_cmd(ToolOutputCmd(
                 text=text, tool_id=tool_id,
                 chat_hidden=bool(getattr(event, "chat_hidden", False)),

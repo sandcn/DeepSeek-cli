@@ -126,20 +126,22 @@ class AnsiLine:
         return cls([Run(text, style)])
 
     def append(self, text: str, style: Any = None,
-               link: str | None = None) -> None:
+               link: str | None = None, block: Any = None) -> None:
         if not text:
             return
         self._esc_checked = False
         self._w = -1
         if (self.runs and self.runs[-1].style == style
-                and self.runs[-1].link == link):
-            self.runs[-1] = Run(self.runs[-1].text + text, style, link)
+                and self.runs[-1].link == link
+                and getattr(self.runs[-1], "block", None) is block):
+            self.runs[-1] = Run(self.runs[-1].text + text, style, link, block)
             return
-        self.runs.append(Run(text, style, link))
+        self.runs.append(Run(text, style, link, block))
 
     def append_run(self, run: Run) -> None:
         if run and run.text:
-            self.append(run.text, run.style, getattr(run, "link", None))
+            self.append(run.text, run.style, getattr(run, "link", None),
+                        getattr(run, "block", None))
 
     def render(self) -> str:
         return "".join(r.render() for r in self.runs)

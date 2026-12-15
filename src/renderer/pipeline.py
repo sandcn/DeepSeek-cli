@@ -163,6 +163,8 @@ class CodeBlockBatcher(TokenFilter):
         """当前未闭合代码块经历的连续 feed 调用次数（仅用于诊断）。"""
         self._block_continuation: bool = False
         """当前逻辑代码块是否已因缓冲上限被分段刷出（后续段为续段）。"""
+        self._block_line_offset: int = 0
+        """当前逻辑代码块已刷出的行数（续段的逻辑行偏移；每块首段为 0）。"""
         self._had_force_flush_this_call: bool = False
 
     # ── 内部辅助 ─────────────────────────────────────
@@ -181,6 +183,9 @@ class CodeBlockBatcher(TokenFilter):
             "lineno_step": _lineno_step,
             "continuation": self._block_continuation,
             "closed": closed,
+            # 续段的逻辑行偏移（已刷出行数）——渲染层据此续接行号、
+            # 行号列宽与 hl_lines 高亮的逻辑行号（修复前续段从 1 重编）。
+            "line_offset": self._block_line_offset,
         }
         # 保留引用块深度（引用内的代码块需带 ``│`` 前缀渲染）与列表项缩进
         # （列表项内代码块需对齐列表内容列；0 为合法值，须按存在性判断）
@@ -206,6 +211,7 @@ class CodeBlockBatcher(TokenFilter):
                        meta: dict) -> None:
         """因缓冲上限刷出一段（逻辑块未闭合）——后续行属同一块的续段。"""
         result.append(self._make_block(lines, meta, closed=False))
+        self._block_line_offset += len(lines)
         self._block_continuation = True
         self._had_force_flush_this_call = True
 
@@ -214,6 +220,7 @@ class CodeBlockBatcher(TokenFilter):
         """逻辑代码块结束（闭合 / 被非代码 Token 打断）→ 发射闭合段。"""
         result.append(self._make_block(lines, meta, closed=True))
         self._block_continuation = False
+        self._block_line_offset = 0
 
     # ── 主处理 ───────────────────────────────────────
 
@@ -250,6 +257,7 @@ class CodeBlockBatcher(TokenFilter):
                         result.append(token)
                         local_meta = None
                     self._block_continuation = False
+                    self._block_line_offset = 0
 
                 elif token.type is TokenType.CODE_LINE and local_meta is not None:
                     local_buffer.append(token.content)
@@ -322,4 +330,5 @@ class CodeBlockBatcher(TokenFilter):
             self._block_meta = None
             self._feed_count = 0
             self._block_continuation = False
+            self._block_line_offset = 0
             return result

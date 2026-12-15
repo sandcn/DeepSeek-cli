@@ -320,14 +320,18 @@ def _block_styled_lines(block, start: int = 0, width: int = 0,
             from src.renderer.ansi._line_match import sliding_drop
 
             drop = sliding_drop(prev_lines, preview_lines, ignore_tail=True)
-            if drop > 0:
+            if drop > 0 and len(preview_lines) >= len(prev_lines) - drop:
                 reuse_end = len(prev_lines) - 1  # 旧活动行（末行）不复用
                 drop_rows = sum(prev_spans[:drop])
                 keep_rows = sum(prev_spans[:reuse_end])
                 preview_rows = prev_rows[drop_rows:keep_rows]
                 preview_ids = prev_ids[drop_rows:keep_rows]
                 spans = prev_spans[drop:reuse_end]
-                skip = reuse_end
+                # 复用区间对应新列表 ``preview_lines[0 : reuse_end-drop]``
+                # （prev_lines[drop:reuse_end]）——新列表须从该位置之后
+                # 处理；修复前 skip=reuse_end 会跳过 ``drop`` 个未复用行，
+                # 滑窗预览因此少渲染 drop 行且 ids 与行错位。
+                skip = reuse_end - drop
     for line in preview_lines[skip:]:
         key = (line, width)
         entry = pcache.get(key)

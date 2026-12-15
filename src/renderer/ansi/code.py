@@ -324,6 +324,7 @@ def render_code_block(
     linenos: bool = False,
     linenostart: int = 1,
     linenostep: int = 1,
+    line_offset: int = 0,
 ) -> list[AnsiLine]:
     """渲染代码块（含标题栏与围栏）为 AnsiLine 列表。
 
@@ -340,6 +341,8 @@ def render_code_block(
         linenos: 是否输出行号前缀（``{.numberLines}`` / ``{linenos}``）。
         linenostart: 行号起始值。
         linenostep: 行号步长。
+        line_offset: 逻辑块内本段之前的行数（续段偏移；首段为 0）。用于
+            续接行号显示、行号列宽与 ``highlight_lines`` 的逻辑行号判定。
 
     Returns:
         渲染后的行列表。
@@ -350,9 +353,12 @@ def render_code_block(
     if not continuation:
         out.append(render_fence_line(lang))
     lines = source.split("\n") if source else []
+    offset = max(0, int(line_offset or 0))
     out.extend(highlight_code_lines(
         lines, lang, theme, highlight_lines, linenos=linenos,
-        total_lines=len(lines), linenostart=linenostart, linenostep=linenostep,
+        start_index=offset + 1,
+        total_lines=offset + len(lines),
+        linenostart=linenostart, linenostep=linenostep,
     ))
     if closed:
         out.append(render_close_fence_line())

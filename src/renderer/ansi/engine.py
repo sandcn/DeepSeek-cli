@@ -332,10 +332,12 @@ class AnsiRenderEngine:
         linenos = bool(token.meta.get("linenos", False))
         lineno_start = int(token.meta.get("lineno_start", 1) or 1)
         lineno_step = int(token.meta.get("lineno_step", 1) or 1)
+        line_offset = int(token.meta.get("line_offset", 0) or 0)
         return _code.render_code_block(
             source, lang, self._code_theme, hl, title,
             closed=closed, continuation=continuation, linenos=linenos,
             linenostart=lineno_start, linenostep=lineno_step,
+            line_offset=line_offset,
         )
 
     def _flush_code(self) -> list[AnsiLine]:
