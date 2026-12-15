@@ -74,6 +74,8 @@ _SEGMENT_SEPARATORS = ";&|\n"
 _LAUNCHER_STEMS = frozenset({
     "cygstart", "start", "env", "nohup", "exec", "nice", "time",
     "command", "builtin", "xargs", "sudo",
+    "timeout", "setsid", "stdbuf", "ionice", "chrt", "taskset",
+    "watch", "strace", "ltrace",
 })
 
 #: shell 内建命令：不是可执行文件，且其参数只是数据（``cd /tmp`` 里的
@@ -336,10 +338,22 @@ _INTERPRETER_PROGRAMS = frozenset({
     "bash", "sh", "dash", "ash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh",
     "cmd", "powershell", "pwsh", "python", "python2", "python3", "py",
     "node", "nodejs", "ruby", "perl", "php", "dotnet",
+    "lua", "luajit", "tclsh", "osascript",
+})
+
+#: shell 解释器（其短选项可合并携带 ``c``：``bash -lc '...'`` / ``sh -ec '...'``）。
+_SHELL_INTERPRETER_PROGRAMS = frozenset({
+    "bash", "sh", "dash", "ash", "zsh", "ksh", "mksh", "fish", "csh", "tcsh",
 })
 
 #: 解释器「后面跟脚本文本」的选项（bash -c / cmd /c / powershell -Command / python -c）
-_SCRIPT_FLAGS = frozenset({"-c", "/c", "/k", "-command", "-e"})
+_SCRIPT_FLAGS = frozenset({"-c", "/c", "/k", "-command", "-e", "-E", "-r"})
+
+#: 各解释器特有的「脚本文本」选项（在通用集合之上追加）。
+_INTERPRETER_EXTRA_SCRIPT_FLAGS: dict[str, frozenset[str]] = {
+    "php": frozenset({"-r"}),
+    "perl": frozenset({"-E"}),
+}
 
 #: 提权命令：只要出现在执行链上就拒绝（不论其参数是什么）
 _PRIVILEGE_PROGRAMS = frozenset({
@@ -349,7 +363,7 @@ _PRIVILEGE_PROGRAMS = frozenset({
 #: 帮助 / 版本类选项：带这些参数时只是查看信息，不按破坏性程序拦截。
 #: 注意不能把 ``-h`` 放进这里：``shutdown -h`` 是「关机」，不是帮助。
 _HELP_FLAGS = frozenset({
-    "--help", "-help", "/?", "-?", "--version", "-V",
+    "--help", "-help", "/?", "-?", "--version", "-version",
 })
 
 #: 程序位本身就是破坏性操作的命令（无参数豁免时出现即拦截）。
@@ -369,13 +383,106 @@ _DESTRUCTIVE_PROGRAMS: dict[str, str] = {
     "stop-computer": "关机/重启系统（PowerShell）",
     "restart-computer": "关机/重启系统（PowerShell）",
     "format-volume": "格式化磁盘卷（Format-Volume）",
+    "clear-disk": "清除磁盘（Clear-Disk）",
+    "remove-partition": "删除磁盘分区（Remove-Partition）",
+    "initialize-disk": "初始化磁盘（Initialize-Disk）",
     "iex": "动态执行表达式（Invoke-Expression）",
     "invoke-expression": "动态执行表达式（Invoke-Expression）",
+    "pvremove": "删除 LVM 物理卷（pvremove）",
+    "vgremove": "删除 LVM 卷组（vgremove）",
+    "lvremove": "删除 LVM 逻辑卷（lvremove）",
+    "wipe": "安全擦除文件（wipe）",
+    "takeown": "修改文件所有者（takeown）",
+    "useradd": "创建系统账户（useradd）",
+    "adduser": "创建系统账户（adduser）",
+    "userdel": "删除系统账户（userdel）",
+    "deluser": "删除系统账户（deluser）",
+    "usermod": "修改系统账户（usermod）",
+    "groupadd": "创建系统用户组（groupadd）",
+    "addgroup": "创建系统用户组（addgroup）",
+    "groupdel": "删除系统用户组（groupdel）",
+    "delgroup": "删除系统用户组（delgroup）",
+    "passwd": "修改账户密码（passwd）",
+    "chpasswd": "批量修改账户密码（chpasswd）",
+    "visudo": "编辑提权配置（visudo）",
+    "gpasswd": "修改用户组成员（gpasswd）",
+    "chage": "修改账户有效期（chage）",
+    "newusers": "批量创建/修改账户（newusers）",
+    "vipw": "编辑账户文件（vipw）",
+    "vigr": "编辑组文件（vigr）",
+    "setcap": "设置文件 capability（setcap）",
+    # ── 内核模块 / 存储 / 安全工具 ──
+    "rmmod": "卸载内核模块（rmmod）",
+    "srm": "安全擦除文件（srm）",
+    "pvcreate": "创建/擦除 LVM 物理卷（pvcreate）",
+    "lvreduce": "缩小逻辑卷（lvreduce）",
+    "vgreduce": "移除 LVM 物理卷（vgreduce）",
+    "aa-disable": "禁用 AppArmor 配置（aa-disable）",
+    "aa-complain": "将 AppArmor 配置设为宽松模式（aa-complain）",
+    "aa-teardown": "卸载全部 AppArmor 配置（aa-teardown）",
+    # ── Windows PowerShell 账户 / 防护 / 日志 / 卷 ──
+    "new-localuser": "创建本地用户（New-LocalUser）",
+    "remove-localuser": "删除本地用户（Remove-LocalUser）",
+    "set-localuser": "修改本地用户（Set-LocalUser）",
+    "disable-localuser": "禁用本地用户（Disable-LocalUser）",
+    "enable-localuser": "启用本地用户（Enable-LocalUser）",
+    "add-localgroupmember": "添加本地组成员（Add-LocalGroupMember）",
+    "remove-localgroupmember": "移除本地组成员（Remove-LocalGroupMember）",
+    "new-localgroup": "创建本地组（New-LocalGroup）",
+    "set-localgroup": "修改本地组（Set-LocalGroup）",
+    "remove-localgroup": "删除本地组（Remove-LocalGroup）",
+    "disable-netfirewallrule": "禁用 Windows 防火墙规则（Disable-NetFirewallRule）",
+    "remove-netfirewallrule": "删除 Windows 防火墙规则（Remove-NetFirewallRule）",
+    "disable-windowsoptionalfeature": "禁用 Windows 功能（Disable-WindowsOptionalFeature）",
+    "uninstall-windowsfeature": "卸载 Windows 功能（Uninstall-WindowsFeature）",
+    "clear-eventlog": "清除事件日志（Clear-EventLog）",
+    "remove-eventlog": "删除事件日志（Remove-EventLog）",
+    "remove-volume": "删除磁盘卷（Remove-Volume）",
 }
 
 #: 磁盘分区 / 文件系统工具：带只读查看选项（``-l`` / ``--list`` / ``-n``）时放行。
 _DISK_TOOLS = frozenset({
     "fdisk", "sfdisk", "cfdisk", "parted", "gdisk", "sgdisk", "wipefs",
+})
+
+#: 系统关键目录（``rm`` / ``find`` 删除目标判定：删除这些目录及其子路径即拦截）。
+_CRITICAL_SYSTEM_DIRS = frozenset({
+    "etc", "usr", "bin", "sbin", "lib", "lib64", "boot", "dev", "proc",
+    "sys", "var", "opt", "root", "home", "srv", "run",
+})
+
+#: 数据库客户端程序：其 SQL 参数里可能藏破坏性语句（仅对该命令位生效，
+#: 避免 ``git commit -m "DROP TABLE"`` 等参数文本被误判）。
+_DB_CLIENTS = frozenset({
+    "psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "duckdb",
+    "clickhouse-client", "mongosh", "mongo", "redis-cli",
+    "mysqladmin", "cqlsh", "sqlplus",
+})
+
+#: 数据库客户端参数里的破坏性 SQL / 命令。
+_DB_DANGEROUS_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:drop\s+(?:database|schema|table|view|user|role|index|trigger|"
+    r"function|procedure|sequence|keyspace|type|extension|db)\b"
+    r"|truncate\b"
+    r"|delete\s+from\s+\S+(?![^;]*\bwhere\b)"
+    r"|update\s+\S+\s+set\b(?![^;]*\bwhere\b)"
+    r"|alter\s+table\s+\S+\s+drop\b"
+    r"|grant\s+all\b|revoke\s+all\b"
+    r"|flushall\b|flushdb\b|dropdatabase\b|\.drop\b"
+    r"|shutdown\b|kill\s+(?:all|query|connection)\b)"
+    r")"
+)
+
+#: 基础设施销毁类工具（``terraform destroy`` 等；``plan -destroy`` 放行）。
+_INFRA_DESTROY_PROGRAMS = frozenset({
+    "terraform", "tofu", "terragrunt", "pulumi", "cdk",
+})
+
+#: ``find`` 的 ``-exec`` 参数里这些命令视为删除/破坏操作。
+_FIND_DESTRUCTIVE_EXECS = frozenset({
+    "rm", "rmdir", "shred", "unlink", "del", "remove-item", "chmod",
+    "chown", "mv", "truncate",
 })
 
 #: 命令替换语法（``$(...)`` / 反引号）：纯文本命令的参数里也可能藏命令
@@ -388,13 +495,557 @@ def _has_flag(tokens: list[str], flags) -> bool:
     return any(token in wanted for token in tokens)
 
 
+def _is_critical_root(path: str) -> bool:
+    """路径是否指向根目录 / 系统关键目录本身 / 家目录（破坏性删除目标判定）。
+
+    只匹配关键目录**本身或其通配符**（``/etc`` / ``/etc/`` / ``/etc/*``），
+    不匹配其下的项目子目录（``/home/user/project`` 属于用户数据，不应误拦）。
+    """
+    text = _hint_token(path).strip("\"'").replace("\\", "/").lower()
+    if not text:
+        return False
+    if text in {"~", "$home", "${home}", "~/*", "$home/*", "${home}/*"}:
+        return True
+    if text.endswith("/*") or text.endswith("\\*"):
+        text = text[:-2]
+    stripped = text.rstrip("/")
+    if stripped in {"", "/"}:
+        return True
+    if stripped.startswith("/"):
+        parts = stripped.lstrip("/").split("/")
+        return len(parts) == 1 and parts[0] in _CRITICAL_SYSTEM_DIRS
+    return False
+
+
+def _is_critical_config_path(path: str) -> bool:
+    """路径是否属于系统关键配置 / Windows 关键配置或启动目录。"""
+    text = _hint_token(path).strip("\"'").replace("\\", "/").lower()
+    if not text:
+        return False
+    if re.search(
+        r'^/(?:etc/(?:passwd|shadow|gshadow|group|sudoers|sudoers\.d|fstab|hosts|'
+        r'hostname|resolv\.conf|environment|profile|bash\.bashrc|zshrc|'
+        r'ld\.so\.preload|ld\.so\.conf|modules|modprobe\.d|sysctl\.conf|crontab|'
+        r'rc\.local|rc\.d|init\.d|systemd|ssh/sshd_config|pam\.d|security|'
+        r'cron\.d|cron\.daily|cron\.hourly|cron\.weekly|cron\.monthly|'
+        r'network/interfaces|NetworkManager|xdg/autostart)|boot/|var/spool/cron)',
+        text,
+    ):
+        return True
+    return bool(re.search(
+        r'^[a-z]:/(?:windows/system32/(?:config|drivers/etc)/|'
+        r'programdata/microsoft/windows/start menu/programs/startup/)',
+        text,
+    ))
+
+
+def _find_danger(tokens: list[str]) -> str | None:
+    """``find`` 在根 / 系统关键目录上执行删除类操作时返回危险描述。
+
+    普通目录的 ``find . -name '*.pyc' -delete`` 放行（常用清理操作）。
+    """
+    paths: list[str] = []
+    for token in tokens:
+        if token.startswith(("-", "(", "!", ")")):
+            break
+        paths.append(token)
+    if not paths or not any(_is_critical_root(path) for path in paths):
+        return None
+    if "-delete" in tokens:
+        return "删除系统关键路径文件（find -delete）"
+    for index, token in enumerate(tokens):
+        if token in {"-exec", "-execdir", "-ok", "-okdir"} and index + 1 < len(tokens):
+            if _hint_stem(tokens[index + 1]) in _FIND_DESTRUCTIVE_EXECS:
+                return "删除系统关键路径文件（find -exec）"
+    return None
+
+
+def _kill_dangerous_targets(tokens: list[str]) -> bool:
+    """``kill`` 的目标里是否包含 init（1）或当前进程组（0）。"""
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in {"-s", "-n", "--signal"}:
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        if token in {"0", "1"}:
+            return True
+    return False
+
+
+def _net_danger(tokens: list[str]) -> str | None:
+    """Windows ``net`` 修改管理员组 / 系统账户时返回危险描述。"""
+    if not tokens:
+        return None
+    if (tokens[0] == "localgroup"
+            and any(token in {"administrators", "admin"} for token in tokens[1:])
+            and any(token in {"/add", "/delete", "/del"} for token in tokens)):
+        return "修改管理员组成员（net localgroup）"
+    if tokens[0] == "user" and any(
+        token in {"/add", "/delete", "/del", "/active:no", "/passwordreq:no"}
+        for token in tokens
+    ):
+        return "修改系统账户（net user）"
+    if tokens[0] == "group" and any(
+        token in {"/add", "/delete", "/del"} for token in tokens
+    ):
+        return "修改系统用户组（net group）"
+    return None
+
+
+def _icacls_danger(tokens: list[str]) -> str | None:
+    """Windows ``icacls`` 开放完全控制 / 递归重置 ACL 时返回危险描述。"""
+    if any(token.startswith("/grant") for token in tokens) and any(
+        ":f" in token or "(f)" in token or "everyone" in token
+        for token in tokens
+    ):
+        return "开放文件完全控制权限（icacls /grant）"
+    if any(token.startswith("/reset") for token in tokens) and any(
+        token in {"/t", "/s"} for token in tokens
+    ):
+        return "递归重置文件 ACL（icacls /reset）"
+    return None
+
+
+#: 安全 / 审计 / 远程访问相关服务：停止 / 禁用 / 删除它们视为危险操作。
+_SECURITY_SERVICES = frozenset({
+    "firewalld", "ufw", "apparmor", "auditd", "nftables", "iptables",
+    "fail2ban", "clamav", "clamd", "rsyslog", "syslog-ng", "sshd",
+    "windefend", "mpssvc", "wscsvc", "sense", "securityhealthservice",
+    "eventlog",
+})
+
+#: ``docker exec`` / ``kubectl exec`` 等需要取其后的命令做递归扫描。
+_EXEC_INTERPRETER_PROGRAMS = frozenset({
+    "docker", "podman", "nerdctl", "kubectl",
+})
+
+#: ``exec`` 子命令里「选项 + 取值」的选项（跳过取值才能定位到容器名 / 首个命令）。
+_EXEC_OPTION_VALUE_FLAGS = frozenset({
+    "-u", "--user", "-e", "--env", "-w", "--workdir", "--env-file",
+    "--detach-keys", "-n", "--namespace", "-c", "--container", "--context",
+    "--kubeconfig", "-s", "--server", "--token", "-l", "--label",
+    "--platform", "--group-add", "--link",
+})
+
+_AWS_CRITICAL_SERVICES = frozenset({
+    "ec2", "rds", "dynamodb", "s3", "s3api", "iam", "cloudformation",
+    "eks", "ecs", "lambda", "sqs", "sns", "kms", "secretsmanager",
+    "route53", "cloudfront", "elasticache", "efs", "elasticbeanstalk",
+    "autoscaling", "redshift", "opensearch", "es",
+})
+
+_AWS_DESTRUCTIVE_PREFIXES = (
+    "delete-", "terminate-", "destroy-", "remove-", "deregister-",
+)
+
+_GCLOUD_CRITICAL_SERVICES = frozenset({
+    "compute", "container", "sql", "iam", "projects", "kms", "functions",
+    "run", "app", "deployment-manager", "dataproc", "spanner", "bigtable",
+    "pubsub", "storage", "dns", "redis", "memcache", "filestore",
+})
+
+_AZ_CRITICAL_SERVICES = frozenset({
+    "group", "vm", "aks", "storage", "keyvault", "webapp", "sql",
+    "cosmosdb", "ad", "role", "network", "disk", "snapshot", "image",
+    "functionapp", "container", "redis",
+})
+
+#: 系统关键配置写入类命令（``truncate`` / ``mv`` 等按目标路径判定）。
+_TRUNCATE_PROGRAMS = frozenset({"truncate"})
+
+
+def _docker_danger(tokens: list[str]) -> str | None:
+    """Docker / Podman / nerdctl 的清理、删除卷与批量删除等不可逆操作。"""
+    if not tokens:
+        return None
+    sub = tokens[0]
+    if sub in {"system", "volume", "image", "container", "builder", "network"}:
+        if "prune" in tokens:
+            return "清理 Docker 资源（docker ... prune）"
+    if sub == "volume" and "rm" in tokens:
+        return "删除 Docker 卷（docker volume rm）"
+    if sub == "compose" and "down" in tokens and any(
+        token in {"-v", "--volumes"} for token in tokens
+    ):
+        return "删除 Docker 卷（docker compose down -v）"
+    if sub in {"rm", "rmi"} and any(
+        "$(" in token or "`" in token for token in tokens
+    ):
+        return "批量删除 Docker 容器/镜像"
+    if sub in {"stack", "service", "node", "secret", "config"} and "rm" in tokens:
+        return f"删除 Docker 资源（docker {sub} rm）"
+    if sub == "swarm" and "leave" in tokens:
+        return "退出 Docker Swarm 集群（docker swarm leave）"
+    return None
+
+
+def _compose_danger(tokens: list[str]) -> str | None:
+    """``docker-compose down -v`` 会删除数据卷。"""
+    if "down" in tokens and any(token in {"-v", "--volumes"} for token in tokens):
+        return "删除 Docker 卷（docker compose down -v）"
+    return None
+
+
+def _kubectl_danger(tokens: list[str]) -> str | None:
+    """Kubernetes 批量 / 关键资源删除。"""
+    if "delete" not in tokens:
+        return None
+    if any(token in {
+        "namespace", "ns", "node", "nodes", "pvc", "pv",
+        "persistentvolumeclaim", "persistentvolume",
+        "crd", "customresourcedefinition", "customresourcedefinitions",
+        "clusterrole", "clusterrolebinding",
+        "--all", "--all-namespaces", "all",
+    } for token in tokens):
+        return "批量删除 Kubernetes 资源（kubectl delete）"
+    return None
+
+
+def _aws_danger(tokens: list[str]) -> str | None:
+    """AWS CLI 的大范围删除 / 终止资源操作。"""
+    if not tokens:
+        return None
+    service = tokens[0]
+    if service == "s3":
+        if "rm" in tokens and "--recursive" in tokens:
+            return "删除 S3 对象（aws s3 rm --recursive）"
+        if "rb" in tokens and "--force" in tokens:
+            return "删除 S3 存储桶（aws s3 rb --force）"
+    if service == "ec2" and "terminate-instances" in tokens:
+        return "终止 EC2 实例（aws ec2 terminate-instances）"
+    if service == "rds" and "delete-db-instance" in tokens:
+        return "删除 RDS 实例（aws rds delete-db-instance）"
+    if service == "dynamodb" and "delete-table" in tokens:
+        return "删除 DynamoDB 表（aws dynamodb delete-table）"
+    if service == "cloudformation" and "delete-stack" in tokens:
+        return "删除 CloudFormation 栈（aws cloudformation delete-stack）"
+    if service == "kms" and "schedule-key-deletion" in tokens:
+        return "计划删除 KMS 密钥（aws kms schedule-key-deletion）"
+    if service in _AWS_CRITICAL_SERVICES and any(
+        token.startswith(_AWS_DESTRUCTIVE_PREFIXES) for token in tokens[1:]
+    ):
+        return f"删除/终止 AWS 资源（aws {service} ...）"
+    return None
+
+
+def _gcloud_danger(tokens: list[str]) -> str | None:
+    """gcloud 删除资源类操作。"""
+    if not tokens:
+        return None
+    service = tokens[0]
+    if service == "storage" and "rm" in tokens and any(
+        token in {"-r", "--recursive", "-R"} for token in tokens
+    ):
+        return "递归删除 GCS 对象（gcloud storage rm -r）"
+    if service in _GCLOUD_CRITICAL_SERVICES and "delete" in tokens:
+        return f"删除 GCP 资源（gcloud {service} delete）"
+    return None
+
+
+def _az_danger(tokens: list[str]) -> str | None:
+    """Azure CLI 删除 / 清除账户凭据类操作。"""
+    if not tokens:
+        return None
+    if tokens[0] == "account" and "clear" in tokens:
+        return "清除 Azure 账户凭据（az account clear）"
+    if tokens[0] in _AZ_CRITICAL_SERVICES and "delete" in tokens:
+        return f"删除 Azure 资源（az {tokens[0]} delete）"
+    return None
+
+
+def _cloud_cluster_danger(stem: str, tokens: list[str]) -> str | None:
+    """helm / eksctl / minikube / kind / vagrant 的销毁类操作。"""
+    if stem == "helm" and tokens and tokens[0] in {"uninstall", "delete"}:
+        return "卸载 Helm release（helm uninstall）"
+    if stem == "eksctl" and "delete" in tokens and any(
+        token in {"cluster", "nodegroup", "fargateprofile"} for token in tokens
+    ):
+        return "删除 EKS 集群/节点组（eksctl delete）"
+    if stem in {"minikube", "kind"} and "delete" in tokens:
+        return f"删除本地 Kubernetes 集群（{stem} delete）"
+    if stem == "vagrant" and "destroy" in tokens:
+        return "销毁 Vagrant 虚拟机（vagrant destroy）"
+    return None
+
+
+def _systemctl_danger(tokens: list[str]) -> str | None:
+    """systemctl 关机 / 停止安全服务 / 隔离运行级别。"""
+    if any(token in {
+        "poweroff", "reboot", "halt", "kexec", "rescue", "emergency",
+    } for token in tokens):
+        return "systemctl 关机/重启"
+    if "isolate" in tokens and any(
+        token in {"poweroff.target", "reboot.target", "rescue.target",
+                  "emergency.target", "halt.target", "kexec.target"}
+        for token in tokens
+    ):
+        return "systemctl 切换运行级别（isolate）"
+    if any(token in {"stop", "disable", "mask"} for token in tokens) and any(
+        token in _SECURITY_SERVICES for token in tokens
+    ):
+        return "停止/禁用安全服务（systemctl）"
+    return None
+
+
+def _service_danger(tokens: list[str]) -> str | None:
+    """SysV ``service`` 命令停止 / 禁用安全服务。"""
+    if len(tokens) >= 2 and tokens[1] in {"stop", "disable"} and any(
+        token in _SECURITY_SERVICES for token in tokens[:2]
+    ):
+        return f"停止/禁用安全服务（service {tokens[0]}）"
+    return None
+
+
+def _sc_danger(tokens: list[str]) -> str | None:
+    """Windows ``sc`` 删除服务 / 停止或禁用安全服务。"""
+    if not tokens:
+        return None
+    if tokens[0] == "delete":
+        return "删除系统服务（sc delete）"
+    if tokens[0] in {"stop", "config"} and any(
+        token in _SECURITY_SERVICES for token in tokens[1:]
+    ):
+        if tokens[0] == "stop" or any(
+            token in {"start=", "start=disabled", "disabled"} for token in tokens
+        ):
+            return "停止/禁用安全服务（sc）"
+    return None
+
+
+def _journalctl_danger(tokens: list[str]) -> str | None:
+    """清理系统日志。"""
+    if any(token.startswith("--vacuum") for token in tokens):
+        return "清理系统日志（journalctl --vacuum）"
+    return None
+
+
+def _auditctl_danger(tokens: list[str]) -> str | None:
+    """删除审计规则。"""
+    if "-d" in tokens or "--delete-all" in tokens:
+        return "删除审计规则（auditctl -D）"
+    return None
+
+
+def _modprobe_danger(tokens: list[str]) -> str | None:
+    """卸载内核模块。"""
+    if any(token in {"-r", "--remove", "--remove-dependencies"} for token in tokens):
+        return "卸载内核模块（modprobe -r）"
+    return None
+
+
+def _umount_danger(tokens: list[str]) -> str | None:
+    """卸载关键文件系统。"""
+    if any(_is_critical_root(token) for token in tokens if not token.startswith("-")):
+        return "卸载关键文件系统（umount）"
+    return None
+
+
+def _truncate_danger(stem: str, tokens: list[str]) -> str | None:
+    """截断系统关键配置文件 / 关键路径。"""
+    if stem in _TRUNCATE_PROGRAMS and any(
+        _is_critical_config_path(token) or _is_critical_root(token)
+        for token in tokens if not token.startswith("-")
+    ):
+        return "清空系统关键文件（truncate）"
+    return None
+
+
+def _chattr_danger(tokens: list[str]) -> str | None:
+    """移除文件不可变 / 只追加属性。"""
+    for token in tokens:
+        if token.startswith("-") and not token.startswith("--"):
+            if "i" in token[1:] or "a" in token[1:]:
+                return "移除不可变属性（chattr -i/-a）"
+    return None
+
+
+def _chmod_danger(tokens: list[str]) -> str | None:
+    """递归移除权限 / 设置 setuid-setime。"""
+    recursive = any(
+        token in {"-r", "--recursive"}
+        or (token.startswith("-") and not token.startswith("--")
+            and "r" in token[1:])
+        for token in tokens
+    )
+    if recursive and any(token in {"0", "000", "0000"} for token in tokens):
+        return "递归移除文件权限（chmod -R 000）"
+    for token in tokens:
+        if token in {"+s", "u+s", "g+s"} or token.endswith("+s"):
+            return "设置 setuid/setgid 权限（chmod）"
+        if re.fullmatch(r"[2-7]\d{3}", token):
+            return "设置 setuid/setgid 权限（chmod）"
+    return None
+
+
+def _reg_danger(tokens: list[str]) -> str | None:
+    """Windows 注册表删除 / 启动项与安全配置写入。"""
+    if not tokens:
+        return None
+    if tokens[0] == "delete":
+        return "删除注册表项（reg delete）"
+    if tokens[0] == "add":
+        joined = " ".join(tokens)
+        # shlex(posix=True) 会吃掉未加引号的反斜杠，因此同时检查
+        # 去分隔符后的紧凑文本（``currentversion...run``）。
+        compact = "".join(tokens).replace("\\", "")
+        if (
+            "\\run" in joined or "\\runonce" in joined
+            or "image file execution options" in joined
+            or "imagefileexecutionoptions" in compact
+            or "\\winlogon" in joined or "winlogon" in compact
+            or "\\lsa" in joined or "currentcontrolsetcontrolsa" in compact
+            or "currentversion\\policies\\system" in joined
+            or ("currentversion" in compact and "run" in compact)
+        ):
+            return "写入注册表启动项/安全配置（reg add）"
+    return None
+
+
+def _set_executionpolicy_danger(tokens: list[str]) -> str | None:
+    """放宽 PowerShell 执行策略。"""
+    if any(token in {"unrestricted", "bypass"} for token in tokens):
+        return "放宽 PowerShell 执行策略（Set-ExecutionPolicy）"
+    return None
+
+
+def _set_netfirewallprofile_danger(tokens: list[str]) -> str | None:
+    """关闭 Windows 防火墙配置。"""
+    joined = " ".join(tokens)
+    if "false" in tokens and any("-enabled" in token for token in tokens):
+        return "关闭 Windows 防火墙配置（Set-NetFirewallProfile）"
+    if "-enabled:false" in joined or "-enabled=$false" in joined:
+        return "关闭 Windows 防火墙配置（Set-NetFirewallProfile）"
+    return None
+
+
+def _mppreference_danger(stem: str, tokens: list[str]) -> str | None:
+    """降低 Windows Defender 防护 / 添加排除项。"""
+    if stem == "add-mppreference" and any(
+        token.startswith("-exclusion") for token in tokens
+    ):
+        return "添加 Windows Defender 排除项（Add-MpPreference）"
+    if stem == "set-mppreference" and any(
+        token in {
+            "-disablerealtimemonitoring", "-disableioavprotection",
+            "-disablebehaviormonitoring", "-disableblockatfirstsight",
+            "-disableantispyware", "-disablescriptscanning",
+            "-disablescanning", "-disablearchivescanning",
+        } for token in tokens
+    ):
+        return "关闭 Windows Defender 防护（Set-MpPreference）"
+    return None
+
+
+def _stop_service_cmdlet_danger(stem: str, tokens: list[str]) -> str | None:
+    """PowerShell 停止 / 禁用安全服务。"""
+    if stem in {"stop-service", "restart-service"} and any(
+        token in _SECURITY_SERVICES for token in tokens
+    ):
+        return f"停止安全服务（{stem}）"
+    if stem == "set-service" and any(
+        token in _SECURITY_SERVICES for token in tokens
+    ) and any("disabled" in token for token in tokens):
+        return "禁用安全服务（Set-Service）"
+    return None
+
+
+def _nvme_danger(tokens: list[str]) -> str | None:
+    """NVMe 格式化 / 擦除 / 删除命名空间。"""
+    if tokens and tokens[0] in {"format", "sanitize", "delete-ns", "detach-ns"}:
+        return "格式化/擦除 NVMe 设备（nvme）"
+    return None
+
+
+def _hdparm_danger(tokens: list[str]) -> str | None:
+    """hdparm 安全擦除 / 扇区写入。"""
+    if any(
+        token.startswith("--security-erase") or token in {
+            "--trim-sector-ranges", "--write-sector", "--security-set-pass",
+        } for token in tokens
+    ):
+        return "擦除/写入磁盘扇区（hdparm）"
+    return None
+
+
+def _btrfs_danger(tokens: list[str]) -> str | None:
+    """btrfs 子卷删除 / 设备移除。"""
+    if "subvolume" in tokens and "delete" in tokens:
+        return "删除 btrfs 子卷（btrfs subvolume delete）"
+    if "device" in tokens and any(token in {"delete", "remove"} for token in tokens):
+        return "移除 btrfs 设备（btrfs device delete）"
+    return None
+
+
+def _dmsetup_danger(tokens: list[str]) -> str | None:
+    """删除 device-mapper 设备。"""
+    if any(token in {"remove_all", "wipe_table", "remove"} for token in tokens):
+        return "删除 device-mapper 设备（dmsetup）"
+    return None
+
+
+def _mdadm_danger(tokens: list[str]) -> str | None:
+    """销毁 / 创建 / 停止磁盘阵列。"""
+    if any(token in {
+        "--zero-superblock", "--stop", "--create", "--remove", "--fail",
+    } for token in tokens):
+        return "销毁/重建磁盘阵列（mdadm）"
+    return None
+
+
+def _zfs_danger(stem: str, tokens: list[str]) -> str | None:
+    """销毁 ZFS 存储池 / 数据集 / 清除标签。"""
+    if stem == "zpool" and "labelclear" in tokens:
+        return "清除 ZFS 设备标签（zpool labelclear）"
+    if "destroy" in tokens:
+        return "销毁 ZFS 存储池/数据集（zfs destroy）"
+    return None
+
+
+def _exec_inner_command(tokens: list[str]) -> str | None:
+    """从 ``docker exec`` / ``kubectl exec`` 参数里取出容器内执行的命令。"""
+    try:
+        index = tokens.index("exec")
+    except ValueError:
+        return None
+    rest = tokens[index + 1:]
+    if "--" in rest:
+        rest = rest[rest.index("--") + 1:]
+    else:
+        j = 0
+        while j < len(rest):
+            token = _hint_token(rest[j])
+            if not token:
+                j += 1
+                continue
+            if token.startswith("-"):
+                if token.lower() in _EXEC_OPTION_VALUE_FLAGS:
+                    j += 2
+                else:
+                    j += 1
+                continue
+            break
+        if j >= len(rest):
+            return None
+        rest = rest[j + 1:]
+    inner = " ".join(_hint_token(token) for token in rest if _hint_token(token))
+    return inner.strip() or None
+
+
 def _destructive_program_danger(stem: str, args: list[str]) -> str | None:
     """按「程序位 + 参数」判定破坏性程序，返回描述或 None。
 
     与整段正则兜底的区别：只看命令的程序位与自身参数，``man fdisk`` /
     ``git commit -m "shutdown"`` 这类参数文本不会被误判；同时做参数感知的
     只读豁免（``fdisk -l`` / ``parted --list`` / ``wipefs -n`` /
-    ``Remove-Item`` 未带 ``-Recurse`` / ``crontab`` 未带 ``-r``）。
+    ``Remove-Item`` 未带 ``-Recurse`` / ``crontab`` 未带 ``-r`` /
+    ``docker ps`` / ``kubectl get pods`` / ``terraform plan`` 等），
+    以及系统账户、注册表、服务、防火墙、加密卷、云资源、数据库客户端
+    破坏性语句、``find`` 根路径删除、``kill 1``、``chmod -R 000`` 等判定。
 
     Args:
         stem: 程序名（小写 basename，已去 ``.exe``）。
@@ -427,11 +1078,9 @@ def _destructive_program_danger(stem: str, args: list[str]) -> str | None:
             return "格式化磁盘（format）"
         return None
     if stem == "systemctl":
-        if any(token in {
-            "poweroff", "reboot", "halt", "kexec", "rescue", "emergency",
-        } for token in tokens):
-            return "systemctl 关机/重启"
-        return None
+        return _systemctl_danger(tokens)
+    if stem == "service":
+        return _service_danger(tokens)
     if stem == "init":
         if any(token in {"0", "6"} for token in tokens):
             return "切换运行级别（init 0/6）"
@@ -447,6 +1096,140 @@ def _destructive_program_danger(stem: str, args: list[str]) -> str | None:
         if _has_flag(tokens, {"-recurse", "-r", "-rf"}):
             return "递归删除目录树（Remove-Item -Recurse）"
         return None
+    if stem == "find":
+        return _find_danger(tokens)
+    if stem == "kill":
+        if _kill_dangerous_targets(tokens):
+            if "0" in tokens:
+                return "终止当前进程组（kill 0）"
+            return "终止 init/系统主进程（kill 1）"
+        return None
+    if stem == "chmod":
+        return _chmod_danger(tokens)
+    if stem == "chattr":
+        return _chattr_danger(tokens)
+    if stem == "net":
+        return _net_danger(tokens)
+    if stem == "reg":
+        return _reg_danger(tokens)
+    if stem == "sc":
+        return _sc_danger(tokens)
+    if stem == "schtasks":
+        if any(token in {"/delete", "-delete"} for token in tokens):
+            return "删除计划任务（schtasks /delete）"
+        return None
+    if stem == "vssadmin":
+        if "delete" in tokens and any(
+            token in {"shadow", "shadows", "shadowcopy"} for token in tokens
+        ):
+            return "删除卷影副本（vssadmin delete shadows）"
+        return None
+    if stem == "wmic":
+        if "shadowcopy" in tokens and "delete" in tokens:
+            return "删除卷影副本（wmic shadowcopy delete）"
+        return None
+    if stem == "icacls":
+        return _icacls_danger(tokens)
+    if stem == "cryptsetup":
+        if any(token in {"luksformat", "lukserase", "erase"} for token in tokens):
+            return "格式化/擦除加密卷（cryptsetup）"
+        return None
+    if stem == "mdadm":
+        return _mdadm_danger(tokens)
+    if stem in {"zpool", "zfs"}:
+        return _zfs_danger(stem, tokens)
+    if stem in {"docker", "podman", "nerdctl"}:
+        return _docker_danger(tokens)
+    if stem == "docker-compose":
+        return _compose_danger(tokens)
+    if stem == "kubectl":
+        return _kubectl_danger(tokens)
+    if stem in _INFRA_DESTROY_PROGRAMS:
+        if "destroy" in tokens and "plan" not in tokens:
+            return f"销毁基础设施（{stem} destroy）"
+        return None
+    if stem == "aws":
+        return _aws_danger(tokens)
+    if stem == "gcloud":
+        return _gcloud_danger(tokens)
+    if stem == "az":
+        return _az_danger(tokens)
+    if stem in {"helm", "eksctl", "minikube", "kind", "vagrant"}:
+        return _cloud_cluster_danger(stem, tokens)
+    if stem in _DB_CLIENTS:
+        if stem == "mysqladmin" and any(
+            token in {"drop", "shutdown"} for token in tokens
+        ):
+            return "删除数据库 / 关闭数据库服务（mysqladmin）"
+        if _DB_DANGEROUS_RE.search(" ".join(tokens)):
+            return "执行破坏性数据库命令（DROP/TRUNCATE/DELETE 等）"
+        return None
+    if stem == "setenforce":
+        if tokens and tokens[0] in {"0", "permissive"}:
+            return "关闭 SELinux（setenforce 0）"
+        return None
+    if stem == "ufw":
+        if tokens and tokens[0] in {"disable", "reset"}:
+            return f"关闭/重置防火墙（ufw {tokens[0]}）"
+        return None
+    if stem == "nft":
+        if "flush" in tokens and "ruleset" in tokens:
+            return "清空防火墙规则（nft flush ruleset）"
+        return None
+    if stem == "set-mppreference" or stem == "add-mppreference":
+        return _mppreference_danger(stem, tokens)
+    if stem == "set-executionpolicy":
+        return _set_executionpolicy_danger(tokens)
+    if stem == "set-netfirewallprofile":
+        return _set_netfirewallprofile_danger(tokens)
+    if stem in {"stop-service", "restart-service", "set-service"}:
+        return _stop_service_cmdlet_danger(stem, tokens)
+    if stem == "wevtutil":
+        if any(token in {"cl", "clear-log"} for token in tokens):
+            return "清除事件日志（wevtutil cl）"
+        return None
+    if stem == "cipher":
+        if any(token.startswith("/w") for token in tokens):
+            return "擦除磁盘空闲空间（cipher /w）"
+        return None
+    if stem == "wbadmin":
+        if "delete" in tokens:
+            return "删除系统备份（wbadmin delete）"
+        return None
+    if stem == "journalctl":
+        return _journalctl_danger(tokens)
+    if stem == "auditctl":
+        return _auditctl_danger(tokens)
+    if stem == "modprobe":
+        return _modprobe_danger(tokens)
+    if stem == "umount":
+        return _umount_danger(tokens)
+    if stem == "truncate":
+        return _truncate_danger(stem, tokens)
+    if stem == "nvme":
+        return _nvme_danger(tokens)
+    if stem == "hdparm":
+        return _hdparm_danger(tokens)
+    if stem == "btrfs":
+        return _btrfs_danger(tokens)
+    if stem == "dmsetup":
+        return _dmsetup_danger(tokens)
+    if stem == "badblocks" and any(
+        token in {"-w", "--write-mode"} for token in tokens
+    ):
+        return "破坏性写入磁盘测试（badblocks -w）"
+    if stem == "efibootmgr" and any(
+        token in {"-b", "--delete-bootnum"} for token in tokens
+    ):
+        return "删除 EFI 引导项（efibootmgr）"
+    if stem == "nmcli":
+        if tokens and tokens[0] == "networking" and "off" in tokens:
+            return "关闭网络管理（nmcli networking off）"
+        return None
+    if stem == "npm" and tokens and tokens[0] == "unpublish":
+        return "撤回已发布包（npm unpublish）"
+    if stem == "swapoff":
+        return "禁用交换分区（swapoff）"
     return _DESTRUCTIVE_PROGRAMS.get(stem)
 
 
@@ -455,10 +1238,42 @@ def _command_substitutions(text: str) -> list[str]:
     return [first or second for first, second in _COMMAND_SUBST_RE.findall(text or "")]
 
 
-def _interpreter_script(args: list[str]) -> str | None:
-    """解释器参数里的脚本文本（``-c`` / ``/c`` / ``-Command`` 之后的部分）。"""
+def _powershell_encoded_script(args: list[str]) -> str | None:
+    """解出 PowerShell ``-EncodedCommand`` / ``-enc`` 的 base64 UTF-16LE 脚本。"""
     for index, raw in enumerate(args):
-        if _hint_token(raw).lower() in _SCRIPT_FLAGS:
+        token = _hint_token(raw).lower()
+        if token in {"-enc", "-encodedcommand", "-ec"} and index + 1 < len(args):
+            payload = _hint_token(args[index + 1])
+            if not payload:
+                return None
+            try:
+                return base64.b64decode(payload).decode(
+                    "utf-16-le", errors="ignore").strip() or None
+            except Exception:
+                return None
+    return None
+
+
+def _interpreter_script(args: list[str], stem: str = "") -> str | None:
+    """解释器参数里的脚本文本（``-c`` / ``/c`` / ``-Command`` / ``-enc`` 等）。"""
+    if stem in {"powershell", "pwsh"}:
+        decoded = _powershell_encoded_script(args)
+        if decoded is not None:
+            return decoded
+    if stem in _SHELL_INTERPRETER_PROGRAMS:
+        flags = frozenset({"-c", "/c", "/k"})
+    else:
+        flags = _SCRIPT_FLAGS | _INTERPRETER_EXTRA_SCRIPT_FLAGS.get(stem, frozenset())
+    for index, raw in enumerate(args):
+        token = _hint_token(raw)
+        lower = token.lower()
+        if lower in flags:
+            script = " ".join(args[index + 1:]).strip()
+            return script or None
+        # 合并短选项：bash -lc '...' / sh -ec '...'（含 c 即按 -c 处理）
+        if (stem in _SHELL_INTERPRETER_PROGRAMS
+                and token.startswith("-") and not token.startswith("--")
+                and len(token) > 1 and "c" in token[1:]):
             script = " ".join(args[index + 1:]).strip()
             return script or None
     return None
@@ -509,7 +1324,9 @@ def _scan_dangerous_command(command: str, depth: int = 0) -> str | None:
         ``runas`` / ``gsudo`` 等）直接拦截；
       - 执行链上的破坏性程序（``mkfs`` / ``fdisk`` / ``parted`` / ``shred`` /
         ``shutdown`` / ``reboot`` / ``systemctl poweroff`` / ``dd of=/dev/...``
-        / ``Remove-Item -Recurse`` 等）按程序位与参数判定，只读查看选项
+        / ``Remove-Item -Recurse`` / 账户管理 / 注册表 / 服务 / 加密卷 /
+        ``find`` 根路径删除 / ``kill 1`` / Docker / Kubernetes / Terraform /
+        AWS / 数据库客户端破坏性语句等）按程序位与参数判定，只读查看选项
         （``-l`` / ``--list`` / ``-n``）与帮助/版本选项放行；
       - 最终程序是纯文本命令（``echo`` / ``printf`` / ``grep`` / ``man`` …）：
         参数不参与匹配，只递归扫描 ``$(...)`` / 反引号里的命令替换；
@@ -570,12 +1387,19 @@ def _scan_dangerous_command(command: str, depth: int = 0) -> str | None:
             continue
         # 3) 解释器包装：递归扫描脚本文本
         if stem in _INTERPRETER_PROGRAMS:
-            script = _interpreter_script(tokens[index + 1:])
+            script = _interpreter_script(tokens[index + 1:], stem)
             if script is not None:
                 danger = _scan_dangerous_command(script, depth + 1)
                 if danger:
                     return danger
                 continue
+        # 3b) docker/kubectl exec：递归扫描容器内执行的命令
+        if stem in _EXEC_INTERPRETER_PROGRAMS and "exec" in tokens:
+            inner = _exec_inner_command(tokens)
+            if inner:
+                danger = _scan_dangerous_command(inner, depth + 1)
+                if danger:
+                    return danger
         # 4) 其余程序位：整段正则兜底
         danger = _has_dangerous_command(segment)
         if danger:

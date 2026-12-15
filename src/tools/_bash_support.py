@@ -28,6 +28,17 @@ logger = logging.getLogger(__name__)
 # ── 危险命令模式（运行时安全防护） ───────────────────────
 # ★ P0 安全防护：运行时检查命令内容，防止 LLM 忽略 schema 指令
 # 执行系统破坏操作。schema 侧和运行时侧双保险。
+
+#: 系统关键配置路径（写入 / 截断 / 覆盖这些路径即视为破坏系统配置）。
+_CRITICAL_CONFIG_PATH = (
+    r'/(?:etc/(?:passwd|shadow|gshadow|group|sudoers|sudoers\.d|fstab|hosts|hostname|'
+    r'resolv\.conf|environment|profile|bash\.bashrc|zshrc|ld\.so\.preload|ld\.so\.conf|'
+    r'modules|modprobe\.d|sysctl\.conf|crontab|rc\.local|rc\.d|init\.d|systemd|'
+    r'ssh/sshd_config|pam\.d|security|cron\.d|cron\.daily|cron\.hourly|cron\.weekly|'
+    r'cron\.monthly|network/interfaces|NetworkManager|xdg/autostart)|'
+    r'boot/|var/spool/cron)'
+)
+
 _DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r'\brm\s+(-rf|--recursive)\s+/\*', '递归删除根目录（通配符 /*）'),
     (r'\brm\s+(-rf|--recursive)\s+/', '递归删除根目录 /'),
@@ -38,9 +49,26 @@ _DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r'\brm\s+[^|;&\n]*(?:~|\$HOME|\$\{HOME\})', '删除家目录'),
     (r'\brm\s+[^|;&\n]*\s\*(?:\s|$)', '删除通配符 *'),
     (r'\brm\s+[^|;&\n]*\s(?:\.|\.\.)(?:\s|$)', '删除当前/上级目录'),
+    # ── 删除系统关键目录 / 根路径 find 删除 ──
+    (r'\brm\s+[^|;&\n]*\s/(?:etc|usr|bin|sbin|lib|lib64|boot|dev|proc|sys|var|opt|root|home|srv|run|mnt|media|snap|lost\+found)(?:/?\*|/?(?:\s|$))',
+     '删除系统关键目录'),
+    (r'(?i)\brm\s+[^|;&\n]*\s/(?:applications|users|system|library)(?:/?\*|/?(?:\s|$))',
+     '删除 macOS/Unix 系统关键目录'),
+    (r'(?i)\brm\s+[^|;&\n]*\s/(?:windows|program files(?: \(x86\))?|programdata)(?:/?\*|/?(?:\s|$))',
+     '删除 Windows 系统关键目录'),
+    (r'(?i)\brm\s+[^|;&\n]*[a-z]:\\(?:windows|users|program files(?: \(x86\))?|programdata|system32)(?:\\|\s|$|\*)',
+     '删除 Windows 系统关键目录'),
+    (r'(?i)\brm\s+[^|;&\n]*/(?:cygdrive/[a-z]|mnt/[a-z])/(?:windows|users|program files(?: \(x86\))?|programdata)(?:/|\s|$|\*)',
+     '删除 Windows 系统关键目录'),
+    (r'\bfind\s+/(?:\s|$)[^|;&\n]*(?:-delete\b|-exec\s+(?:rm|rmdir|shred|unlink|chmod|chown|mkfs|dd)\b)',
+     '删除系统关键路径文件（find -delete/-exec）'),
     # ── Windows 递归删除 / 目录树删除 ──
     (r'(?i)\b(?:rd|rmdir)\s+(?:/[a-z]\s+)*[a-z]:(?:\\|\s|$|\*)', '递归删除磁盘根目录（rd/rmdir）'),
     (r'(?i)\bdel\s+(?:/[a-z]\s+)*[a-z]:(?:\\|\s|$|\*)', '删除磁盘根目录文件（del）'),
+    (r'(?i)\b(?:rd|rmdir)\s+(?:/[a-z]\s+)*%(?:systemroot|windir|userprofile|programfiles|programfiles\(x86\)|allusersprofile)%',
+     '递归删除系统关键目录（rd/rmdir）'),
+    (r'(?i)\bdel\s+(?:/[a-z]\s+)*%(?:systemroot|windir|userprofile|programfiles|programfiles\(x86\)|allusersprofile)%',
+     '删除系统关键目录文件（del）'),
     (r'(?i)\bremove-item\s+[^|;&\n]*-recurse\b[^|;&\n]*(?:[a-z]:\\|\\|/|(?:^|\s)\.\.?(?:\s|$))', '递归删除目录树（Remove-Item -Recurse）'),
     # ── 文件系统 / 磁盘破坏 ──
     (r'\bmkfs(?:\.\w+)?\b', '格式化文件系统'),
@@ -56,19 +84,44 @@ _DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r'\bpkexec\b', 'pkexec 提权'),
     (r'(?i)\brunas\b', 'runas 提权'),
     (r'\bgsudo\b', 'gsudo 提权'),
-    # ── 权限 / 所有权 ──
+    # ── 权限 / 所有权 / 不可变属性 ──
     (r'\bchown\b', '修改文件所有者'),
     (r'\bchmod\s+.*777\b', 'chmod 777 权限开放'),
+    (r'\bchmod\s+[^|;&\n]*(?:\+s\b|[2-7]\d{3}\b)', '设置 setuid/setgid 权限（chmod）'),
+    (r'\bchattr\s+[^|;&\n]*-[^\s]*[ia][^\s]*\b', '移除不可变属性（chattr -i/-a）'),
+    # ── macOS 磁盘 / 安全 ──
+    (r'(?i)\bdiskutil\s+(?:eraseDisk|eraseVolume|zeroDisk|secureErase|reformat|apfs\s+deleteContainer|deleteVolume|deleteAPFSVolume)\b',
+     '擦除/删除磁盘或卷（diskutil）'),
+    (r'(?i)\bcsrutil\s+disable\b', '关闭 macOS SIP（csrutil disable）'),
+    (r'(?i)\bnvram\s+-c\b', '清空 NVRAM（nvram -c）'),
     # ── 进程 / 定时任务 / 防火墙 ──
     (r'\bkill\s+(?:-[^\s]+\s+)*-1(?:\s|$)', '终止所有进程（kill -1）'),
+    (r'(?i)\b(?:pkill|killall)\s+(?:-[^\s]+\s+)*-1\b', '终止所有进程（pkill/killall -1）'),
     (r'(?i)\btaskkill\s+[^|;&\n]*/im\s+\*', '终止所有进程（taskkill /im *）'),
     (r'\bcrontab\s+(?:-[^\s]*r[^\s]*\b|-r\b)', '清空定时任务（crontab -r）'),
-    (r'(?i)\b(?:iptables|ip6tables)\s+(?:-[FX]\b|--flush\b)', '清空防火墙规则'),
+    (r'(?i)\b(?:iptables|ip6tables)\b[^|;&\n]*(?:-[FX]\b|--flush\b|-P\s+\S+\s+ACCEPT\b)',
+     '清空/放行防火墙规则（iptables）'),
+    (r'(?i)\bipset\s+(?:flush|destroy)\b', '清空防火墙集合（ipset）'),
+    (r'(?i)\bnft\s+(?:flush\s+ruleset|delete\s+table)\b', '清空/删除防火墙规则（nft）'),
+    (r'(?i)\bfirewall-cmd\s+[^|;&\n]*(?:--panic-off|--set-default-zone=trusted)\b',
+     '关闭/放宽防火墙（firewall-cmd）'),
+    (r'(?i)\bnetsh\s+(?:advfirewall\s+)?(?:set\s+[^|;&\n]*\bstate\s+off\b|reset\b|firewall\s+set\s+opmode\s+(?:disable|mode=disable))',
+     '关闭/重置 Windows 防火墙（netsh）'),
     (r'(?i)\bufw\s+disable\b', '关闭防火墙（ufw disable）'),
+    (r'(?i)\bufw\s+reset\b', '重置防火墙规则（ufw reset）'),
     # ── Git 破坏性操作 ──
     (r'\bgit\s+reset\s+--hard\b', '丢弃工作区改动（git reset --hard）'),
     (r'\bgit\s+clean\s+(?:-[a-z]*f[a-z]*\b|--force\b)', '删除未跟踪文件（git clean -f）'),
     (r'\bgit\s+push\b[^|;&\n]*(?:\s--force(?:-with-lease)?\b|\s-f\b)', '强制推送（git push --force）'),
+    (r'\bgit\s+filter-(?:branch|repo)\b', '重写仓库历史（git filter-*）'),
+    (r'\bgit\s+reflog\s+expire\b', '清空 Git 引用日志（git reflog expire）'),
+    (r'\bgit\s+gc\s+[^|;&\n]*--prune=now\b', '强制清理 Git 对象（git gc --prune=now）'),
+    (r'\bgit\s+branch\b[^|;&\n]*(?:-D\b|--delete\s+--force\b)', '强制删除分支（git branch -D）'),
+    (r'\bgit\s+stash\s+clear\b', '清空 Git stash（git stash clear）'),
+    (r'\bgit\s+push\b[^|;&\n]*--mirror\b', '镜像推送（git push --mirror）'),
+    (r'\bgit\s+checkout\s+(?:--\s+)?\.(?:\s|$)', '丢弃工作区改动（git checkout .）'),
+    (r'\bgit\s+restore\b[^|;&\n]*\s\.(?:\s|$)', '丢弃工作区改动（git restore .）'),
+    (r'\bgit\s+rm\b[^|;&\n]*(?:\s-r\b|\s--recursive\b)', '递归删除 Git 跟踪文件（git rm -r）'),
 ]
 """危险命令模式列表：每个条目为 (正则, 描述)。匹配时拒绝执行。"""
 
@@ -77,7 +130,7 @@ _DANGEROUS_PATTERNS: list[tuple[str, str]] = [
 # :func:`_scan_dangerous_command` 切开，必须在整串文本上先检查一次）。
 _FULL_COMMAND_DANGEROUS_PATTERNS: list[tuple[str, str]] = [
     (r':\s*\(\s*\)\s*\{[^}]*\|[^}]*&[^}]*\}', 'Fork 炸弹'),
-    (r'(?i)\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|python[0-9.]*|node|perl|ruby|php)\b',
+    (r'(?i)\b(?:curl|wget)\b[^|;\n]*\|\s*(?:(?:sudo|env)\s+(?:-\S+\s+)*)?(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|python[0-9.]*|node|perl|ruby|php)\b',
      '下载并直接执行脚本（curl/wget | shell）'),
     (r'\b(?:sh|bash|zsh|dash|ksh|fish)\s+<\(\s*(?:curl|wget)\b',
      '下载并直接执行脚本（进程替换）'),
@@ -85,23 +138,64 @@ _FULL_COMMAND_DANGEROUS_PATTERNS: list[tuple[str, str]] = [
      '下载并直接执行脚本（PowerShell IEX）'),
     (r'>>?\s*/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|nvme\d|mmcblk\d|disk\d|loop\d|md\d|dm-\d)',
      '直接写入磁盘设备'),
-    (r'>>?\s*/(?:etc/(?:passwd|shadow|sudoers|fstab|hosts|groups|gshadow|ssh/sshd_config)|boot/(?:grub|efi))',
+    (r'(?i)\b(?:tee|truncate|cp)\b[^|;&\n]*/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|nvme\d|mmcblk\d|disk\d|loop\d|md\d|dm-\d)\b',
+     '直接写入磁盘设备'),
+    (r'>>?\s*' + _CRITICAL_CONFIG_PATH, '覆盖系统关键配置文件'),
+    (r'(?i)\btee\b[^|;&\n]*' + _CRITICAL_CONFIG_PATH, '覆盖系统关键配置文件'),
+    (r'(?i)(?:>>?\s*|\btee\b[^|;&\n]*?)["\']?[a-z]:\\windows\\system32\\drivers\\etc\\hosts\b',
      '覆盖系统关键配置文件'),
+    (r'(?i)(?:>>?\s*|\btee\b[^|;&\n]*?)["\']?[a-z]:\\windows\\system32\\(?:config\\|drivers\\etc\\)',
+     '覆盖 Windows 系统关键配置'),
+    (r'(?i)(?:>>?\s*|\btee\b[^|;&\n]*?)["\']?[a-z]:\\programdata\\microsoft\\windows\\start menu\\programs\\startup\\',
+     '写入 Windows 启动目录'),
+    (r'>>?\s*/proc/sysrq-trigger\b', '写入内核 SysRq 触发文件'),
+    # ── 反弹 Shell / 混淆下载执行 ──
+    (r'(?i)\b(?:nc|ncat|netcat)\b[^|;&\n]*(?:-e\s+\S+|--exec\b)',
+     '反弹 Shell（nc -e）'),
+    (r'(?i)\bsocat\b[^|;\n]*\b(?:exec|system):', '反弹 Shell（socat exec）'),
+    (r'(?i)\b(?:bash|sh|zsh|dash|ksh)\b[^|;\n]*/dev/(?:tcp|udp)/\d+',
+     '反弹 Shell（/dev/tcp 或 /dev/udp）'),
+    (r'(?i)\beval\s+["\']?\$\(\s*(?:curl|wget)\b',
+     '下载并直接执行脚本（eval curl/wget）'),
+    (r'(?i)\b(?:source|\.)\s+<\(\s*(?:curl|wget)\b',
+     '下载并直接执行脚本（source 进程替换）'),
+    (r'(?i)\bbase64\s+(?:-d|--decode)\b[^|;\n]*\|\s*(?:sh|bash|zsh|dash|ksh|python[0-9.]*|node|perl|ruby|php)\b',
+     '解码并直接执行脚本（base64 -d | shell）'),
+    (r'(?i)\b(?:echo|printf|cat)\b[^|;\n]*\|\s*(?:sh|bash|zsh|dash|ksh)\b',
+     '管道执行脚本（echo/printf/cat | shell）'),
+    (r'(?i)\b(?:bash|sh|zsh|dash|ksh|fish)\b[^|;\n]*-c\s+["\']?\$?\(\s*(?:curl|wget)\b',
+     '下载并直接执行脚本（shell -c 命令替换）'),
+    # ── 下载覆盖系统文件 / 持久化公钥 ──
+    (r'(?i)\b(?:curl|wget)\b[^|;\n]*(?:-o|--output|-O)\s*["\']?/(?:etc|boot|usr|bin|sbin|lib|lib64)/',
+     '下载并覆盖系统关键路径'),
+    (r'(?i)(?:>>?\s*|\btee\b[^|;&\n]*?)(?:~|/(?:root|home/[^/\s]+))?/?\.ssh/authorized_keys\b',
+     '写入 SSH 授权公钥（authorized_keys）'),
 ]
-"""整串命令级别的危险模式（跨 ``|`` / ``;`` / ``&`` 的管道、Fork 炸弹）。"""
+"""整串命令级别的危险模式
+（跨 ``|`` / ``;`` / ``&`` 的管道与重定向、Fork 炸弹、反弹 Shell、混淆下载执行）。"""
 
 
 def _has_dangerous_command(command: str) -> str | None:
     """检查命令是否包含危险模式，返回描述或 None。
 
     覆盖的危险模式：
-      - rm 删除根目录 / 通配符 / 家目录 / 当前目录（含参数重排与 --no-preserve-root）
-      - Windows 递归删除磁盘根目录（rd / rmdir / del / Remove-Item -Recurse）
-      - 文件系统破坏：mkfs / mke2fs / dd / 写入磁盘设备 / shred / format
+      - rm 删除根目录 / 通配符 / 家目录 / 当前目录 / 系统关键目录 / macOS /
+        Windows 关键目录（含参数重排与 --no-preserve-root），以及 find 根路径删除
+      - Windows 递归删除磁盘根目录 / 系统环境变量目录（rd / rmdir / del /
+        Remove-Item -Recurse）
+      - 文件系统破坏：mkfs / mke2fs / dd / 写入磁盘设备（重定向 / tee /
+        truncate / cp）/ shred / format / diskutil / csrutil / nvram
       - 权限提升：sudo / sudoedit / su / doas / pkexec / runas / gsudo
-      - 权限 / 所有权开放：chmod 777、chown
-      - kill -1 / taskkill /im *、crontab -r、清空防火墙规则
-      - Git 破坏性操作：reset --hard、clean -f、push --force
+      - 权限 / 所有权开放：chmod 777、chown、chmod setuid、chattr -i/-a
+      - kill -1 / taskkill /im * / pkill -1、crontab -r、清空 / 重置防火墙规则
+        （iptables / ip6tables / ipset / nft / firewall-cmd / netsh / ufw）
+      - 覆盖系统关键配置 / Windows 配置与启动目录 / 写入 SysRq 触发文件 /
+        写入 SSH authorized_keys / 下载覆盖系统关键路径
+      - 反弹 Shell（nc -e / socat exec / /dev/tcp）、eval curl、source <(curl)、
+        base64 -d | shell、echo/printf/cat | shell
+      - Git 破坏性操作：reset --hard、clean -f、push --force、filter-*、
+        reflog expire、gc --prune=now、branch -D、stash clear、checkout .、
+        restore .、rm -r、push --mirror
     """
     for pattern, desc in _DANGEROUS_PATTERNS:
         if _re.search(pattern, command):
@@ -110,7 +204,11 @@ def _has_dangerous_command(command: str) -> str | None:
 
 
 def _has_full_command_danger(command: str) -> str | None:
-    """检查跨分隔符的危险模式（Fork 炸弹 / 下载管道执行），未命中返回 None。
+    """检查跨分隔符 / 重定向的危险模式，未命中返回 None。
+
+    覆盖 Fork 炸弹、下载管道 / 混淆执行（curl|sh、eval $(curl)、base64 -d | sh、
+    echo/printf/cat | shell、socat / nc 反弹 Shell）、直接写入磁盘设备、
+    覆盖系统关键配置 / 写入 SSH authorized_keys、下载覆盖系统路径等。
 
     与 :func:`_has_dangerous_command` 的区别：``|`` / ``;`` / ``&`` 既是
     shell 命令分隔符也是危险模式的组成部分（``curl ... | sh``、``:(){ :|:& };:``），
