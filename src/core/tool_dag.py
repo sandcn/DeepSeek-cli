@@ -31,6 +31,11 @@ _logger = logging.getLogger(__name__)
 # 存在竞态且每次引用都要走一次 global 读取）。
 _TC_ID_REF_RE = re.compile(r"\$(call_[a-zA-Z0-9_]+)")
 
+#: 全局互斥串行的工具名（规则 e）：write / edit 任意两次调用都不得并行
+#: （不论是否同一路径、不论工具是否相同）；其他写工具（cp / mv / rm /
+#: mkdir）不在此列，仍按路径依赖决定是否串行。
+WRITE_EDIT_SERIAL_TOOLS = ("write", "edit")
+
 @dataclass
 class ToolCallNode:
     """DAG 中的一个工具调用节点
@@ -752,6 +757,52 @@ class ToolDAG:
                     # 添加 read → write 边（read 优先于 write）
                     self._add_edge(read_id, write_id)
 
+    def _collect_write_edit_nodes(self) -> list[str]:
+        """按原始顺序收集 write / edit 节点（规则 e 的输入）。
+
+        write / edit 都是改写文件内容的工具：模型常在同一批并行下发多次
+        文件修改（不同文件）。路径依赖只对同路径加边，不同路径会落入同一
+        层并发执行——read-modify-write 与沙盒记录 / 文件锁的顺序依赖调用
+        顺序，不能并行。因此二者参与全序串行约束。
+
+        其他写工具（cp / mv / rm / mkdir）不参与本约束，仍由路径依赖
+        决定是否串行。
+
+        Returns:
+            按 ``_original_order`` 排列的 write / edit 节点 tc_id 列表
+        """
+        ordered: list[str] = []
+        for tc_id in self._original_order:
+            node = self._nodes.get(tc_id)
+            if node is not None and node.name in WRITE_EDIT_SERIAL_TOOLS:
+                ordered.append(tc_id)
+        return ordered
+
+    def _add_write_edit_serial_constraints(self, write_edit_ids: list[str]) -> None:
+        """添加 write / edit 全序串行约束（规则 e）
+
+        write / edit 任意两次调用都不得并行（不同路径也不行），按原始顺序
+        两两补边保证全序可比：
+        - 任一方向已可达（显式 ``$tool_call_id`` 引用 / 路径依赖 / 类别
+          约束）→ 已经串行，保持现状（尊重模型显式依赖顺序，且避免成环）；
+        - 两个方向都不可达 → 添加 ``earlier → later`` 边（按原始顺序）。
+
+        用两两检查而非相邻链式：若某相邻对被反向显式依赖占用
+        （later → earlier），链式会在该处断开，使首尾 write/edit 落入同一层
+        重新并行；两两补边保证任意两个 write/edit 节点都可比、不会同层执行。
+
+        Args:
+            write_edit_ids: 按原始顺序排列的 write / edit 节点 tc_id 列表
+        """
+        for i in range(len(write_edit_ids)):
+            earlier = write_edit_ids[i]
+            for j in range(i + 1, len(write_edit_ids)):
+                later = write_edit_ids[j]
+                # 防环与尊重显式依赖：任一方向已可达即已串行
+                if self._path_exists(earlier, later) or self._path_exists(later, earlier):
+                    continue
+                self._add_edge(earlier, later)
+
     def _detect_tool_category_constraints(self) -> None:
         """检测工具类别调度约束（层 D）
 
@@ -767,13 +818,18 @@ class ToolDAG:
             若已有 write→read 路径（防环），跳过
         规则 d — 防环保护：
             所有新边添加前均经 _path_exists 反方向检查，避免形成环
+        规则 e — write / edit 全序串行：
+            write / edit 任意两次调用都不得并行（不同路径也不行），
+            按原始顺序两两补边；其他写工具（cp / mv / rm / mkdir）不受影响
 
         general 类别不参与任何类别约束。
 
-        委托给 3 个子方法按顺序执行：
+        委托给 4 组子方法按顺序执行：
         1. _classify_tool_nodes() — 按 tool_category 分类所有节点
         2. _add_bash_non_bash_constraints() — 添加 bash↔non-bash 约束
         3. _add_read_write_constraints() — 添加 read→write 约束
+        4. _collect_write_edit_nodes() + _add_write_edit_serial_constraints()
+           — 添加 write / edit 全序串行约束
         """
         if not self._nodes:
             return
@@ -781,6 +837,7 @@ class ToolDAG:
         read_nodes, write_nodes, bash_nodes, non_bash_nodes = self._classify_tool_nodes()
         self._add_bash_non_bash_constraints(bash_nodes, non_bash_nodes)
         self._add_read_write_constraints(read_nodes, write_nodes)
+        self._add_write_edit_serial_constraints(self._collect_write_edit_nodes())
 
     # ── 环检测 ──────────────────────────────────────────────
 

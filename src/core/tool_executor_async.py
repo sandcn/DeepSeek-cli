@@ -34,7 +34,7 @@ from .adapters.kernel_runtime import (
     tool_pre_execute as _pipeline_pre_execute,
 )
 from .param_formatter import extract_key_params
-from .tool_dag import ToolDAG
+from .tool_dag import ToolDAG, WRITE_EDIT_SERIAL_TOOLS
 
 _logger = logging.getLogger(__name__)
 
@@ -103,12 +103,21 @@ class ToolScheduler:
         #   抛 RuntimeError（asyncio.run 之后的同进程内）。None + 首次 async
         #   使用创建，构造调度器不再绑定循环。
         self._schedule_lock: Optional[asyncio.Lock] = None
+        # write / edit 全局互斥锁（规则 e 的执行期兜底，见 _execute_one_async）：
+        # 同样惰性创建（构造时可能无运行事件循环）。
+        self._write_edit_lock: Optional[asyncio.Lock] = None
 
     def _get_schedule_lock(self) -> asyncio.Lock:
         """惰性创建调度锁（仅 async 上下文调用，保证存在运行事件循环）。"""
         if self._schedule_lock is None:
             self._schedule_lock = asyncio.Lock()
         return self._schedule_lock
+
+    def _get_write_edit_lock(self) -> asyncio.Lock:
+        """惰性创建 write / edit 互斥锁（仅 async 上下文调用）。"""
+        if self._write_edit_lock is None:
+            self._write_edit_lock = asyncio.Lock()
+        return self._write_edit_lock
 
     # ── 执行引擎（「一切皆插件」：dag/serial/parallel 可插拔） ──
 
@@ -182,6 +191,7 @@ class ToolScheduler:
         self._execution_depth = 0
         self._schedule_depth = 0
         self._schedule_lock = None
+        self._write_edit_lock = None
 
     async def _cleanup_batch_records(self) -> None:
         """清除跨批累积记录（最外层 schedule() 返回后调用）
@@ -638,10 +648,36 @@ class ToolScheduler:
         subagent 内部使用 asyncio.Event 纯异步等待 barrier，
         不消耗任何线程池工人。
 
+        ★ write / edit 互斥（规则 e）：二者任意两次调用不得并行（不同路径
+        也不行）。ToolDAG 的分层已把同批 write/edit 排到不同层；本锁是执行期
+        兜底，覆盖并发 Agent（SubAgent）各自 schedule 同时拾取节点、以及
+        DAG 环兜底等不经拓扑分层的路径。其他写工具不加此锁（保持原行为）。
+
         Returns:
             (tool_call_id, output, success)；output 为 str 或 ToolResult
             （多模态结构化结果，见 _run_tool_func）。
         """
+        if tc.get("name") in WRITE_EDIT_SERIAL_TOOLS:
+            async with self._get_write_edit_lock():
+                return await self._execute_one_async_impl(
+                    tc, agent_ref=agent_ref,
+                    on_before=on_before, on_after=on_after, run_method=run_method,
+                )
+        return await self._execute_one_async_impl(
+            tc, agent_ref=agent_ref,
+            on_before=on_before, on_after=on_after, run_method=run_method,
+        )
+
+    async def _execute_one_async_impl(
+        self,
+        tc: dict,
+        *,
+        agent_ref,
+        on_before: Optional[Callable],
+        on_after: Optional[Callable],
+        run_method: Optional[Callable],
+    ) -> Tuple[str, Any, bool]:
+        """``_execute_one_async`` 的实现体（不含 write / edit 互斥锁）。"""
         # ★ 按工具调用**自身的归属 Agent** 执行（而非当前调度循环的调用方）：
         #   全局 DAG 共享，主 Agent 的调度循环可能拾取到 SubAgent 后加入的
         #   节点。若沿用调用方身份，SubAgent 的 write 会以主 Agent 身份执行，
@@ -804,7 +840,7 @@ class ToolScheduler:
             if pending:
                 pending_calls = _build_pending_calls(pending)
                 if pending_calls:
-                    results = await self._execute_concurrent(
+                    results = await self._execute_calls_write_edit_serial(
                         pending_calls, agent_ref=agent_ref,
                         on_before=on_before, on_after=on_after,
                         run_method=run_method,
@@ -840,7 +876,7 @@ class ToolScheduler:
                     if pending:
                         pending_calls = _build_pending_calls(pending)
                         if pending_calls:
-                            results = await self._execute_concurrent(
+                            results = await self._execute_calls_write_edit_serial(
                                 pending_calls, agent_ref=agent_ref,
                                 on_before=on_before, on_after=on_after,
                                 run_method=run_method,
@@ -1112,6 +1148,44 @@ class ToolScheduler:
                     )
                 else:
                     await self._cleanup_batch_records()
+
+    async def _execute_calls_write_edit_serial(
+        self, tool_calls: list, *,
+        agent_ref, on_before: Optional[Callable] = None,
+        on_after: Optional[Callable] = None,
+        run_method: Optional[Callable] = None,
+    ) -> List[Tuple[str, Any, bool]]:
+        """并发执行工具列表，但 write / edit 逐个串行执行。
+
+        仅用于 DAG 环 / 拓扑排序失败的退化路径：这些路径没有可用的拓扑
+        分层，若直接 ``_execute_concurrent`` 会把 write/edit 并发执行。
+        按原始顺序切开：连续的非 write/edit 工具保持并发，每个 write/edit
+        单独执行（不与其他 write/edit 重叠）。
+        """
+        results: List[Tuple[str, Any, bool]] = []
+        batch: list[dict] = []
+
+        async def _flush_batch() -> None:
+            if batch:
+                results.extend(await self._execute_concurrent(
+                    list(batch), agent_ref=agent_ref,
+                    on_before=on_before, on_after=on_after,
+                    run_method=run_method,
+                ))
+                batch.clear()
+
+        for tc in tool_calls:
+            if tc.get("name") in WRITE_EDIT_SERIAL_TOOLS:
+                await _flush_batch()
+                results.extend(await self._execute_concurrent(
+                    [tc], agent_ref=agent_ref,
+                    on_before=on_before, on_after=on_after,
+                    run_method=run_method,
+                ))
+            else:
+                batch.append(tc)
+        await _flush_batch()
+        return results
 
     async def _execute_concurrent(
         self, tool_calls: list, *,
