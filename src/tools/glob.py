@@ -29,11 +29,16 @@ import logging
 from pathlib import Path
 from ._constants import should_exclude_dir as _should_exclude_dir
 from .base import Func
+from ..core.interrupt_state import is_interrupted
 
 logger = logging.getLogger(__name__)
 
 # ── 魔法数字常量 ──────────────────────────────────────
 SMALL_DIR_ENTRY_LIMIT = 200   # 小型目录条目阈值（直接同步遍历）
+
+#: ESC 中断时的取消文案（与 bash 工具「(命令已被中断)」语义一致：
+#: 返回给大模型的结果文本以 "(" 开头，显示层按错误/提示色渲染）。
+_CANCELLED_MSG = "(查找已被取消)"
 
 #: globstar 段标记：作为独立段的 ``**`` 匹配零或多层目录。
 _GLOBSTAR = "**"
@@ -341,8 +346,14 @@ class GlobFunc(Func):
     # ── 核心执行 ────────────────────────────────────────
 
     async def execute(self) -> str:
-        """异步执行查找，返回格式化结果字符串"""
+        """异步执行查找，返回格式化结果字符串。
+
+        ESC 中断（全局中断标志 ``is_interrupted`` 置位）时尽快中止遍历并
+        返回取消文案（与 bash 工具「(命令已被中断)」语义一致）。
+        """
         try:
+            if is_interrupted():
+                return _CANCELLED_MSG
             root = Path(self.root_path).resolve()
             if not root.exists():
                 return f"(路径不存在: {self.root_path})"
@@ -350,15 +361,22 @@ class GlobFunc(Func):
                 return f"(路径不是目录: {self.root_path})"
 
             results = await self._find_files_async(root)
+            if results is None:
+                return _CANCELLED_MSG
             return self._format_results(results, root)
         except asyncio.CancelledError:
-            return "(查找已被取消)"
+            return _CANCELLED_MSG
         except Exception as e:
             logger.exception("查找异常: pattern=%s, path=%s", self.pattern, self.root_path)
             return f"(查找失败: {e})"
 
-    async def _find_files_async(self, root: Path) -> list[Path]:
-        """先尝试直接遍历（小型目录），大目录再用 executor"""
+    async def _find_files_async(self, root: Path) -> list[Path] | None:
+        """先尝试直接遍历（小型目录），大目录再用 executor。
+
+        返回 ``None`` 表示遍历被 ESC 中断（调用方据此返回取消文案）。
+        """
+        if is_interrupted():
+            return None
         # 先检查目录规模：一级条目很少时目录树通常不大，同步遍历即可
         try:
             entries = list(root.iterdir())
@@ -368,22 +386,29 @@ class GlobFunc(Func):
         except OSError:
             logger.debug("目录遍历跳过（权限或系统错误）: %s", root, exc_info=True)
 
-        # 大目录走 executor，避免阻塞事件循环
+        # 大目录走 executor，避免阻塞事件循环；线程内同样轮询中断标志
+        # （``threading.Event`` 跨线程安全，ESC 在 render 线程置位后线程内
+        # 下一检查点即中止遍历）。
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, self._sync_find_files, root)
 
-    def _sync_find_files(self, root: Path) -> list[Path]:
+    def _sync_find_files(self, root: Path) -> list[Path] | None:
         """同步遍历目录树，按名称/路径模式匹配文件与目录。
 
         - 名称模式（不含 ``/``）匹配条目名；路径模式匹配相对搜索根的 POSIX
           路径，``**`` 可跨任意层目录；
         - 目录在**条目**层面判定（父目录遍历到即匹配）；
-        - 遍历整棵目录树（排除目录除外），不做深度限制。
+        - 遍历整棵目录树（排除目录除外），不做深度限制；
+        - 每个目录 / 每个条目前检查 ESC 中断标志，置位即中止并返回 ``None``
+          （正常路径仍返回 ``list[Path]``）。
         """
         results: list[Path] = []
 
         if not self._name_patterns_re and not self._path_patterns_re:
             return results
+
+        if is_interrupted():
+            return None
 
         want_file = self.filter_type in (None, "file")
         want_dir = self.filter_type in (None, "dir")
@@ -394,6 +419,8 @@ class GlobFunc(Func):
             results.append(root)
 
         for current, dirs, files in os.walk(root, topdown=True):
+            if is_interrupted():
+                return None
             try:
                 current_path = Path(current)
 
@@ -406,6 +433,8 @@ class GlobFunc(Func):
                 # ── 匹配目录名 / 相对路径 ──
                 if want_dir:
                     for dirname in dirs:
+                        if is_interrupted():
+                            return None
                         rel_posix = (rel_dir / dirname).as_posix()
                         if self._matches(rel_posix, dirname):
                             results.append(current_path / dirname)
@@ -413,6 +442,8 @@ class GlobFunc(Func):
                 # ── 匹配文件名 / 相对路径 ──
                 if want_file:
                     for filename in files:
+                        if is_interrupted():
+                            return None
                         rel_posix = (rel_dir / filename).as_posix()
                         if self._matches(rel_posix, filename):
                             results.append(current_path / filename)
