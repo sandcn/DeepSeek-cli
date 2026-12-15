@@ -557,32 +557,33 @@ def _build_open_children(
     cache_key = (live_start, width, block_idx)
     if cache.key != cache_key:
         cache.reset(cache_key)
-    # ★ 整帧复用（无活动行场景）：代码块/表格等预览块的行全部位于预览缓冲
-    #   （``block.lines`` 为空，``is_live_content`` 为 False，无 spinner 行）
-    #   ——行数据引用未变的帧直接返回上一次 children 元组（FRAGMENT 子树据此
-    #   bailout）。``preview_lines`` 由 ``take_preview_lines`` 保证「内容相同 →
-    #   同一列表对象」，故**引用**相等即内容相等（不比较列表内容，避免 O(行数)
-    #   的逐项比较）。流式每帧新增内容时引用变化 → 正常重建。
+    # ★ 整帧复用：行数据引用未变的帧直接返回上一次 children 元组（FRAGMENT
+    #   子树据此 bailout）。``preview_lines`` 由 ``take_preview_lines`` 保证
+    #   「内容相同 → 同一列表对象」，故**引用**相等即内容相等（不比较列表内容，
+    #   避免 O(行数) 的逐项比较）。键含 ``is_live_content`` 与 ``sp``：live
+    #   content（含仅预览行阶段）末行带 spinner，spinner 帧字符变化时必须
+    #   重建（修复前该路径仅在非 live content 生效，预览-only 阶段无 spinner）。
     preview_ref = getattr(block, "preview_lines", None) or []
-    full_key = None
-    if not is_live_content:
-        full_key = (
-            block.lines, len(block.lines), block.committed_line_count,
-            preview_ref, width, block_idx, live_start,
-        )
-        prev = cache._full_key
-        if (
-            cache._full_children is not None
-            and prev is not None
-            and prev[0] is full_key[0]
-            and prev[1] == full_key[1]
-            and prev[2] == full_key[2]
-            and prev[3] is full_key[3]
-            and prev[4] == full_key[4]
-            and prev[5] == full_key[5]
-            and prev[6] == full_key[6]
-        ):
-            return cache._full_children
+    full_key = (
+        block.lines, len(block.lines), block.committed_line_count,
+        preview_ref, width, block_idx, live_start,
+        is_live_content, sp,
+    )
+    prev = cache._full_key
+    if (
+        cache._full_children is not None
+        and prev is not None
+        and prev[0] is full_key[0]
+        and prev[1] == full_key[1]
+        and prev[2] == full_key[2]
+        and prev[3] is full_key[3]
+        and prev[4] == full_key[4]
+        and prev[5] == full_key[5]
+        and prev[6] == full_key[6]
+        and prev[7] == full_key[7]
+        and prev[8] == full_key[8]
+    ):
+        return cache._full_children
     rows, ids = _block_styled_lines(block, live_start, width, with_ids=True)
     n_rows = len(rows)
     children: list = []
@@ -675,9 +676,8 @@ def _build_open_children(
             ),
         }))
     result = tuple(children)
-    if full_key is not None:
-        cache._full_key = full_key
-        cache._full_children = result
+    cache._full_key = full_key
+    cache._full_children = result
     return result
 
 
@@ -716,8 +716,14 @@ def OpenBlockLines(props) -> object:
     live_start = props["live_start"]
     block_idx = props["block_idx"]
     n = len(block.lines)
-    # ★ BEAUTY-32：live content 判定（kind == content 且未关闭且非空）
-    is_live_content = block.kind == "content" and not block.closed and n > 0
+    # ★ BEAUTY-32：live content 判定（kind == content 且未关闭）。★ 流式首段
+    #   内容全部在 preview_lines（未闭合段落，block.lines 为空）时同样属
+    #   live content——修复前要求 n > 0 → 首段预览期间末行无 spinner。
+    is_live_content = (
+        block.kind == "content"
+        and not block.closed
+        and (n > 0 or bool(getattr(block, "preview_lines", None)))
+    )
     sp = ""
     if is_live_content:
         from src.tui.app import _fx

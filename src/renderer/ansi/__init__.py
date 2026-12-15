@@ -987,6 +987,14 @@ class AnsiStreamRenderer:
         if apply_prefix:
             # 预览 token 的引用深度兜底（``peek_pending`` 不经 ``_mark_bq_depth``）
             self._ensure_preview_depth(tok)
+        if tok.type is TokenType.TOC_MARKER:
+            # [TOC] 标记的活动行 / 未闭合预览：在标记位置渲染当前已收集目录
+            # （与提交路径 ``write`` 的 TOC_MARKER 处理同源；修复前活动行
+            # 显示字面 ``[TOC]``、提交瞬间变目录框）。
+            lines = self._render_toc()
+            if apply_prefix:
+                lines = apply_token_prefixes(lines, tok)
+            return lines
         if tok.meta.get("preview"):
             method_name = _PREVIEW_SPECIAL_METHODS.get(tok.type)
             if method_name is None and tok.type is TokenType.HTML_BLOCK_LINE:

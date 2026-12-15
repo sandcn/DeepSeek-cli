@@ -17,6 +17,11 @@ def _is_table_row(stripped: str) -> bool:
         return False
     if _is_table_separator(stripped):
         return False
+    # ★ 行首连续双管道（``||spoiler text||``）是行内剧透语法，不是表格行：
+    #   表格行以单个 ``|`` 起（`| a | b |`）。修复前 ``count('|') >= 2``
+    #   命中，被收入表格候选缓冲后流式预览渲染成伪表格框线。
+    if check.startswith('||'):
+        return False
     if check.startswith('|'):
         return check.count('|') >= 2
     # ★ GFM-style: 无前导 pipe 的表格行，如 "Name|Age|City"
@@ -101,7 +106,7 @@ def parse_borderless_table(
         return None
     parsed: list[list[str]] = []
     ncols = 0
-    for raw in rows:
+    for idx, raw in enumerate(rows):
         s = raw.strip()
         if not s or not s.startswith('|') or not s.endswith('|'):
             return None
@@ -111,11 +116,17 @@ def parse_borderless_table(
         if _is_table_separator(s):
             return None
         cells = _parse_table_row(s)
-        if len(cells) < 2:
-            return None
-        if not parsed:
+        if idx == 0:
+            # 表头须至少 2 列（单列候选不足以判定为表格）
+            if len(cells) < 2:
+                return None
             ncols = len(cells)
         else:
+            # 数据行按 GFM 归一化（缺列补空、多列忽略）——修复前数据行也
+            # 要求 ≥2 列（与表头同标准），``| 1 |`` 这类缺列数据行使整表被拒、
+            # 流式预览（已按表格渲染）在提交瞬间塌成文本。
+            if not cells:
+                return None
             cells = _normalize_table_cells(cells, ncols)
         parsed.append(cells)
     if ncols < 2:

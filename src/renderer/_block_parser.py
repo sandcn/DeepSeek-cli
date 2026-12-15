@@ -455,6 +455,15 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         # 上一个实际发射的 Token 类型（跨 feed 保留）——表格表注判定用。
         self._prev_emitted_type: TokenType | None = None
 
+        # ── 预扫描（``_prescan_refs``）的块状态跟踪 ──
+        #   参考链接/脚注定义预扫描必须跳过代码块 / 数学块内容（否则代码里的
+        #   ``[1]: url`` / ``[^n]: text`` 会被登记进 ctx.ref_map / fn_map，
+        #   正文解析成链接/脚注且文末多出附录）。字段跨 feed 保留。
+        self._prescan_fence: tuple[str, int] | None = None
+        self._prescan_math: str | None = None
+        self._prescan_indented: bool = False
+        self._prescan_prev_blank: bool = True
+
         # Pandoc **前置表注**（``Table: 说明`` 位于表格上方）：暂存文本，下一
         # 行开始表格时随 TABLE 一起发射；否则按普通段落输出（不丢内容）。
         # 仅接受 ``Table:`` / ``Table caption:`` / ``表:`` / ``表注:`` 前缀——
@@ -813,6 +822,26 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         keep = max(1, limit - 1)
         return [rows[0]] + rows[-keep:]
 
+    def _append_table_tail_preview(self, out: list[Token],
+                                   tail: str) -> list[Token]:
+        """表格已完整行的预览后补活动行（未换行半行）文本。
+
+        表格数据行须整行才能解析（列数/对齐/框线宽度），活动行在换行前无法
+        并入表格；修复前直接忽略 → 当前正在输出的一行完全不可见（长行尤其
+        明显）。此处按普通文本行预览在表格下方（换行后并入表格）。
+        """
+        if not tail:
+            return out
+        text = tail
+        depth = self.bq_depth
+        if depth > 0 and _is_blockquote_line(text.strip()):
+            text = self._strip_bq_levels(text, depth)
+        text = text.strip()
+        if not text:
+            return out
+        out.append(Token(TokenType.PARAGRAPH, text, {"preview": True}))
+        return out
+
     @staticmethod
     def _preview_pending_single_row(row: str) -> list[Token]:
         """流式表格缓冲的单行**预览** Token。
@@ -904,10 +933,12 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         # 结束定界行归入容器外（由 NORMAL 预览渲染）。
         stripped_tail = _strip_left(tail)
         if mode == self._CONTAINER_DETAILS:
-            if stripped_tail.startswith('</details'):
+            if stripped_tail.lower().startswith('</details'):
                 return body, tail
         elif mode == self._CONTAINER_DIV:
-            if stripped_tail.strip() == ':::':
+            # 纯冒号闭合栅栏（长度 ≥3，可为 ``:::`` / ``::::`` 等）
+            st = stripped_tail.strip()
+            if len(st) >= 3 and st == ':' * len(st):
                 return body, tail
         body.append(stripped_tail)
         return body, ""
@@ -1074,7 +1105,12 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 meta["preview_dropped"] = dropped
             out.append(Token(TokenType.DETAILS_CLOSE, "", meta))
             if rest:
-                out.extend(self._preview_tokens_for_normal([], rest))
+                # 活动行是结束定界符（``</details`` / ``</details>``）时不
+                # 预览（换行后容器结束）；同行其后的文本回灌 NORMAL 预览。
+                _before, _after = _html_close_split(rest, 'details')
+                if _after.strip():
+                    out.extend(
+                        self._preview_tokens_for_normal([], _after.strip()))
             return out
         if st == _State.FENCED_DIV:
             body_all, rest = self._normalized_container_body(
@@ -1093,16 +1129,24 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 meta["preview_dropped"] = dropped
             out.append(Token(TokenType.FENCED_DIV_CLOSE, "", meta))
             if rest:
-                out.extend(self._preview_tokens_for_normal([], rest))
+                # 纯冒号闭合栅栏（``:::`` / ``::::``）不在预览中出现
+                # （换行后容器闭合，预览整块消失）。
+                _st = _strip_left(rest).strip()
+                if not (len(_st) >= 3 and _st == ':' * len(_st)):
+                    out.extend(self._preview_tokens_for_normal([], rest))
             return out
         # HTML_BLOCK：已闭合行即时 emit（引擎直接逐行渲染）；未换行的尾部
         # 活动行同样即时预览，保证实时可见。
+        # ★ 预览与提交同语义（修复 HTML 块预览跳变）：
+        #   - <pre>：收集行 + 活动行 → 代码块预览（修复前仅活动行、且按
+        #     普通 HTML 行渲染，块内完整行在闭合前完全不可见）；
+        #   - <p>/<h1-6>/<blockquote>：对应块级 Token（修复前按 HTML 内容行
+        #     缩进显示，提交瞬间变段落/标题/引用）；
+        #   - <table>/<ul>/<ol>/<dl>：结构化 Token 预览；
+        #   - 其他：内容行带开标签 attrs（居中/隐藏语义生效），闭合标签
+        #     活动行不显示（同行其后文本回灌 NORMAL）。
         if st == _State.HTML_BLOCK:
-            if tail:
-                out.append(Token(TokenType.HTML_BLOCK_LINE, tail,
-                                 {"preview": True,
-                                  "tag": self._block_html_tag}))
-            return out
+            return self._html_block_preview(st, tail, out)
 
         # ── 表格活动状态 ──
         # 表格行必须整行才可解析（列数/对齐/宽度依赖完整行），未换行尾部
@@ -1114,6 +1158,7 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                     "alignments": list(self._table_alignments),
                     "preview": True,
                 }))
+            self._append_table_tail_preview(out, tail)
             return self._append_pending_caption_preview(out)
 
         # ── 脚注定义续行（活动行）预览抑制 ──
@@ -1192,11 +1237,16 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                         return out
             body = list(self._pending_lines)
             rest = ""
+            tail_depth = depth
+            inner_text = ""
             if tail and _is_blockquote_line(tail.strip()):
-                # 未换行的引用活动行：剥离 > 前缀后并入引用内容（修复前
-                # 原样拼入 → 预览出现 ``│ > xxx``，提交后 ``>`` 消失的跳变）
-                _, text = _split_blockquote(tail.strip())
-                body.append(text)
+                # 未换行的引用活动行：剥离 > 前缀后按**真实嵌套深度 + 块级
+                # 语法**预览（修复前只剥前缀并统一用当前深度当正文渲染：
+                # `> - a` 显示字面 ``- a``、`> # H` 显示 ``# H``、`> > b`
+                # 丢嵌套前缀 ``│ │``——提交瞬间全部跳变）。
+                td, text = _split_blockquote(tail.strip())
+                tail_depth = max(1, td)
+                inner_text = text
             elif tail:
                 # 不以 > 开头 → 引用块已结束，tail 属于其后的新内容
                 rest = tail
@@ -1210,6 +1260,15 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                     meta["preview_dropped"] = dropped
                 out.append(Token(TokenType.BLOCKQUOTE_LINE,
                                  "\n".join(tail_body), meta))
+            if inner_text:
+                classified = self._classify_preview_block(
+                    _strip_left(inner_text).rstrip(), inner_text)
+                if classified:
+                    self._mark_bq_depth(classified, 0, tail_depth)
+                    out.extend(classified)
+                else:
+                    out.append(Token(TokenType.BLOCKQUOTE_LINE, inner_text,
+                                     {"depth": tail_depth, "preview": True}))
             out.append(Token(TokenType.BLOCKQUOTE_CLOSE, "",
                              {"depth": depth, "preview": True}))
             if rest:
@@ -1276,23 +1335,27 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 if parsed is None:
                     # 降级预览：与提交路径一致地把候选行并入段落缓冲（顺序不变）
                     out.extend(self._preview_tokens_for_normal(
-                        list(self._pending_lines) + list(rows_src), ""))
+                        list(self._pending_lines) + list(rows_src), tail))
                 else:
                     rows, aligns = parsed
                     out.append(Token(TokenType.TABLE, "", {
                         "rows": self._preview_table_rows(rows),
                         "alignments": aligns, "preview": True,
                     }))
+                    self._append_table_tail_preview(out, tail)
             else:
                 out.extend(self._preview_pending_single_row(rows_src[0]))
+                self._append_table_tail_preview(out, tail)
             return self._append_pending_caption_preview(out)
 
         # ── Grid table（Pandoc ``+---+``）收集中的预览 ──
         if self._grid_lines is not None:
             lines = list(self._grid_lines)
+            tail_consumed = False
             if tail and (_is_grid_table_border(tail)
                          or _is_grid_table_row(tail)):
                 lines.append(tail)
+                tail_consumed = True
             parsed = parse_grid_table(lines)
             if parsed is not None:
                 rows, aligns = parsed
@@ -1306,6 +1369,8 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             else:
                 out.append(Token(TokenType.PARAGRAPH, "\n".join(lines),
                                  {"preview": True}))
+            if not tail_consumed:
+                self._append_table_tail_preview(out, tail)
             return self._append_pending_caption_preview(out)
 
         # ── Pandoc simple table 收集中的预览 ──
@@ -1350,6 +1415,172 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
     # ═══════════════════════════════════════════════════════════
     # 流式预览：未换行活动行的语法分类（只读，不改解析器状态）
     # ═══════════════════════════════════════════════════════════
+
+    def _html_block_preview(self, st, tail: str, out: list[Token]) -> list[Token]:
+        """HTML 块活动行 / 收集行的流式预览（与提交路径同一语义）。"""
+        tag = self._block_html_tag
+        attrs = self._html_block_attrs or {}
+        if tag == 'pre':
+            # <pre>：收集行 + 活动行按代码块预览（闭合时提交同源）
+            lines = list(self._html_lines)
+            if tail:
+                lines.append(tail)
+            kept: list[str] = []
+            for raw_line in lines:
+                low_line = raw_line.lower()
+                cleaned = _strip_inline_code_tags(raw_line)
+                if (not cleaned.strip()
+                        and ("<code" in low_line or "</code>" in low_line)):
+                    continue
+                kept.append(cleaned)
+            content = "\n".join(kept).strip('\n')
+            content = decode_html_entities(content)
+            if content.strip():
+                lang = (getattr(self, "_html_pre_lang", "")
+                        or _html_pre_language(content))
+                out.append(Token(TokenType.CODE_BLOCK, content, {
+                    "lang": lang or "text", "attrs": "", "title": "",
+                    "preview": True, "closed": False,
+                    "lines": content.split("\n"),
+                }))
+            return out
+        if tag in self._HTML_COLLECT_TAGS:
+            lines = list(self._html_lines)
+            # 活动行若为闭合标签（`</table>` 等）不纳入；否则作为半行不参与
+            # 结构化解析（表格/列表行必须完整才能解析）。
+            out.extend(self._html_collect_preview_tokens(tag, lines))
+            if tail and not _strip_left(tail).lower().startswith('</' + tag):
+                out.append(Token(TokenType.HTML_BLOCK_LINE, tail, {
+                    "preview": True, "tag": tag, "attrs": attrs,
+                }))
+            return out
+        if tag == 'p':
+            before, after = _html_close_split(tail or '', 'p')
+            if before.strip():
+                out.append(Token(TokenType.PARAGRAPH, before.strip(),
+                                 {"preview": True}))
+            if after.strip():
+                out.extend(self._preview_tokens_for_normal([], after.strip()))
+            return out
+        level = _HTML_HEADING_LEVELS.get(tag)
+        if level is not None:
+            before, after = _html_close_split(tail or '', tag)
+            if before.strip():
+                out.append(Token(TokenType.HEADING, before.strip(), {
+                    "level": level, "preview": True,
+                }))
+            if after.strip():
+                out.extend(self._preview_tokens_for_normal([], after.strip()))
+            return out
+        if tag == 'blockquote':
+            before, after = _html_close_split(tail or '', 'blockquote')
+            if before.strip():
+                out.append(Token(TokenType.BLOCKQUOTE_LINE, before.strip(),
+                                 {"depth": 1, "preview": True}))
+            if after.strip():
+                out.extend(self._preview_tokens_for_normal([], after.strip()))
+            return out
+        if not tail:
+            return out
+        before, after = _html_close_split(tail, tag)
+        if before.strip():
+            out.append(Token(TokenType.HTML_BLOCK_LINE, before, {
+                "preview": True, "tag": tag, "attrs": attrs,
+            }))
+        if after.strip():
+            out.extend(self._preview_tokens_for_normal([], after.strip()))
+        return out
+
+    def _html_collect_preview_tokens(self, tag: str,
+                                     lines: list[str]) -> list[Token]:
+        """结构化 HTML 块（table/ul/ol/dl）收集行的预览 Token（只读）。
+
+        与 ``_emit_html_table`` / ``_emit_html_list`` / ``_emit_html_dl``
+        同解析逻辑，但不修改解析器状态；解析不出时返回空列表（调用方按
+        内容行预览兜底）。
+        """
+        out: list[Token] = []
+        try:
+            if tag == 'table':
+                rows: list[list[str]] = []
+                row_attr_list: list[list] = []
+                row_aligns: list[list[str]] = []
+                caption: str | None = None
+                for raw in lines:
+                    cap = _extract_html_tag_text(raw, 'caption')
+                    if cap is not None:
+                        caption = cap
+                    for tr in _iter_html_tag_blocks(raw, 'tr'):
+                        cells_attrs = list(_iter_html_cells(tr))
+                        if cells_attrs:
+                            rows.append([text for text, _ in cells_attrs])
+                            row_attr_list.append(
+                                [a for _, a in cells_attrs])
+                            row_aligns.append(
+                                _extract_html_cell_aligns(tr))
+                if not rows:
+                    return out
+                norm, ncols = _layout_html_table_rows(rows, row_attr_list)
+                if not norm or ncols == 0:
+                    return out
+                alignments = ['left'] * ncols
+                for aligns in row_aligns:
+                    for i, align in enumerate(aligns[:ncols]):
+                        if align and alignments[i] == 'left':
+                            alignments[i] = align
+                out.append(Token(TokenType.TABLE, "", {
+                    "rows": norm, "alignments": alignments, "preview": True,
+                }))
+                if caption:
+                    out.append(Token(TokenType.TABLE_CAPTION, caption,
+                                     {"preview": True}))
+                return out
+            if tag in ('ul', 'ol'):
+                start = None
+                if tag == 'ol':
+                    raw_start = (self._html_block_attrs or {}).get("start")
+                    if raw_start:
+                        try:
+                            start = int(str(raw_start).strip())
+                        except ValueError:
+                            start = None
+                items = _parse_html_list_items("\n".join(lines), tag,
+                                               start=start)
+                for depth, ordered, number, text in items:
+                    if not text:
+                        continue
+                    out.append(Token(TokenType.LIST_ITEM, text, {
+                        "indent": (depth - 1) * 2,
+                        "depth": depth,
+                        "bullet": not ordered,
+                        "number": number,
+                        "preview": True,
+                    }))
+                return out
+            if tag == 'dl':
+                items = _parse_html_dl_items("\n".join(lines))
+                current_term = ""
+                for kind, text in items:
+                    if kind == 'dt':
+                        if current_term:
+                            out.append(Token(
+                                TokenType.DEFINITION_ITEM, "",
+                                {"term": current_term, "preview": True}))
+                        current_term = text
+                        continue
+                    if not text:
+                        continue
+                    out.append(Token(TokenType.DEFINITION_ITEM, text, {
+                        "term": current_term, "preview": True,
+                    }))
+                    current_term = ""
+                if current_term:
+                    out.append(Token(TokenType.DEFINITION_ITEM, "",
+                                     {"term": current_term, "preview": True}))
+                return out
+        except Exception:
+            return []
+        return out
 
     def _preview_tokens_for_normal(self, lines: list[str], tail: str) -> list[Token]:
         """NORMAL 状态未提交内容（段落缓冲行 + 未换行活动行）→ 预览 Token。
@@ -1474,10 +1705,23 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         try:
             first = stripped[0]
 
-            # 引用
+            # TOC 标记（整行 ``[TOC]`` / ``[[TOC]]``，大小写不敏感）——与提交
+            # 路径同源；修复前活动行期间按字面 ``[TOC]`` 文本显示。
+            if stripped.strip().upper() in ('[TOC]', '[[TOC]]'):
+                return [Token(TokenType.TOC_MARKER, "", {"preview": True})]
+
+            # 引用（内层按块级语法递归分类并补引用前缀——修复前内层
+            # ``- a`` / ``# H`` / ``---`` 只当普通文本，提交瞬间跳变）
             if first == '>':
                 depth, text = _split_blockquote(stripped)
                 depth = max(1, depth)
+                inner_tokens = None
+                if text:
+                    inner_tokens = self._classify_preview_block(
+                        _strip_left(text).rstrip(), text)
+                if inner_tokens:
+                    self._mark_bq_depth(inner_tokens, 0, depth)
+                    return inner_tokens
                 return [
                     Token(TokenType.BLOCKQUOTE_OPEN, "",
                           {"depth": depth, "preview": True}),
@@ -1725,6 +1969,77 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
     # 预扫描
     # ═══════════════════════════════════════════════════════════
 
+    def _prescan_block_skip(self, raw_line: str) -> bool:
+        """预扫描：该行是否属于代码 / 数学块（不得把其中文本当定义扫描）。
+
+        维护与块解析一致的轻量状态机（围栏代码 / 缩进代码 / ``$$`` / ``\\[``）：
+        命中块内行（含开启/闭合行本身）返回 True（跳过定义扫描），否则 False。
+        空白行重置「上一行是否空行」标记；仅做保守跳过（不把正文误判为
+        代码——正文里的定义仍照常收录）。
+        """
+        lead = 0
+        n = len(raw_line)
+        while lead < n and raw_line[lead] in ' \t':
+            lead += 1
+        s = raw_line[lead:]
+        if not s.strip():
+            self._prescan_prev_blank = True
+            self._prescan_indented = False
+            return True
+        # 围栏代码块内（含闭合围栏行）
+        if self._prescan_fence is not None:
+            fc, fl = self._prescan_fence
+            t = s.strip()
+            if len(t) >= fl and t[0] == fc and all(c == fc for c in t):
+                self._prescan_fence = None
+                self._prescan_prev_blank = False
+            return True
+        # 数学块内（``$$`` / ``\[`` 定界）
+        if self._prescan_math is not None:
+            t = s.strip()
+            if self._prescan_math == '$$':
+                if t == '$$' or t.endswith('$$'):
+                    self._prescan_math = None
+            else:
+                if t.endswith('\\]'):
+                    self._prescan_math = None
+            self._prescan_prev_blank = False
+            return True
+        # 缩进代码块内 / 缩进续行（链接定义至多 3 空格缩进；4+ 为代码或
+        # 段落续行，其中的 ``[id]:`` 不是定义）
+        if lead >= 4 or raw_line.startswith('\t'):
+            self._prescan_indented = True
+            self._prescan_prev_blank = False
+            return True
+        if self._prescan_indented:
+            self._prescan_indented = False
+        # 围栏代码块开启行（` ```` / `~~~`，≤3 空格缩进；反引号围栏 info
+        # 不允许再含反引号）
+        if lead <= 3 and len(s) >= 3 and s[0] in ('`', '~') and s[:3] == s[0] * 3:
+            fc = s[0]
+            k = 1
+            while k < len(s) and s[k] == fc:
+                k += 1
+            rest = s[k:]
+            if not (fc == '`' and '`' in rest):
+                self._prescan_fence = (fc, k)
+                self._prescan_prev_blank = False
+                return True
+        # 数学块开启行（``$$`` / ``\[``；同一行闭合时不进入块状态）
+        t = s.strip()
+        if lead <= 3 and t.startswith('$$'):
+            if not (len(t) > 2 and t.endswith('$$')):
+                self._prescan_math = '$$'
+            self._prescan_prev_blank = False
+            return True
+        if lead <= 3 and t.startswith('\\['):
+            if not (len(t) > 2 and t.endswith('\\]')):
+                self._prescan_math = '\\['
+            self._prescan_prev_blank = False
+            return True
+        self._prescan_prev_blank = False
+        return False
+
     def _prescan_refs(self, start: int = 0):
         """预扫描参考链接 [id]: url 和脚注定义 [^id]: content。
 
@@ -1748,6 +2063,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 line = buf[:nl + 1] if (first and start) else buf[pos:nl + 1]
                 first = False
                 pos = nl + 1
+                # 代码/数学块内容不是链接/脚注定义（状态跨 feed 保持）
+                if self._prescan_block_skip(line.rstrip('\n')):
+                    continue
                 stripped = _strip_left(line)
                 if not stripped:
                     continue

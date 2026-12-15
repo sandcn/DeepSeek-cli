@@ -938,6 +938,58 @@ class AppModel(_ToolOutputMixin):
             )
         _release_open_caches(block)
 
+    # ── 流式角色头（已提交头行的 spinner 刷新） ─────────
+
+    def _committed_role_header_offset(self, block):
+        """未关闭流式块已提交角色头行在 ``committed_lines`` 的偏移（无则 None）。"""
+        if block.kind not in ("content", "reasoning"):
+            return None
+        if block.committed_line_count <= 0:
+            return None
+        offset = block.extra.get("_first_committed_offset")
+        if not isinstance(offset, int):
+            return None
+        if not (0 <= offset < len(self.committed_lines)):
+            return None
+        return offset
+
+    def refresh_streaming_role_headers(self) -> None:
+        """刷新流式块已提交角色头的 spinner / 呼吸色（每帧宿主钩子）。
+
+        流式块首次增量提交时角色头行进入 ``committed_lines``（静态 ``▍💬 回答``
+        / ``▍💭 思考``），此后 ``ChatView`` 不再走 live 头路径 → 头行冻结，
+        流式指示（spinner / 呼吸色）消失。此处按 ``live=True`` 重建头行并与
+        已提交行比较，变化时经 ``_replace_committed_line`` 替换（新建 Line +
+        列表身份变化，前缀缓存失效重绘）；时间基动效 0.1s 粒度去重。
+        """
+        if not self.committed_lines:
+            return
+        width = getattr(self, "width", 0)
+        for block in self.blocks:
+            if block.closed:
+                continue
+            offset = self._committed_role_header_offset(block)
+            if offset is None:
+                continue
+            header = _role_header_line(block, width, live=True)
+            if header is None:
+                continue
+            if self.committed_lines[offset] == header:
+                continue
+            self._replace_committed_line(offset, header)
+
+    def _restore_static_role_header(self, block) -> None:
+        """块关闭时把已提交角色头恢复为静态样式（关闭后不再动画）。"""
+        offset = self._committed_role_header_offset(block)
+        if offset is None:
+            return
+        header = _role_header_line(block, getattr(self, "width", 0))
+        if header is None:
+            return
+        if self.committed_lines[offset] == header:
+            return
+        self._replace_committed_line(offset, header)
+
     # ── 推理/内容通道 ───────────────────────────────
 
     def ensure_reasoning(self):
@@ -1027,6 +1079,9 @@ class AppModel(_ToolOutputMixin):
             #   从 committed_count 起连续提交**全部已关闭块**，遇未关闭块
             #   （如仍流式的 content）自然停止——语义安全。
             self.commit_block(len(self.blocks) - 1)
+            # 关闭后角色头恢复静态（流式期间由 refresh_streaming_role_headers
+            # 刷成 spinner/呼吸态；关闭后不得残留动画帧）
+            self._restore_static_role_header(block)
 
     def reopen_reasoning(self) -> None:
         """重新打开推理通道（CLOSED → INACTIVE）。"""
@@ -1088,6 +1143,8 @@ class AppModel(_ToolOutputMixin):
             #   窗口守卫阻断（大回答流式期间无法增量提交 → 全量 live 渲染）。
             #   ``commit_block(len-1)`` 连续提交全部已关闭块，遇未关闭块停止。
             self.commit_block(len(self.blocks) - 1)
+            # 关闭后角色头恢复静态（同 close_reasoning）
+            self._restore_static_role_header(block)
 
     def reopen_content(self) -> None:
         """重新打开内容通道（多轮会话新一轮内容前调用）。"""

@@ -572,6 +572,7 @@ class _BlockParserStreamMixin:
         body_tokens = self._parse_sub_blocks(body_lines)
         self._block_lines = []
         tokens.append(Token(TokenType.DETAILS_CLOSE, "", {
+            "summary": self._details_summary,
             "body_tokens": body_tokens,
             "body_lines": body_lines,
             "open": self._details_open,

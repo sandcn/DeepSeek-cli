@@ -648,6 +648,19 @@ class _SessionFrameMixin:
                     refresh_titles()
                 except Exception:
                     _logger.debug("refresh_running_tool_titles 异常", exc_info=True)
+            # ★ 流式块已提交角色头的 spinner/呼吸刷新（与上面工具卡标题行
+            #   刷新同族：增量提交后头行进 committed_lines，不再走 live 头
+            #   路径 → 每帧按 live 态重建并经 _replace_committed_line 原位
+            #   替换；关闭时由模型恢复静态）。
+            refresh_headers = getattr(
+                self._model, "refresh_streaming_role_headers", None,
+            )
+            if refresh_headers is not None:
+                try:
+                    refresh_headers()
+                except Exception:
+                    _logger.debug(
+                        "refresh_streaming_role_headers 异常", exc_info=True)
             # ★ 方向6（resize 后流式渲染宽度陈旧）：宽度变化时向开放通道
             #   renderer（AnsiStreamRenderer.set_width 已实现）传播新宽度——
             #   TOC 边框/表格宽度在 resize 后刷新；已关闭通道 renderer 为

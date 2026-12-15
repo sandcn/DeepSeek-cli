@@ -149,13 +149,17 @@ def _shrink_widths(widths: list[int], max_total: int, ncols: int) -> list[int]:
     widths = list(widths)
     budget = max_total - 3 * ncols - 1  # 内容总预算
     if budget <= 0:
-        return [1] * ncols
+        # 终端宽度连边框都放不下：列宽归零（内容不渲染，仅保留框线结构，
+        # 不溢出；渲染层对 width<=0 的列跳过内容）。
+        return [0] * ncols
     # ★ 修复（review 方向）：循环守卫用 max(widths) > 1 而非 min(widths) > 1
     #   ——修复前任一列已为 1（如 ✔ 列）即整体停止收缩，宽列无法再降，
     #   超预算表格溢出终端宽度。
-    while sum(widths) > budget and max(widths) > 1:
+    # ★ 极窄终端：预算不足以每列 1 列时允许继续收缩到 0（宽 0 列不渲染内容，
+    #   保证表格总宽 <= 终端宽度；修复前保底 1 列，列数多时仍溢出 1+ 列）。
+    while sum(widths) > budget and max(widths) > 0:
         i = max(range(ncols), key=lambda i: widths[i])
-        if widths[i] > 1:
+        if widths[i] > 0:
             widths[i] -= 1
         else:
             break
@@ -189,6 +193,11 @@ def _wrap_runs(runs: list[Run], maxw: int) -> list[list[Run]]:
         buf_w = 0
         for ch in run.text:
             cw = wcswidth_simple(ch)
+            # ★ 极窄列（列宽 < 单字符显示宽度，如宽 2 的 CJK 字符放进
+            #   1 列）：该字符无法容纳，跳过——修复前仍塞入当前行，行宽
+            #   超过列宽（表格框线整体溢出终端宽度，破坏行宽不变量）。
+            if cw > maxw:
+                continue
             if cur_w + buf_w + cw > maxw and (cur or buf):
                 if buf:
                     cur.append(Run(buf, run.style, link))
@@ -234,6 +243,11 @@ def _render_row_runs(cells, widths, aligns, style,
     ncols = len(widths)
     cols: list[tuple[list[AnsiLine], int]] = []
     for i in range(ncols):
+        if widths[i] <= 0:
+            # 极窄终端收缩到 0 列的列：不渲染内容（仅保留列分隔与留白），
+            # 保证行宽不变量
+            cols.append(([AnsiLine()], 0))
+            continue
         cols.append(_cell_lines(cells[i] if i < len(cells) else "",
                                 style, widths[i], cache))
     max_above = max((b for _, b in cols), default=0)

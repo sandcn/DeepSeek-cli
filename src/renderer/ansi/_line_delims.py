@@ -47,6 +47,12 @@ _BRACE_PREFIXES = ("{++", "{--", "{==", "{~~", "{>>", "{-", "{+", "{color:")
 #: toggle 定界符的键最大重复长度（``***`` 与更长连续同字符归并，保守不拆分）
 _TOGGLE_KEY_MAX = 3
 
+#: HTML 空元素（void）标签——不需要闭合标签，不进入「未闭合 HTML 标签」计数。
+_HTML_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+    "meta", "param", "source", "track", "wbr",
+})
+
 
 def _toggle_key(ch: str, k: int) -> str:
     """toggle 定界符键：``ch`` 重复 ``min(k, 3)`` 次（``**`` 与 ``*`` 分开计数）。
@@ -140,6 +146,21 @@ def _scan_line(line: str, state: dict) -> None:
             pos = i + 1
             continue
         if ch == "{":
+            # ★ `{color:NAME}` 开启 / `{color}` 闭合：其内部 `}` 是颜色值
+            #   定界符（不是闭合标签），修复前 `}` 减计数导致 `{color:red}a\n
+            #   b{color}` 被误判为行边界安全（预览泄漏字面标签）。
+            if line.startswith("{color:", i):
+                end = line.find("}", i + 7)
+                if end >= 0 and end - (i + 7) <= 20:
+                    state["{"] = state.get("{", 0) + 1
+                    pos = end + 1
+                    continue
+            if line.startswith("{color}", i):
+                v = state.get("{", 0)
+                if v > 0:
+                    state["{"] = v - 1
+                pos = i + 7
+                continue
             if any(line.startswith(p, i) for p in _BRACE_PREFIXES):
                 state["{"] = state.get("{", 0) + 1
             pos = i + 1
@@ -151,15 +172,50 @@ def _scan_line(line: str, state: dict) -> None:
             pos = i + 1
             continue
         if ch == "<":
+            # ★ HTML 标签按「整标签」跟踪：开标签 +1（自闭合/void 不计）、
+            #   闭标签 -1。修复前按 `<` / `>` 字符配对（`<b>` 自身配平）——
+            #   跨行标签（`<b>x\n y</b>` / `{color:red}` / `<math>`）的行
+            #   边界状态被误判为空，预览逐行解析泄漏标签原文。
             next_ch = line[i + 1] if i + 1 < n else ""
-            if next_ch.isalpha() or next_ch in "/!?":
+            if not (next_ch.isalpha() or next_ch in "/!?"):
+                pos = i + 1
+                continue
+            end = line.find(">", i + 1)
+            if end < 0:
+                # 行尾半截标签（`<div` / `</span`）：视为未闭合开定界符
                 state["<"] = state.get("<", 0) + 1
-            pos = i + 1
+                pos = i + 1
+                continue
+            body = line[i + 1:end]
+            if body.startswith("!"):
+                # 注释 / doctype：不改变标签嵌套状态
+                pos = end + 1
+                continue
+            if body.startswith("/"):
+                raw = body[1:].lstrip()
+                j = 0
+                while j < len(raw) and (raw[j].isalnum() or raw[j] in "-:"):
+                    j += 1
+                if j > 0:
+                    v = state.get("<", 0)
+                    if v > 0:
+                        state["<"] = v - 1
+                pos = end + 1
+                continue
+            raw = body.lstrip()
+            j = 0
+            while j < len(raw) and (raw[j].isalnum() or raw[j] in "-:"):
+                j += 1
+            name = raw[:j].lower()
+            if not name:
+                pos = end + 1
+                continue
+            self_closing = body.rstrip().endswith("/")
+            if not self_closing and name not in _HTML_VOID_TAGS:
+                state["<"] = state.get("<", 0) + 1
+            pos = end + 1
             continue
         if ch == ">":
-            v = state.get("<", 0)
-            if v > 0:
-                state["<"] = v - 1
             pos = i + 1
             continue
         pos = i + 1
