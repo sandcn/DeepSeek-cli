@@ -178,12 +178,14 @@ def _make_round_callbacks(
             # 桌面通知
             _notify_chat_completed(session.messages, notify_elapsed)
 
-        # ★ 排出流式输入：queued（Enter提交）优先 → 跳过下轮输入提示
-        #   buffer_text（未提交）→ 作为 prefill
+        # ★ 排出流式输入：queued（Enter 提交，可多条）全部转交主循环逐条处理
+        #   （不再丢弃第 2 条）；buffer_text（未提交）→ 无论是否有排队都作为
+        #   prefill 保留（修复前 queued 非空时 buffer_text 被静默丢弃）。
         queued, buffer_text = input_.drain_all()
-        if queued is not None:
-            loop_state["queued_input"] = queued
-        elif buffer_text:
+        queued_items = [item for item in queued if item]
+        if queued_items:
+            loop_state["queued_input"] = queued_items
+        if buffer_text:
             clean = ''.join(c for c in buffer_text
                             if c.isprintable() or c in ('\n', '\t'))
             if clean:

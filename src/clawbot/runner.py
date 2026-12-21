@@ -356,7 +356,7 @@ class ClawBotRunner:
         #   后台 bash/subagent 期间，消息队列一有消息（本地输入 / 微信消息）
         #   即停止等待、结束当前轮，由 _consume_loop 取走并处理该条消息
         #   （后台任务继续运行，不杀不标记 managed_by_tool）。
-        from ..app_loop._loop import _make_pending_input_probe
+        from ..app_loop._loop import _make_pending_input_probe, _queued_input_items
 
         try:
             agent_obj = getattr(session, "agent", None)
@@ -396,17 +396,19 @@ class ClawBotRunner:
                 #   loop_state["queued_input"]；修复前主循环不消费它，用户在 AI
                 #   回复期间输入的消息**静默丢失**（消息被吞、无任何处理/回显）。
                 #   与 InteractiveLoop._handle_round 的 queued_input 语义一致。
+                #   ★ 2026-12：生成期间可累计多条排队（逐条入队，不再丢弃第 2 条）。
                 queued_input = self._loop_state.pop("queued_input", None)
                 if queued_input:
-                    # ★ /stop 实时中断：AI 生成期间本地排队输入 /stop 立即触发中断
-                    if self._try_stop_local(queued_input):
-                        continue
-                    await queue.put({
-                        "source": "local",
-                        "from_id": LOCAL_USER_ID,
-                        "ctx": "",
-                        "text": queued_input,
-                    })
+                    for item in _queued_input_items(queued_input):
+                        # ★ /stop 实时中断：AI 生成期间本地排队输入 /stop 立即触发中断
+                        if self._try_stop_local(item):
+                            continue
+                        await queue.put({
+                            "source": "local",
+                            "from_id": LOCAL_USER_ID,
+                            "ctx": "",
+                            "text": item,
+                        })
                     continue
 
                 # ★ 输入修复：恢复 AI 生成期间用户正在输入（未 Enter）的文本——

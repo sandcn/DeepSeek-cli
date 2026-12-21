@@ -2,7 +2,7 @@
 
 将 Input 上帝类中的缓冲状态、编辑方法、历史管理、队列与回显逻辑逐行迁移，
 保持零逻辑改动：
-  - 缓冲状态: _buffer / _cursor_pos / _submitted_text / _input_ready / _lock
+  - 缓冲状态: _buffer / _cursor_pos / _queued（FIFO 排队）/ _input_ready / _lock
   - 编辑方法: handle_char / handle_chars / set_buffer / _backspace / _left / _right /
               _up / _down / _home / _end / _word_left / _word_right / _delete /
               _delete_word_left / _kill_to_bol / _kill_to_eol / _enter
@@ -36,6 +36,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -88,7 +89,11 @@ class InputBufferEditor:
         # ── 缓冲状态（原 InputBuffer） ──
         self._buffer: str = ""
         self._cursor_pos: int = 0
-        self._submitted_text: str = ""
+        # ★ 2026-12（用户需求）：排队输入由单槽改为无上限 FIFO 队列——AI 流式
+        #   输出期间可连续按 Enter 提交多条，全部保留、逐条处理（修复前第二次
+        #   Enter 被 ``_enter`` 早退丢弃）。``_input_ready`` 事件与队列非空
+        #   同步，供 ``wait_until_ready`` 等既有读取方使用。
+        self._queued: deque[str] = deque()
         self._input_ready = threading.Event()
         self._lock = threading.Lock()
         self._echo_callback = echo_callback
@@ -347,15 +352,36 @@ class InputBufferEditor:
             result = self._buffer
         self._echo(result)
 
-    def get_queued_input(self) -> str | None:
-        """获取排队输入（Enter 提交的文本），返回 None 表示无排队输入。"""
-        if not self._input_ready.is_set():
-            return None
-        with self._lock:
-            text = self._submitted_text
-            self._submitted_text = ""
+    @property
+    def _submitted_text(self) -> str:
+        """兼容访问器：队首提交文本（无排队时为空串）。
+
+        ★ 2026-12：排队输入由单槽改为 FIFO 队列。旧调用方（editmsg 插件的
+        finally 清理路径等）读写 ``_submitted_text`` 的语义保持不变：
+        读 = 队首条目；写非空 = 作为唯一排队条目；写空串 = 清空整个排队队列
+        （与 ``_input_ready`` 同步）。不加锁（调用方可能已持 ``self._lock``）。
+        """
+        return self._queued[0] if self._queued else ""
+
+    @_submitted_text.setter
+    def _submitted_text(self, value: str) -> None:
+        self._queued.clear()
+        if value:
+            self._queued.append(value)
+            self._input_ready.set()
+        else:
             self._input_ready.clear()
-        return text
+
+    def get_queued_input(self) -> str | None:
+        """获取一条排队输入（Enter 提交的文本，FIFO），无排队返回 None。"""
+        with self._lock:
+            if not self._queued:
+                self._input_ready.clear()
+                return None
+            text = self._queued.popleft()
+            if not self._queued:
+                self._input_ready.clear()
+            return text
 
     def has_queued_input(self) -> bool:
         """是否有排队输入等待处理。"""
@@ -386,7 +412,7 @@ class InputBufferEditor:
                 self._buffer = ""
                 self._cursor_pos = 0
             if clear_queue:
-                self._submitted_text = ""
+                self._queued.clear()
                 self._input_ready.clear()
             self._history_idx = -1
             self._saved_input_before_history = ""
@@ -399,16 +425,19 @@ class InputBufferEditor:
             self._redo_stack.clear()
             self._undo_coalesce_key = None
 
-    def drain_all(self) -> tuple[str | None, str]:
-        """排出所有流式输入状态：返回 (submitted_text, buffer_text)。
+    def drain_all(self) -> tuple[list[str], str]:
+        """排出所有流式输入状态：返回 (queued_texts, buffer_text)。
+
+        queued_texts：全部排队提交（FIFO 顺序，空列表表示无排队输入——
+        生成期间可累计多条，全部保留不丢弃）；buffer_text：未提交的编辑缓冲。
 
         BUG-T7：drain_all 清理 ``_input_ready`` 事件——消费后事件不残留 set
         状态（消除编排器对「事件已 set 但 submitted 已清空」的防御路径依赖）。
         """
         with self._lock:
-            submitted = self._submitted_text if self._input_ready.is_set() else None
+            submitted = list(self._queued)
+            self._queued.clear()
             buffer_text = self._buffer
-            self._submitted_text = ""
             self._buffer = ""
             self._cursor_pos = 0
             self._history_idx = -1
@@ -438,7 +467,7 @@ class InputBufferEditor:
             self._buffer = text
             self._cursor_pos = len(text)
             self._history_idx = -1
-            self._submitted_text = ""
+            self._queued.clear()
             self._input_ready.clear()
 
     def get_history_indicator(self) -> str:
@@ -636,9 +665,7 @@ class InputBufferEditor:
 
         方向D 步骤14：反向历史搜索激活时（Ctrl+R），Enter 应用当前匹配到缓冲
         并退出搜索（不提交——bash 语义：接受匹配项到命令行继续编辑）。
-        搜索分支置于 ``_input_ready`` 早退判断**之前**（P2-6 修复）：搜索模式
-        不提交、不受抑制语义约束——若进入搜索前存在未消费排队输入，早退会静默
-        跳过搜索 Enter/Tab 应用匹配，搜索状态残留。
+        搜索分支优先于普通提交分支：搜索模式不提交、不受排队语义约束。
         """
         with self._lock:
             if self._search_active:
@@ -654,8 +681,8 @@ class InputBufferEditor:
                 text = self._buffer
                 applied_search = True
             else:
-                if self._input_ready.is_set():
-                    return
+                # ★ 2026-12（用户需求）：不再在已有排队输入时早退丢弃——生成
+                #   期间可连续 Enter 多条，全部按 FIFO 排队、逐条处理。
                 text = self._buffer
                 applied_search = False
                 # ★ 命令直连（2026-10-22 用户需求）：斜杠命令经上层判定后
@@ -672,7 +699,7 @@ class InputBufferEditor:
                     self._redo_stack.clear()
                     self._undo_coalesce_key = None
                 else:
-                    self._submitted_text = text
+                    self._queued.append(text)
                     self._buffer = ""
                     self._cursor_pos = 0
                     self._input_ready.set()

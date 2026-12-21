@@ -568,8 +568,8 @@ class Input:
         """
         self._dispatcher.reset(clear_queue=clear_queue, clear_buffer=clear_buffer)
 
-    def drain_all(self) -> tuple[str | None, str]:
-        """排出所有流式输入状态：返回 (submitted_text, buffer_text)。"""
+    def drain_all(self) -> tuple[list[str], str]:
+        """排出所有流式输入状态：返回 (queued_texts, buffer_text)。"""
         return self._buffer_editor.drain_all()
 
     def set_buffer(self, text: str) -> None:

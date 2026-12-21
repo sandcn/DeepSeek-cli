@@ -63,6 +63,25 @@ _logger = logging.getLogger(__name__)
 _CONSUME_SHUTDOWN_TIMEOUT = 5.0
 
 
+def _queued_input_items(queued) -> list[str]:
+    """把 ``_loop_state['queued_input']`` 规范化为非空文本列表。
+
+    生成期间允许用户持续按 Enter 排队多条消息（不再单槽覆盖/丢弃）：
+    ``_on_round_end`` 写入的是列表；旧代码/测试可能写入单条字符串，两种
+    形态都兼容。空串条目（空提交按 Enter）按普通输入等待路径的语义忽略。
+    """
+    if not queued:
+        return []
+    if isinstance(queued, str):
+        candidates = [queued]
+    else:
+        try:
+            candidates = [str(item) for item in queued]
+        except TypeError:
+            candidates = [str(queued)]
+    return [item for item in candidates if item]
+
+
 def _make_pending_input_probe(queue, input_instance=None):
     """构造「待处理用户输入」探测回调（agent 等待后台任务时优先消费消息）。
 
@@ -596,6 +615,10 @@ class InteractiveLoop:
             if self._msg_done_ref is not None and not self._msg_done_ref.is_set():
                 self._msg_done_ref.set()
 
+    def _pop_queued_inputs(self) -> list[str]:
+        """取出 loop_state 中全部排队输入（生成期间 Enter 提交，可多条）。"""
+        return _queued_input_items(self._loop_state.pop("queued_input", None))
+
     async def _dispatch_queued_input(
         self,
         queued: str,
@@ -670,13 +693,16 @@ class InteractiveLoop:
                 return _RoundResult(should_exit=not completed)
 
             # ★ 流式期间用户按了 Enter → 仅在无 prefill 时触发
+            #   （生成期间可累计多条排队消息，FIFO 逐条处理，不再丢弃第 2 条）
             if not prefill:
-                queued = self._loop_state.pop("queued_input", None)
-                if queued:
-                    should_exit = await self._dispatch_queued_input(
-                        queued, session, state, queue, msg_done,
-                    )
-                    return _RoundResult(should_exit=should_exit)
+                queued_items = self._pop_queued_inputs()
+                if queued_items:
+                    for queued in queued_items:
+                        if await self._dispatch_queued_input(
+                            queued, session, state, queue, msg_done,
+                        ):
+                            return _RoundResult(should_exit=True)
+                    return _RoundResult(should_exit=False)
 
             # ★ 等待 render 线程处理完待渲染内容
             self._ui.flush()
@@ -1359,14 +1385,19 @@ class InteractiveLoop:
                 if not round_completed:
                     self._notify_consumer_gone()
 
-            # 生成期间用户按 Enter 排队的输入：逐条处理，直到没有新排队输入。
+            # 生成期间用户按 Enter 排队的输入：逐条处理（可多条），直到没有新排队输入。
             while round_completed and not self._force_exit.is_set():
-                queued = self._loop_state.pop("queued_input", None)
-                if not queued:
+                queued_items = self._pop_queued_inputs()
+                if not queued_items:
                     break
-                if await self._dispatch_queued_input(
-                    queued, session, state, queue, msg_done,
-                ):
+                stop = False
+                for queued in queued_items:
+                    if await self._dispatch_queued_input(
+                        queued, session, state, queue, msg_done,
+                    ):
+                        stop = True
+                        break
+                if stop:
                     break
 
             # 单次模式回答完立即保存退出：等标题（最多 10s）再保存。
