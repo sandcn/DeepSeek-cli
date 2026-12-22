@@ -47,8 +47,12 @@ def _supports_max_tokens(summarize_fn) -> bool:
 
 
 def _invoke_summarize(summarize_fn, messages, model, max_tokens):
-    """调用摘要函数；支持 ``max_tokens`` 时一并传入（否则按基础签名）。"""
-    if max_tokens and _supports_max_tokens(summarize_fn):
+    """调用摘要函数；支持 ``max_tokens`` 时一并传入（否则按基础签名）。
+
+    注意 ``max_tokens == 0`` 表示**不限制**，同样必须传给实现（此前用
+    ``if max_tokens`` 判断会把它当「未指定」吞掉）。
+    """
+    if _supports_max_tokens(summarize_fn):
         return summarize_fn(messages, model=model, max_tokens=max_tokens)
     return summarize_fn(messages, model=model)
 

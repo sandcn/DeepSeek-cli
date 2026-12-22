@@ -14,14 +14,20 @@ def _is_reasoner_model(model: str) -> bool:
     return any(p in model for p in reasoner_patterns()) or is_deepseek_v4_model(model)
 
 
-def _get_reasoning_effort() -> str:
-    """读取当前生效模型的思考级别（low/medium/high/max），异常回退 'max'。
+def _get_reasoning_effort(model: str | None = None) -> str:
+    """读取模型的思考级别（low/medium/high/max），异常回退 'max'。
 
-    取值 = 当前生效模型档案的 ``reasoning_effort``（空则回退全局默认）；
-    ``/models`` 中可对每个模型独立设置。
+    取值 = 按 ``model`` 定位的模型档案 ``reasoning_effort``（空则回退全局
+    默认）；无匹配档案回退当前生效档案。
     """
     try:
-        from ...config.model_profiles import effective_reasoning_effort
+        from ...config.model_profiles import (
+            effective_reasoning_effort,
+            model_profile_for_model,
+        )
+        profile = model_profile_for_model(model) if model else None
+        if profile is not None:
+            return effective_reasoning_effort(profile)
         return effective_reasoning_effort()
     except Exception:
         return "max"
@@ -36,16 +42,15 @@ def _get_thinking_enabled() -> bool:
         return True
 
 
-def _get_temperature() -> float | None:
-    """读取请求应携带的温度（0.0~2.0）；思考模式开启时返回 None（不发送）。
+def _get_temperature(model: str | None = None) -> float | None:
+    """读取请求应携带的温度（0.0~2.0）；DeepSeek 思考模式开启时返回 None。
 
-    取值 = 当前生效模型档案的 ``temperature``（空则回退全局默认）；
-    ``/models`` 中可对每个模型独立设置。DeepSeek 思考模式不支持温度
-    （设置不报错但被忽略），故思考模式开启时返回 ``None``。
+    取值 = 按 ``model`` 定位的模型档案 ``temperature``（空则回退全局默认）。
+    DeepSeek 思考模式不支持温度（设置不报错但被忽略），故此时返回 ``None``。
     """
     try:
         from ...config.model_profiles import request_temperature
-        return request_temperature()
+        return request_temperature(model=model)
     except Exception:
         return 0.2
 
@@ -78,7 +83,7 @@ class OpenAICompatAdapter(BaseLLMAdapter):
     ) -> dict:
         # 温度：思考模式开启时 DeepSeek 会忽略该参数（官方文档「思考模式不
         # 支持 temperature」），此时不发送；关闭思考模式（Ctrl+T）后才携带。
-        temperature = _get_temperature()
+        temperature = _get_temperature(model)
         extra_kwargs = {} if temperature is None else {"temperature": temperature}
         kwargs = self._build_base_kwargs(
             model, messages, tools, stream, stream_options,
@@ -92,7 +97,7 @@ class OpenAICompatAdapter(BaseLLMAdapter):
             if _get_thinking_enabled():
                 kwargs["thinking"] = {
                     "type": "enabled",
-                    "reasoning_effort": _get_reasoning_effort(),
+                    "reasoning_effort": _get_reasoning_effort(model),
                 }
             else:
                 # 关闭思考模式（Ctrl+T）：DeepSeek V4 官方默认 enabled，
@@ -104,6 +109,18 @@ class OpenAICompatAdapter(BaseLLMAdapter):
     def parse_response(self, response: dict) -> dict:
         """解析非流式响应为统一格式"""
         return self._parse_openai_compat_response(response)
+
+    def _responses_supports_reasoning(self, model: str) -> bool:
+        """仅推理能力模型发送 Responses ``reasoning`` 参数。
+
+        非推理模型（gpt-4o 等）对 unknown param ``reasoning`` 会 400；
+        DeepSeek 适配器默认视为支持，这里按 DeepSeek 推理模式 + OpenAI
+        推理系列名称判断。
+        """
+        if self.is_reasoner_model(model):
+            return True
+        name = str(model or "").strip().lower()
+        return name.startswith(("o1", "o3", "o4", "gpt-5")) or "reasoning" in name
 
     # parse_stream_chunk 继承自 BaseLLMAdapter 的默认实现
     # （_parse_openai_stream_chunk），使用标准 choices[0].delta 格式解析。

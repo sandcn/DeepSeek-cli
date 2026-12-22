@@ -39,7 +39,10 @@ from ..._unicode_text import sanitize_surrogates, sanitize_surrogates_deep
 
 _logger = logging.getLogger(__name__)
 
-_STREAM_IDLE_TIMEOUT = 120.0
+#: 流空闲超时（秒）：推理模型思考阶段可能长时间无可见 token，120s 会把
+#: 深度思考中途掐断（随后被当作空响应重发）；放宽到 300s（与流式 HTTP
+#: 读超时同量级），中断轮询仍每 0.1s 响应 ESC。
+_STREAM_IDLE_TIMEOUT = 300.0
 #: 中断轮询间隔（秒）——等待 SSE 下一块数据期间，以该间隔检查全局中断信号
 #: （threading.Event，跨线程/跨事件循环）；中断到达即取消「取块」任务，使
 #: 用户在 SSE 无数据（流卡住）时按 ESC/Ctrl+C 也能立即结束迭代，而不必等
@@ -359,6 +362,21 @@ class AsyncStreamPipeline:
                     first = choices[0]
                 except (IndexError, TypeError):
                     continue
+
+                # finish_reason=length / content_filter：确定性截断 / 过滤，
+                # 标记 incomplete（_build_result 会丢弃残缺工具调用并给出明确
+                # 提示；is_empty_stream_result 不把它当空响应重试）。
+                finish_reason = (
+                    first.get("finish_reason") if isinstance(first, dict) else None
+                )
+                if finish_reason in ("length", "content_filter"):
+                    ctx.stream_incomplete = True
+                    if not ctx.stream_incomplete_reason:
+                        ctx.stream_incomplete_reason = (
+                            "max_output_tokens"
+                            if finish_reason == "length"
+                            else "content_filter"
+                        )
 
                 delta = first.get("delta", {}) if isinstance(first, dict) else {}
                 if not delta:
@@ -966,18 +984,28 @@ async def stream_call_async(
 
     # 通过适配器构建请求参数（含 thinking 参数注入等适配逻辑）
     from ..adapters.base import effective_api_type
-    # API 类型按**当前生效档案**选择：
+    # API 类型按**模型对应档案**选择（无匹配档案回退当前生效档案）：
     # - responses  → /responses 端点与 input/instructions 结构；
-    # - anthropic  → 强制 Anthropic Messages 协议（即使模型名不匹配
-    #   claude/anthropic，或在其它 provider 下临时选 Anthropic API）；
-    # - 其余（默认）→ 按模型名路由适配器（兼容历史 anthropic 档案）。
-    api_type = effective_api_type()
+    # - anthropic  → 强制 Anthropic Messages 协议；
+    # - 其余（默认）→ 按模型名路由适配器（有模型档案时以档案 api_type 为准）。
+    try:
+        api_type = effective_api_type(model)
+    except TypeError:
+        api_type = effective_api_type()
     if api_type == "anthropic":
         from ..adapters.anthropic import AnthropicAdapter
         adapter = AnthropicAdapter()
     else:
         from .._adapter_manager import get_adapter
         adapter = get_adapter(model)
+        try:
+            from ...config.model_profiles import model_profile_for_model
+            has_profile = model_profile_for_model(model) is not None
+        except Exception:
+            has_profile = False
+        if has_profile and getattr(adapter, "_protocol", "") == "anthropic":
+            from ..adapters.openai_compat import OpenAICompatAdapter
+            adapter = OpenAICompatAdapter()
     if api_type == "responses":
         kwargs = adapter.build_responses_request_kwargs(
             messages=messages,
@@ -1036,7 +1064,9 @@ async def stream_call_async(
             # Responses API：SSE 事件（response.*）→ 统一增量格式，使
             # AsyncStreamPipeline.process() 按 choices[0].delta 路径解析。
             # 每流独立 state（适配器实例按模型缓存共享，必须隔离工具累积）。
-            raw_iter = await chat_completions_async_responses(**kwargs)
+            raw_iter = await chat_completions_async_responses(
+                _copy_messages=False, **kwargs,
+            )
 
             async def _responses_to_unified(raw):
                 state: dict = {}
@@ -1080,12 +1110,21 @@ async def stream_call_async(
                     if not ctx.stream_failure_message:
                         ctx.stream_failure_message = str(state.get("failure_message") or "")
                     raise
+                finally:
+                    aclose = getattr(raw, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            _logger.debug("关闭 Responses 原始流异常", exc_info=True)
             response_iter = _responses_to_unified(raw_iter)
         elif api_type == "anthropic" or getattr(adapter, '_protocol', '') == 'anthropic':
             # base_url 不传 adapter._base_url（那是适配器构造默认值，不随
-            # /models 档案变化）——交由客户端读取当前生效档案 BASE_URL，
-            # 并在端点规范化后请求 .../messages。
-            raw_iter = await chat_completions_async_anthropic(**kwargs)
+            # /models 档案变化）——交由客户端按 model 解析接口地址并在端点
+            # 规范化后请求 .../messages。
+            raw_iter = await chat_completions_async_anthropic(
+                _copy_messages=False, **kwargs,
+            )
             # ★ 转换层：将 Anthropic SSE chunks 转换为统一格式（OpenAI 兼容），
             #    使 AsyncStreamPipeline.process() 能按 choices[0].delta.content 路径解析。
             # ★ 并发安全：为每条流创建独立的工具累积状态 dict——适配器实例被
@@ -1093,11 +1132,21 @@ async def stream_call_async(
             #    并发流交叉污染（工具参数串流），故显式传入每流独立 state。
             async def _anthropic_to_unified(raw):
                 tool_acc: dict = {}
-                async for chunk in raw:
-                    yield adapter.parse_stream_chunk(chunk, tool_acc)
+                try:
+                    async for chunk in raw:
+                        yield adapter.parse_stream_chunk(chunk, tool_acc)
+                finally:
+                    aclose = getattr(raw, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            _logger.debug("关闭 Anthropic 原始流异常", exc_info=True)
             response_iter = _anthropic_to_unified(raw_iter)
         else:
-            response_iter = await chat_completions_async(**kwargs)
+            response_iter = await chat_completions_async(
+                _copy_messages=False, **kwargs,
+            )
         # response_iter 是 AsyncIterator[dict]（统一格式）
         result = await pipeline.process(ctx, response_iter, silent)
         # ★ 空响应（无正文/无推理/无工具调用）不是合法回答：抛 EmptyResponseError
@@ -1157,9 +1206,14 @@ async def stream_call_async(
             _logger.warning("stream_call_async 流式异常（未产出内容）：%s，交由重试层重试", e)
             raise
         else:
-            # ★ 已产出部分内容：返回已累积内容（重启流会重复渲染已显示内容，
-            # 故不重试；保留已接收的 tool_calls / content 不丢失）。
+            # ★ 已产出部分内容：不重试（重启流会重复渲染已显示内容）。但必须
+            # 标记为失败：_build_result 会追加「响应失败」提示并丢弃可能残缺
+            # 的 tool_calls（此前静默把半截回答当完整结果保存）。
             _logger.warning("stream_call_async 流式异常（已产出部分内容）：%s，返回已累积内容", e)
+            if not ctx.esc_interrupted and not ctx.tracker.interrupted:
+                ctx.stream_failed = True
+                if not ctx.stream_failure_message:
+                    ctx.stream_failure_message = str(e) or "流式响应中断"
         result = pipeline._build_result(ctx)
         if not ctx._cleaned_up:
             try:

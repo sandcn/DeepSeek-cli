@@ -156,10 +156,6 @@ class ConfigProxy(ConfigPort):
         return _config.MAX_CONTEXT_CHARS
 
     @property
-    def MAX_OUTPUT_CHARS(self) -> int:
-        return _config.MAX_OUTPUT_CHARS
-
-    @property
     def MAX_RETRIES(self) -> int:
         return _config.MAX_RETRIES
 

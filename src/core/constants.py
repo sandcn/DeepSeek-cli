@@ -21,6 +21,7 @@ __all__: list[str] = [
     "SOFT_GREEN", "SOFT_BLUE", "SOFT_YELLOW", "DARK_GRAY",
     # ── 内部模型调用标签 ──
     "STREAM_LABEL_SUMMARIZE", "STREAM_LABEL_TITLE", "STREAM_LABEL_LOOP_PROMPT",
+    "STREAM_LABEL_WEB_SEARCH",
 ]
 
 # ── ANSI 终端颜色常量（纯色值，无依赖） ────────────────
@@ -84,6 +85,9 @@ STREAM_LABEL_TITLE = "session-title"
 #: 主对话——core 侧据此把该调用排除出 ``main · N%`` 上下文使用率统计，TUI 也不
 #: 渲染其流式内容（调用方另传 ``silent=True``）。
 STREAM_LABEL_LOOP_PROMPT = "loop-prompt"
+
+#: ``web_search`` 原生搜索调用的统计标签（不占主 Agent 上下文）。
+STREAM_LABEL_WEB_SEARCH = "web-search"
 
 # ── Token 格式化常量 ──
 

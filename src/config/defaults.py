@@ -129,6 +129,14 @@ PROVIDERS = {
             "mimo-v2.5",
         ],
         "token_prices": {}
+    },
+    "ollama": {
+        # Ollama 提供 /v1/chat/completions 兼容端点（本地默认 11434）。
+        "base_url": "http://localhost:11434/v1/chat/completions",
+        "anthropic_base_url": "",
+        "default_model": "",
+        "models": [],
+        "token_prices": {}
     }
 }
 
@@ -168,8 +176,6 @@ DEFAULTS = {
     #   服务端 prompt_tokens + 新增消息估算；无基线时回退全量估算），确保
     #   「显示达到阈值」与「自动压缩触发」永不脱节。
     "max_context_chars": 3000000,
-    # 单次输出最大字符数（默认 1M = 1000000 字符；可在 RC / /config 中覆盖）
-    "max_output_chars": 1000000,
     "max_retries": 10,
     "retry_base_sec": 30.0,
     # ── 空响应（无正文/无推理/无工具调用）自动重发上限 ──
@@ -390,14 +396,6 @@ CONFIG_KEYS = {
         # 引用 DEFAULTS 保持单一事实源（与 MAX_RETRIES 同一约定，
         # 避免 rc 键缺失兜底与 DEFAULTS 双源漂移）
         "default": DEFAULTS["max_context_chars"],
-        "cacheable": True,
-    },
-    "MAX_OUTPUT_CHARS": {
-        "rc_path": ("max_output_chars",),
-        "type": int,
-        # 引用 DEFAULTS 保持单一事实源（与 MAX_RETRIES 同一约定，
-        # 避免 rc 键缺失兜底与 DEFAULTS 双源漂移）
-        "default": DEFAULTS["max_output_chars"],
         "cacheable": True,
     },
     "MAX_RETRIES": {
@@ -676,7 +674,6 @@ CONFIG_BOUNDS = {
     # 全局默认温度（0.0~2.0；/models 中可按模型档案覆盖）
     "TEMPERATURE": (0.0, 2.0),
     "MAX_CONTEXT_CHARS": (1, None),
-    "MAX_OUTPUT_CHARS": (1, None),
     # API 调用最大重试次数（负数无语义）
     "MAX_RETRIES": (0, 100),
     # 重试基础间隔（秒）

@@ -9,6 +9,7 @@ from ..constants import (
     STREAM_LABEL_LOOP_PROMPT,
     STREAM_LABEL_SUMMARIZE,
     STREAM_LABEL_TITLE,
+    STREAM_LABEL_WEB_SEARCH,
 )
 
 #: 不计入「Agent 新增输入」的内部模型调用标签（压缩摘要 / 会话标题 / /loop
@@ -18,6 +19,7 @@ _NON_AGENT_INPUT_LABELS = frozenset({
     STREAM_LABEL_SUMMARIZE,
     STREAM_LABEL_TITLE,
     STREAM_LABEL_LOOP_PROMPT,
+    STREAM_LABEL_WEB_SEARCH,
 })
 
 

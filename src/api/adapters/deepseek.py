@@ -7,7 +7,7 @@
 - 权限/认证错误的中文化提示
 
 设计原则：
-- 与 OpenAI 兼容 API 共享 HTTP 传输层（client.py）
+- 与 OpenAI 兼容 API 共享 HTTP 传输层（client_async.py）
 - 仅封装 DeepSeek 特有的请求构造/响应解析逻辑
 - 出厂即正确：所有 DeepSeek 消息自动修复 reasoning_content
 """
@@ -36,14 +36,20 @@ _CLASSIC_MODELS: set[str] = {
 # DeepSeekAdapter
 # ═══════════════════════════════════════════════════════════════
 
-def _get_reasoning_effort() -> str:
-    """读取当前生效模型的思考级别（low/medium/high/max）。
+def _get_reasoning_effort(model: str | None = None) -> str:
+    """读取模型的思考级别（low/medium/high/max）。
 
-    取值 = 当前生效模型档案的 ``reasoning_effort``（空则回退全局默认）；
-    ``/models`` 中可对每个模型独立设置。延迟导入避免模块加载循环依赖。
+    取值 = 按 ``model`` 定位的模型档案 ``reasoning_effort``（空则回退全局
+    默认）；无匹配档案回退当前生效档案。延迟导入避免模块加载循环依赖。
     """
     try:
-        from ...config.model_profiles import effective_reasoning_effort
+        from ...config.model_profiles import (
+            effective_reasoning_effort,
+            model_profile_for_model,
+        )
+        profile = model_profile_for_model(model) if model else None
+        if profile is not None:
+            return effective_reasoning_effort(profile)
         return effective_reasoning_effort()
     except Exception:
         return "max"
@@ -58,17 +64,17 @@ def _get_thinking_enabled() -> bool:
         return True
 
 
-def _get_temperature() -> float | None:
-    """读取请求应携带的温度（0.0~2.0）；思考模式开启时返回 None（不发送）。
+def _get_temperature(model: str | None = None) -> float | None:
+    """读取请求应携带的温度（0.0~2.0）；DeepSeek 思考模式开启时返回 None。
 
-    取值 = 当前生效模型档案的 ``temperature``（空则回退全局默认）；
+    取值 = 按 ``model`` 定位的模型档案 ``temperature``（空则回退全局默认）；
     ``/models`` 中可对每个模型独立设置。DeepSeek 思考模式不支持温度
     （设置不报错但被忽略），故思考模式开启时返回 ``None``，由调用方省略
     该键；关闭思考模式（Ctrl+T）后温度才真正生效。
     """
     try:
         from ...config.model_profiles import request_temperature
-        return request_temperature()
+        return request_temperature(model=model)
     except Exception:
         return 0.2
 
@@ -84,7 +90,7 @@ class DeepSeekAdapter(BaseLLMAdapter):
     注：deepseek-chat / deepseek-reasoner（及 coder 系列）已于 2026-07-24
     正式退役，不再可用——模型名由模型档案（/models）配置。
 
-    使用方式（由 model.py 自动路由）:
+    使用方式（由 provider 注册表 / model_async 路由）:
         adapter = DeepSeekAdapter()
         kwargs = adapter.build_request_kwargs(messages, model, tools)
         response = chat_completions(**kwargs)
@@ -132,7 +138,7 @@ class DeepSeekAdapter(BaseLLMAdapter):
         # 温度：思考模式开启时 DeepSeek 会忽略该参数（官方文档「思考模式不
         # 支持 temperature」），此时不发送（避免「发了但被忽略」的误导）；
         # 关闭思考模式（Ctrl+T）后才携带并真正生效。
-        temperature = _get_temperature()
+        temperature = _get_temperature(model)
         extra_kwargs = {} if temperature is None else {"temperature": temperature}
         kwargs = self._build_base_kwargs(
             model, messages, tools, stream, stream_options,
@@ -150,7 +156,7 @@ class DeepSeekAdapter(BaseLLMAdapter):
             if _get_thinking_enabled():
                 kwargs["thinking"] = {
                     "type": "enabled",
-                    "reasoning_effort": _get_reasoning_effort(),
+                    "reasoning_effort": _get_reasoning_effort(model),
                 }
             else:
                 # 关闭思考模式（Ctrl+T）：DeepSeek V4 官方默认 enabled，
@@ -167,14 +173,10 @@ class DeepSeekAdapter(BaseLLMAdapter):
         与 OpenAI 兼容格式共享基类解析逻辑，
         DeepSeek 额外保留原始 usage 字段 + V4 thinking 转置。
         """
-        result = self._parse_openai_compat_response(response, preserve_raw_usage=True)
-
-        # DeepSeek V4 兼容：推理内容为空时可能将 content 填入 reasoning_content
-        if result["reasoning_content"] and not result["content"] and not result["tool_calls"]:
-            result["content"] = result["reasoning_content"]
-            result["reasoning_content"] = ""
-
-        return result
+        # 非流式解析与流式路径同口径：reasoning_content 保持在独立字段，
+        # 不再把「只有推理无正文」的响应改写成 content（此前非流式与流式
+        # 语义不一致；仅推理回答的落库由 pipeline 统一处理）。
+        return self._parse_openai_compat_response(response, preserve_raw_usage=True)
 
     # parse_stream_chunk 继承自 BaseLLMAdapter 的默认实现
     # （_parse_openai_stream_chunk），DeepSeek 的 SSE 格式与 OpenAI 兼容，

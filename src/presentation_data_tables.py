@@ -323,7 +323,6 @@ CONFIG_ENTRY_DESC_MAP: dict[str, str] = {
     "CUSTOM_THEMES": "自定义主题配色（/theme 主题选择器编辑保存；主题名 → 槽位 → 样式规格）",
     # ── 数值配置 ──
     "MAX_CONTEXT_CHARS": "上下文最大字符数",
-    "MAX_OUTPUT_CHARS": "单次输出最大字符数",
     "MAX_RETRIES": "API 调用最大重试次数",
     "EMPTY_RESPONSE_MAX_RETRIES": "空响应自动重发上限（0=无限重试直到拿到回答或 ESC 中断）",
     "RETRY_BASE_SEC": "重试基础间隔（秒）",

@@ -344,7 +344,7 @@ async def test_anthropic_client_missing_base_url_raises(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_stream_call_async_forces_anthropic_by_api_type(monkeypatch):
-    monkeypatch.setattr(adapters_base, "effective_api_type", lambda: "anthropic")
+    monkeypatch.setattr(adapters_base, "effective_api_type", lambda *a, **k: "anthropic")
     monkeypatch.setattr(model_profiles, "request_temperature", lambda *a, **k: None)
 
     captured: dict = {}
@@ -397,7 +397,7 @@ async def test_stream_call_async_forces_anthropic_by_api_type(monkeypatch):
 @pytest.mark.asyncio
 async def test_stream_call_async_anthropic_streams_tool_call(monkeypatch):
     """完整 stream_call_async 路径：Anthropic 工具调用 SSE → 可执行 tool_calls。"""
-    monkeypatch.setattr(adapters_base, "effective_api_type", lambda: "anthropic")
+    monkeypatch.setattr(adapters_base, "effective_api_type", lambda *a, **k: "anthropic")
     monkeypatch.setattr(model_profiles, "request_temperature", lambda *a, **k: None)
 
     async def _fake_anthropic(**kwargs):
@@ -440,7 +440,7 @@ async def test_stream_call_async_anthropic_streams_tool_call(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sync_call_forces_anthropic_by_api_type(monkeypatch):
-    monkeypatch.setattr(model_async, "_effective_api_type", lambda: "anthropic")
+    monkeypatch.setattr(model_async, "_effective_api_type", lambda *a, **k: "anthropic")
     monkeypatch.setattr(model_profiles, "request_temperature", lambda *a, **k: None)
 
     def _fail_get_adapter(model):

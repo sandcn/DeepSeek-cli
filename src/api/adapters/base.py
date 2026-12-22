@@ -12,22 +12,46 @@ def _extract_cache_usage(raw_usage: dict) -> tuple[int, int]:
     - DeepSeek：``prompt_cache_hit_tokens`` / ``prompt_cache_miss_tokens``
     - OpenAI：``prompt_tokens_details.cached_tokens``（命中数，未命中 = 总输入 - 命中）
 
+    修复「真实 0 命中被判为无缓存数据」：字段**存在**且值为 0 时按
+    ``(0, prompt_tokens)`` 返回，而不是 ``(0, 0)``——否则
+    ``compute_cache_hit_rate`` 把 0% 命中显示成「—」，且未命中 token 漏计。
+
     Returns:
-        (input_cache_hit, input_cache_miss) 均为 int；无法识别时返回 (0, 0)。
+        (input_cache_hit, input_cache_miss) 均为 int；无任何缓存字段返回 (0, 0)。
     """
     if not isinstance(raw_usage, dict):
         return 0, 0
-    hit = raw_usage.get("prompt_cache_hit_tokens", 0) or 0
-    miss = raw_usage.get("prompt_cache_miss_tokens", 0) or 0
-    if hit or miss:
-        return int(hit), int(miss)
-    details = raw_usage.get("prompt_tokens_details") or {}
-    if isinstance(details, dict):
-        cached = details.get("cached_tokens", 0) or 0
-        if cached:
-            total = raw_usage.get("prompt_tokens", 0) or 0
-            cached = int(cached)
-            return cached, max(int(total) - cached, 0)
+    try:
+        total = int(raw_usage.get("prompt_tokens", raw_usage.get("input_tokens", 0)) or 0)
+    except (TypeError, ValueError):
+        total = 0
+    has_deepseek = (
+        "prompt_cache_hit_tokens" in raw_usage or "prompt_cache_miss_tokens" in raw_usage
+    )
+    if has_deepseek:
+        try:
+            hit = int(raw_usage.get("prompt_cache_hit_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            hit = 0
+        try:
+            miss = int(raw_usage.get("prompt_cache_miss_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            miss = 0
+        hit = max(0, hit)
+        miss = max(0, miss)
+        if miss <= 0 and total > hit:
+            miss = total - hit
+        return hit, miss
+    details = raw_usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and "cached_tokens" in details:
+        try:
+            cached = int(details.get("cached_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            cached = 0
+        cached = max(0, cached)
+        if total > 0:
+            cached = min(cached, total)
+        return cached, max(total - cached, 0)
     return 0, 0
 
 
@@ -316,11 +340,16 @@ def _extract_responses_output_items(output) -> tuple[str, str, list, list]:
     return "\n\n".join(message_parts), "".join(reasoning_parts), tool_calls, failed_ids
 
 
-def effective_api_type() -> str:
-    """当前生效模型档案的 API 类型（无档案/异常 → ``completions``）。"""
+def effective_api_type(model: str | None = None) -> str:
+    """API 类型：按 ``model`` 定位模型档案，无匹配时回退当前生效档案。
+
+    按 model 解析可避免「请求模型名来自档案 A、协议却来自激活档案 B」错配
+    （SubAgent 低优先级模型 / ``--load`` 恢复会话 / ClawBot ``/model``）。
+    无档案/异常 → ``completions``。
+    """
     try:
-        from ...config.model_profiles import current_api_type
-        return current_api_type()
+        from ...config.model_profiles import api_type_for_model
+        return api_type_for_model(model)
     except Exception:
         return "completions"
 
@@ -389,6 +418,14 @@ def _parse_openai_stream_chunk(chunk: dict) -> dict:
         first = choices[0]
     except (IndexError, TypeError):
         return result
+
+    if isinstance(first, dict):
+        finish_reason = first.get("finish_reason")
+        if finish_reason in ("length", "content_filter"):
+            result["stream_status"] = "incomplete"
+            result["incomplete_reason"] = (
+                "max_output_tokens" if finish_reason == "length" else "content_filter"
+            )
 
     delta = first.get("delta", {}) if isinstance(first, dict) else {}
     if not delta:
@@ -493,6 +530,13 @@ class BaseLLMAdapter(ABC):
             usage["input_cache_miss"] = cache_miss
             if preserve_raw_usage:
                 usage["_raw"] = resp_usage
+        # 非流式截断 / 内容过滤：与 Responses 路径同一语义（_call_sync_async
+        # 读取 `_incomplete_reason`，给正文追加截断提示并丢弃工具调用）。
+        finish_reason = first.get("finish_reason") if isinstance(first, dict) else None
+        if finish_reason in ("length", "content_filter"):
+            usage["_incomplete_reason"] = (
+                "max_output_tokens" if finish_reason == "length" else "content_filter"
+            )
 
         tool_calls = []
         raw_tool_calls = msg.get("tool_calls")
@@ -549,23 +593,37 @@ class BaseLLMAdapter(ABC):
         if max_tokens is not None and int(max_tokens) > 0:
             kwargs["max_output_tokens"] = int(max_tokens)
 
-        # 温度 / 思考级别（与 Chat Completions 路径同口径：思考模式开启时
-        # DeepSeek 忽略温度，故不发；思考级别映射为 Responses 的 effort）。
+        # 温度 / 思考级别（与 Chat Completions 路径同口径：按 model 定位
+        # 模型档案；仅 DeepSeek 思考模式忽略温度；思考级别映射为 effort）。
         try:
             from ...config.model_profiles import (
-                effective_reasoning_effort, request_temperature, thinking_enabled,
+                effective_reasoning_effort, model_profile_for_model,
+                request_temperature, thinking_enabled,
             )
-            temperature = request_temperature()
+            profile = model_profile_for_model(model)
+            temperature = request_temperature(profile, model=model)
             if temperature is not None:
                 kwargs["temperature"] = float(temperature)
-            effort = self._responses_reasoning_effort(
-                effective_reasoning_effort(), thinking_enabled(),
-            )
-            if effort:
-                kwargs["reasoning"] = {"effort": effort}
+            # 非推理能力模型不发送 reasoning（OpenAI 非推理模型会因未知参数
+            # 400）；DeepSeek 适配器默认视为支持。
+            if self._responses_supports_reasoning(model):
+                effort_value = (
+                    effective_reasoning_effort(profile)
+                    if profile is not None
+                    else effective_reasoning_effort()
+                )
+                effort = self._responses_reasoning_effort(
+                    effort_value, thinking_enabled(),
+                )
+                if effort:
+                    kwargs["reasoning"] = {"effort": effort}
         except Exception:
             pass
         return kwargs
+
+    def _responses_supports_reasoning(self, model: str) -> bool:
+        """该模型是否支持 Responses ``reasoning`` 参数（子类可收紧）。"""
+        return True
 
     def _responses_reasoning_effort(
         self, effort: str, thinking_on: bool,

@@ -85,25 +85,27 @@ def _convert_tool_content_blocks(blocks: list) -> list:
     return converted
 
 
-#: 未指定 ``max_tokens`` 时的保守默认值（保持既有行为）。
+#: 历史保守默认值（保留导出兼容；``None`` 现按「不限制」处理）。
 _DEFAULT_MAX_OUTPUT_TOKENS = 4096
-#: 调用方要求「不限制」（``max_tokens <= 0``）时的输出上限。Anthropic 的
-#: ``max_tokens`` 为必填字段，无法真正省略，故取项目内置模型元数据
-#: （``config.defaults.PROVIDERS``）标注的最大输出量级（claude-opus-5-5
-#: 128K 输出）；更老模型若上限更低，由 API 返回明确错误，调用方按自身
-#: 失败策略处理。
+#: 调用方要求「不限制」（``max_tokens <= 0``）或未指定（``None``）时的输出
+#: 上限。Anthropic 的 ``max_tokens`` 为必填字段，无法真正省略，故取项目内置
+#: 模型元数据（``config.defaults.PROVIDERS``）标注的最大输出量级
+#: （claude-opus-5-5 128K 输出）。此前 ``None`` 用 4096 保守值，主对话路径
+#: 从不传 max_tokens → Anthropic 主对话被永久限制在 4096 tokens（长回答 /
+#: 大工具参数被截断）。更老模型若上限更低，由 API 返回明确错误。
 _UNLIMITED_MAX_OUTPUT_TOKENS = 128_000
 
 
 def _resolve_max_tokens(max_tokens: int | None) -> int:
     """把通用的 ``max_tokens`` 语义映射为 Anthropic 必填字段。
 
-    - ``None``：未指定 → 保守默认 4096；
+    - ``None``：未指定 → 不限制（最大输出常量，与 OpenAI 兼容路径
+      「不主动设置 = 交给服务端默认/最大」语义对齐）；
     - ``<= 0``：不限制 → 最大输出常量；
     - ``> 0``：使用调用方指定的值。
     """
     if max_tokens is None:
-        return _DEFAULT_MAX_OUTPUT_TOKENS
+        return _UNLIMITED_MAX_OUTPUT_TOKENS
     value = int(max_tokens)
     return _UNLIMITED_MAX_OUTPUT_TOKENS if value <= 0 else value
 
@@ -153,8 +155,8 @@ class AnthropicAdapter(BaseLLMAdapter):
         Args:
             stream_options: 被忽略。Anthropic API 通过 message_delta
                 事件自动返回 usage，无需通过 stream_options 显式请求。
-            max_tokens: 输出上限；``None`` = 保守默认 4096，``<=0`` = 不限
-                制（使用 :data:`_UNLIMITED_MAX_OUTPUT_TOKENS`），``>0`` 用指定值。
+            max_tokens: 输出上限；``None`` / ``<=0`` = 不限制（使用
+                :data:`_UNLIMITED_MAX_OUTPUT_TOKENS`），``>0`` 用指定值。
         """
         # ★ 每次新请求开始时创建新的流式累积状态实例，而非 clear() 复用，
         #    彻底避免缓存适配器实例跨请求复用导致的残留污染。
@@ -165,16 +167,15 @@ class AnthropicAdapter(BaseLLMAdapter):
             "model": model,
             "messages": anthro_messages,
             # max_tokens 为单次响应的最大输出 token 上限（Anthropic 必填）。
-            # 未显式指定时保持 4096 保守值（与全局 max_output_chars 不同口径、
-            # 不做换算）；调用方要求不限制时使用最大输出常量。
+            # 未显式指定时按「不限制」使用最大输出常量（不再用 4096 保守值
+            # ——主对话从不传该参数，否则长回答 / 大工具参数会被截断）。
             "max_tokens": _resolve_max_tokens(max_tokens),
         }
-        # 温度（当前模型档案 > 全局默认，Anthropic 官方支持 0.0~1.0，clamp 保证安全）。
-        # 与 DeepSeek 一致：思考模式开启时温度会被服务端忽略，故此时不发送
-        # （避免「配置了但没生效」的误导）；关闭思考模式（Ctrl+T）后才携带。
+        # 温度（按模型档案 > 全局默认，Anthropic 官方支持 0.0~1.0，clamp 保证安全）。
+        # 仅 DeepSeek 思考模式会忽略温度；Anthropic 模型始终按配置发送。
         try:
             from ...config.model_profiles import request_temperature as _request_temperature
-            temperature = _request_temperature()
+            temperature = _request_temperature(model=model)
             if temperature is not None:
                 kwargs["temperature"] = min(max(float(temperature), 0.0), 1.0)
         except (ImportError, TypeError, ValueError):
@@ -242,9 +243,12 @@ class AnthropicAdapter(BaseLLMAdapter):
                 _flush_tool_results()
                 tc = msg.get("tool_calls")
                 if tc:
-                    content_blocks: list[dict] = [
-                        {"type": "text", "text": content or ""},
-                    ]
+                    # 只有存在正文时才加入 text block：Anthropic 拒绝空的
+                    # ``{"type": "text", "text": ""}`` 块（400），而模型只返回
+                    # tool_use 无文本时 content 为空是最常见情形。
+                    content_blocks: list[dict] = []
+                    if content:
+                        content_blocks.append({"type": "text", "text": content})
                     for t in tc:
                         func = t.get("function") or {}
                         content_blocks.append({
@@ -289,11 +293,15 @@ class AnthropicAdapter(BaseLLMAdapter):
         """解析 Anthropic 非流式响应为统一格式"""
         content_blocks = response.get("content", [])
         content = ""
+        reasoning_content = ""
         tool_calls = []
         for block in content_blocks:
-            if block.get("type") == "text":
+            btype = block.get("type")
+            if btype == "text":
                 content += block.get("text", "")
-            elif block.get("type") == "tool_use":
+            elif btype == "thinking":
+                reasoning_content += block.get("thinking", "") or ""
+            elif btype == "tool_use":
                 tool_calls.append({
                     "id": block.get("id", ""),
                     "name": block.get("name", ""),
@@ -302,16 +310,24 @@ class AnthropicAdapter(BaseLLMAdapter):
         usage = response.get("usage", {})
         read = usage.get("cache_read_input_tokens", 0) or 0
         plain = usage.get("input_tokens", 0) or 0
+        creation = usage.get("cache_creation_input_tokens", 0) or 0
+        usage_out = {
+            # 总输入 = 普通输入 + 缓存创建 + 缓存读取（此前漏算 cache_creation，
+            # 导致 Anthropic 输入 token / 成本 / 上下文基线偏低）
+            "input": plain + read + creation,
+            "output": usage.get("output_tokens", 0),
+            "input_cache_hit": read,
+            "input_cache_miss": plain + creation,
+        }
+        stop_reason = str(response.get("stop_reason") or "")
+        if stop_reason == "max_tokens":
+            usage_out["_incomplete_reason"] = "max_output_tokens"
+        elif stop_reason == "refusal":
+            usage_out["_incomplete_reason"] = "content_filter"
         return {
             "content": content,
-            "reasoning_content": "",
-            "usage": {
-                # 总输入 = 普通输入（含缓存创建）+ 缓存读取
-                "input": plain + read,
-                "output": usage.get("output_tokens", 0),
-                "input_cache_hit": read,
-                "input_cache_miss": plain,
-            },
+            "reasoning_content": reasoning_content,
+            "usage": usage_out,
             "tool_calls": tool_calls,
         }
 
@@ -363,9 +379,13 @@ class AnthropicAdapter(BaseLLMAdapter):
                     acc["_cache_read_input_tokens"] = int(
                         usage.get("cache_read_input_tokens", 0) or 0
                     )
+                    acc["_cache_creation_input_tokens"] = int(
+                        usage.get("cache_creation_input_tokens", 0) or 0
+                    )
                 except (TypeError, ValueError):
                     acc["_input_tokens"] = 0
                     acc["_cache_read_input_tokens"] = 0
+                    acc["_cache_creation_input_tokens"] = 0
         else:
             acc = state if state is not None else self._stream_tool_acc
 
@@ -438,11 +458,17 @@ class AnthropicAdapter(BaseLLMAdapter):
                     try:
                         arguments = json.loads(partial)
                     except json.JSONDecodeError:
-                        arguments = {"raw": partial}
+                        # 截断 / 非法 JSON：原样输出参数串（而不是包成
+                        # {"raw": ...} 的「合法」对象）。下游
+                        # convert_tool_calls_map_with_status 解析失败会置
+                        # _parse_failed_ids → retry_on_parse_failure 重试；
+                        # 此前包一层 dict 会让残缺参数被当作有效参数执行。
+                        arguments = partial
+                    else:
+                        if not isinstance(arguments, dict):
+                            arguments = {"value": arguments}
                 else:
                     arguments = {}
-                if not isinstance(arguments, dict):
-                    arguments = {"value": arguments}
                 result["tool_calls"] = [{
                     "index": index,
                     "id": acc_entry.get("id", ""),
@@ -459,17 +485,33 @@ class AnthropicAdapter(BaseLLMAdapter):
                 read = usage.get("cache_read_input_tokens")
                 if read is None:
                     read = acc.get("_cache_read_input_tokens", 0)
+                creation = usage.get("cache_creation_input_tokens")
+                if creation is None:
+                    creation = acc.get("_cache_creation_input_tokens", 0)
                 try:
                     plain_i = int(plain or 0)
                     read_i = int(read or 0)
+                    creation_i = int(creation or 0)
                     output_i = int(usage.get("output_tokens", 0) or 0)
                 except (TypeError, ValueError):
-                    plain_i = read_i = output_i = 0
+                    plain_i = read_i = creation_i = output_i = 0
                 result["usage"] = {
-                    "input": plain_i + read_i,
+                    "input": plain_i + read_i + creation_i,
                     "output": output_i,
                     "input_cache_hit": read_i,
-                    "input_cache_miss": plain_i,
+                    "input_cache_miss": plain_i + creation_i,
                 }
+            # stop_reason 截断 / 拒绝：标记 incomplete，供流式管线丢弃残缺
+            # 工具调用并提示用户（此前被忽略，截断输出当正常回答落库）。
+            delta_obj = chunk.get("delta") if isinstance(chunk.get("delta"), dict) else {}
+            stop_reason = str(
+                delta_obj.get("stop_reason") or chunk.get("stop_reason") or ""
+            )
+            if stop_reason == "max_tokens":
+                result["stream_status"] = "incomplete"
+                result["incomplete_reason"] = "max_output_tokens"
+            elif stop_reason == "refusal":
+                result["stream_status"] = "incomplete"
+                result["incomplete_reason"] = "content_filter"
 
         return result

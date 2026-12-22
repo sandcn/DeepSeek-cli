@@ -281,6 +281,11 @@ class Pipeline:
                     ctx.error = e
                     ctx.interrupted = True
                     await self._fire_on_exception_async(ctx, e)
+                    # ★ 用户可见性：重试层对耗尽/不可重试错误已改为抛异常
+                    #   （不再返回错误文本冒充模型正文），此处必须让错误显示
+                    #   出来——此前只记日志、ctx.error 无消费者，401/400 等
+                    #   永久错误在界面上表现为「静默无输出」。
+                    self._report_model_error(agent, e)
 
                 if ctx.interrupted:
                     break
@@ -496,9 +501,37 @@ class Pipeline:
             return
         # 工具调用 → 由 run_round_async 中的中间件钩子处理
         # 此处仅追加 assistant 消息，工具执行在 before/after_tool_execution 之间完成
-        # 注意：仅当 content 非空时才追加，避免空 content 消息导致 API 兼容性问题
-        if not tool_calls and content:
+        # 注意：仅当 content 或 reasoning 非空时才追加（纯推理回答也必须落库，
+        # 否则模型上下文丢失本轮；content 为空仍写空串以保持消息结构）。
+        if not tool_calls and (content or reasoning):
             agent._append_assistant_msg(content, reasoning)
+
+    @staticmethod
+    def _report_model_error(agent: Any, exc: Exception) -> None:
+        """把模型调用失败以用户可见方式呈现（不写入消息历史）。"""
+        try:
+            from ..api.errors import format_user_error
+            message = format_user_error(exc)
+        except Exception:
+            message = f"API 调用失败: {exc}"
+        display = getattr(agent, "display", None)
+        if display is not None:
+            try:
+                from .adapters.null import _NullDisplayPort
+                is_null = isinstance(display, _NullDisplayPort)
+            except Exception:
+                is_null = False
+            if not is_null:
+                try:
+                    display.update_model_phase("assistant", "error", message)
+                    return
+                except Exception:
+                    _logger.debug("模型错误显示失败，回退输出端口", exc_info=True)
+        try:
+            from .events.publish import publish_output
+            publish_output(f"\n  {message}\n", level="raw")
+        except Exception:
+            _logger.debug("模型错误输出失败", exc_info=True)
 
     @staticmethod
     async def _recover_context_overflow(agent: Any) -> bool:

@@ -29,7 +29,7 @@ from typing import Optional
 _logger = logging.getLogger(__name__)
 from .constants import (
     DIM, RESET, STREAM_LABEL_LOOP_PROMPT, STREAM_LABEL_SUMMARIZE,
-    STREAM_LABEL_TITLE, YELLOW, audit_log as _log,
+    STREAM_LABEL_TITLE, STREAM_LABEL_WEB_SEARCH, YELLOW, audit_log as _log,
 )
 from . import context_selector as selector
 from .context_selector import MessageStatsCache
@@ -164,6 +164,7 @@ _INTERNAL_STREAM_LABELS = frozenset({
     STREAM_LABEL_SUMMARIZE,
     STREAM_LABEL_TITLE,
     STREAM_LABEL_LOOP_PROMPT,
+    STREAM_LABEL_WEB_SEARCH,
 })
 
 

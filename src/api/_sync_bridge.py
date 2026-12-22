@@ -185,6 +185,16 @@ def shutdown_bridge() -> None:
                 if drain is not None:
                     drain.cancel()
                 _logger.debug("桥接循环 pending 任务收尾失败", exc_info=True)
+            # 关闭该事件循环持有的 httpx 客户端（避免连接池泄漏）。
+            try:
+                from .client_async import close_client_for_loop
+
+                closer = asyncio.run_coroutine_threadsafe(
+                    close_client_for_loop(loop), loop,
+                )
+                closer.result(timeout=_DRAIN_TIMEOUT)
+            except Exception:
+                _logger.debug("关闭桥接循环 AsyncClient 失败（忽略）", exc_info=True)
             try:
                 loop.call_soon_threadsafe(loop.stop)
             except RuntimeError:

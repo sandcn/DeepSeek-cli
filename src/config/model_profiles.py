@@ -101,6 +101,11 @@ __all__ = [
     "profile_supports_multimodal",
     "multimodal_choices",
     "model_profile_for_model",
+    "provider_for_model",
+    "api_type_for_model",
+    "base_url_for_model",
+    "api_key_for_model",
+    "reasoning_effort_for_model",
     "model_input_modalities",
     "model_supports_multimodal",
     "current_multimodal",
@@ -190,6 +195,7 @@ PROVIDER_LABELS: dict = {
     "anthropic": "Anthropic Claude",
     "glm": "智谱 GLM",
     "mimo": "小米 MiMo",
+    "ollama": "Ollama 本地",
     "custom": "自定义（需手填接口地址）",
 }
 
@@ -483,7 +489,7 @@ def infer_provider(model: str) -> str:
         if model in (pcfg.get("models") or []):
             return pname
     if model.startswith("ollama"):
-        return "custom"
+        return "ollama"
     return ""
 
 
@@ -585,32 +591,79 @@ def effective_temperature(profile=None, rc=None) -> float:
     return _global_temperature(rc)
 
 
-def temperature_effective(rc=None) -> bool:
-    """温度参数对请求方是否**真正生效**（思考模式开启时 DeepSeek 忽略温度）。
+def _temperature_target(profile, rc, model, provider):
+    """解析温度判定所需的 (取值档案, provider)。
+
+    - 取值档案：显式 profile > 按 model 定位档案 > 当前生效档案（经
+      ``effective_temperature`` 的 None 回退）；
+    - provider：显式 provider > 匹配档案的 provider > 按 model 名推断
+      （模型没有匹配档案时**不得**回退当前生效档案的 provider——否则在
+      激活 DeepSeek 档案时其它模型的温度会被误判为 DeepSeek 而吞掉）。
+    """
+    matched = profile
+    if matched is None and model:
+        matched = model_profile_for_model(model, rc)
+    target_provider = str(provider or "").strip().lower()
+    if not target_provider:
+        if isinstance(matched, dict):
+            target_provider = resolve_provider(matched, "")
+        elif model:
+            name = str(model).strip().lower()
+            target_provider = "deepseek" if name.startswith("deepseek") else ""
+        else:
+            active = active_profile(rc)
+            if isinstance(active, dict):
+                target_provider = resolve_provider(active, "")
+    value_profile = matched if matched is not None else profile
+    if value_profile is None and not model:
+        value_profile = active_profile(rc)
+    return value_profile, target_provider
+
+
+def _is_deepseek_temperature_target(profile, rc, model=None, provider=None) -> bool:
+    """温度是否因「DeepSeek 思考模式」而被服务端忽略。
+
+    只有 DeepSeek 思考模式（官方文档）忽略 ``temperature``；
+    Anthropic / OpenAI 兼容 / Ollama / 自定义 provider 的温度始终生效。
+    """
+    _value_profile, target_provider = _temperature_target(profile, rc, model, provider)
+    return target_provider == "deepseek"
+
+
+def temperature_effective(rc=None, *, model=None, provider=None) -> bool:
+    """温度参数对请求方是否**真正生效**（仅 DeepSeek 思考模式忽略温度）。
 
     DeepSeek 官方文档（思考模式）：思考模式**不支持** ``temperature`` /
     ``presence_penalty`` / ``frequency_penalty``——为兼容已有软件设置这些
-    参数不会报错，**但也不会生效**。本项目 ``/models`` 中的温度配置与内置
-    的 ``reasoning_effort`` 注入正是面向 DeepSeek 思考模式，因此当全局思考
-    模式开关（:func:`thinking_enabled`，Ctrl+T）为开启时，温度不会影响生成
-    结果；关闭思考模式（``thinking.type=disabled``）后才生效。
+    参数不会报错，**但也不会生效**。其它 provider（Anthropic / OpenAI 兼容 /
+    Ollama）不受该规则影响，温度始终生效。
+
+    Args:
+        rc: 可选 RC 配置字典。
+        model: 模型名（按模型档案判定 provider）。
+        provider: 显式 provider（优先于档案/模型推断）。
 
     Returns:
-        True = 温度生效；False = 温度被思考模式忽略。
+        True = 温度生效；False = 温度被 DeepSeek 思考模式忽略。
     """
+    if not _is_deepseek_temperature_target(None, rc, model, provider):
+        return True
     return not thinking_enabled(rc)
 
 
-def request_temperature(profile=None, rc=None) -> float | None:
-    """构造 API 请求时应携带的温度：思考模式开启时返回 ``None``（不发送）。
+def request_temperature(profile=None, rc=None, *, model=None, provider=None) -> float | None:
+    """构造 API 请求时应携带的温度：仅 DeepSeek 思考模式开启时返回 ``None``。
 
     禁止「发了但被服务端忽略」的误导——适配器把返回值直接放进请求体
-    （``None`` 表示该键整体省略）。关闭思考模式后返回
-    :func:`effective_temperature` 的有效值。
+    （``None`` 表示该键整体省略）。仅对 DeepSeek 目标在思考模式开启时省略；
+    其它 provider 返回 :func:`effective_temperature` 的有效值。
     """
-    if not temperature_effective(rc):
-        return None
-    return effective_temperature(profile, rc)
+    value_profile, _target_provider = _temperature_target(profile, rc, model, provider)
+    if not _is_deepseek_temperature_target(profile, rc, model, provider):
+        return effective_temperature(value_profile, rc)
+    if not thinking_enabled(rc):
+        return effective_temperature(value_profile, rc)
+    return None
 
 
 def thinking_enabled(rc=None) -> bool:
@@ -692,6 +745,62 @@ def model_profile_for_model(model: str, rc=None) -> dict | None:
         if str(profile.get("model") or "").strip() == target:
             return profile
     return None
+
+
+def provider_for_model(model: str | None, rc=None) -> str:
+    """按模型名解析 provider（无匹配档案 → 当前生效 provider）。"""
+    target = str(model or "").strip()
+    if not target:
+        return current_provider(rc)
+    prof = model_profile_for_model(target, rc)
+    if prof is None:
+        return current_provider(rc)
+    return resolve_provider(prof, current_provider(rc))
+
+
+def api_type_for_model(model: str | None, rc=None) -> str:
+    """按模型名解析 API 类型（无匹配档案 → 当前生效档案的 API 类型）。"""
+    target = str(model or "").strip()
+    if not target:
+        return current_api_type(rc)
+    prof = model_profile_for_model(target, rc)
+    if prof is None:
+        return current_api_type(rc)
+    return profile_api_type(prof)
+
+
+def base_url_for_model(model: str | None, rc=None) -> str:
+    """按模型名解析有效接口地址（无匹配档案 → 当前生效档案的地址）。"""
+    target = str(model or "").strip()
+    if target:
+        prof = model_profile_for_model(target, rc)
+        if prof is not None:
+            return effective_base_url(prof, resolve_provider(prof, ""))
+    return current_base_url(rc)
+
+
+def api_key_for_model(model: str | None, rc=None) -> str:
+    """按模型名解析 API 密钥（无匹配档案 → 当前生效档案的密钥）。
+
+    档案存在但 ``api_key`` 为空时返回空串（该档案显式配置为无认证服务），
+    不得回退到其它档案的密钥——否则会把 A 厂商密钥发给 B 厂商端点。
+    """
+    target = str(model or "").strip()
+    if target:
+        prof = model_profile_for_model(target, rc)
+        if prof is not None:
+            return str(prof.get("api_key") or "").strip()
+    return current_api_key(rc)
+
+
+def reasoning_effort_for_model(model: str | None, rc=None) -> str:
+    """按模型名解析有效思考级别（无匹配档案 → 当前生效档案的思考级别）。"""
+    target = str(model or "").strip()
+    if target:
+        prof = model_profile_for_model(target, rc)
+        if prof is not None:
+            return effective_reasoning_effort(prof, rc)
+    return current_reasoning_effort(rc)
 
 
 def model_input_modalities(model: str | None = None, rc=None) -> tuple[str, ...]:

@@ -134,6 +134,10 @@ DEEPSEEK_SEARCH_MAX_USES = 5
 # 搜索 API 专用超时（对齐 DSH 的 30000ms 协作预算）
 DEEPSEEK_SEARCH_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
+#: 搜索请求的瞬时错误重试（与主 API 的重试语义对齐，快速有界）。
+_SEARCH_MAX_ATTEMPTS = 2
+_SEARCH_RETRY_DELAY = 1.0
+
 # 归属头，随包版本更新（单一真源：src/version.py）
 DEEPSEEK_SEARCH_USER_AGENT = user_agent()
 
@@ -151,17 +155,45 @@ def _search_options() -> tuple[str, str]:
 
 
 def _resolve_api_key() -> str:
-    """读取当前 API 密钥（唯一来源：当前模型档案 ``model_profiles``）。"""
-    from ..config import API_KEY
+    """解析 DeepSeek 官方搜索所需的 API 密钥。
 
-    key = (API_KEY or "").strip()
-    if not key:
-        raise WebSearchError(
-            "web_search 未配置 API 密钥（请在 /models 模型档案中填写 API 密钥），"
-            "DeepSeek 官方搜索需要该密钥",
-            "WEB_PROVIDER_CREDENTIAL_MISSING",
+    搜索端点固定为 DeepSeek Anthropic 兼容 API，密钥必须来自 **DeepSeek
+    provider 的模型档案**（优先当前生效档案，其次任一 DeepSeek 档案）。
+    此前直接读取「当前生效档案」密钥——用户切到 Anthropic/GLM/MiMo 档案时
+    会把别家厂商密钥发到 DeepSeek 端点（跨厂商凭据泄漏 + 必 401）。
+    """
+    try:
+        from ..config.model_profiles import (
+            active_profile,
+            load_profiles,
+            resolve_provider,
         )
-    return key
+
+        candidates = []
+        active = active_profile()
+        if isinstance(active, dict):
+            candidates.append(active)
+        candidates.extend(load_profiles())
+        for prof in candidates:
+            if not isinstance(prof, dict):
+                continue
+            provider = resolve_provider(prof, "")
+            base_url = str(prof.get("base_url") or "").lower()
+            # 只认 DeepSeek 档案（或显式指向 DeepSeek 官方域名的自定义
+            # 档案）——绝不把 Anthropic/GLM 等别家密钥发到 DeepSeek 端点。
+            if provider != "deepseek" and "api.deepseek.com" not in base_url:
+                continue
+            key = str(prof.get("api_key") or "").strip()
+            if key:
+                return key
+    except Exception:
+        _logger.debug("按 DeepSeek 模型档案解析搜索密钥失败", exc_info=True)
+
+    raise WebSearchError(
+        "web_search 未配置 DeepSeek API 密钥（请在 /models 中配置 DeepSeek 模型档案并填写密钥），"
+        "DeepSeek 官方搜索需要该密钥",
+        "WEB_PROVIDER_CREDENTIAL_MISSING",
+    )
 
 
 def _citation_snippets(blocks: list) -> dict[str, str]:
@@ -263,22 +295,73 @@ class DeepSeekSearchProvider:
         }
 
         client = client or await self._get_client()
-        try:
-            resp = await client.post(endpoint, headers=headers, json=body)
-        except httpx.TimeoutException:
-            raise
-        except Exception as e:
-            raise WebSearchError(f"DeepSeek 搜索请求失败: {e}", "WEB_PROVIDER_ERROR") from e
-
-        if not resp.is_success:
+        resp = None
+        last_error: Optional[Exception] = None
+        for attempt in range(1, _SEARCH_MAX_ATTEMPTS + 1):
+            try:
+                resp = await client.post(endpoint, headers=headers, json=body)
+            except httpx.TimeoutException:
+                raise
+            except Exception as e:
+                last_error = e
+                if attempt < _SEARCH_MAX_ATTEMPTS:
+                    await asyncio.sleep(_SEARCH_RETRY_DELAY)
+                    continue
+                raise WebSearchError(
+                    f"DeepSeek 搜索请求失败: {e}", "WEB_PROVIDER_ERROR",
+                ) from e
+            if resp.is_success:
+                break
+            if (
+                attempt < _SEARCH_MAX_ATTEMPTS
+                and resp.status_code in (429, 500, 502, 503, 504)
+            ):
+                await asyncio.sleep(_SEARCH_RETRY_DELAY)
+                continue
             raise WebSearchError(self._error_detail(resp), "WEB_PROVIDER_ERROR")
+
+        if resp is None or not resp.is_success:
+            detail = last_error or "未知错误"
+            raise WebSearchError(
+                f"DeepSeek 搜索请求失败: {detail}", "WEB_PROVIDER_ERROR",
+            )
 
         try:
             data = resp.json()
         except Exception as e:
             raise WebSearchError(f"DeepSeek 返回了无法解析的响应体: {e}", "WEB_PROVIDER_ERROR") from e
 
+        self._record_usage(data, model)
         return self._parse(data)
+
+    @staticmethod
+    def _record_usage(data, model: str) -> None:
+        """把搜索 API 的 usage 计入会话统计（此前搜索调用完全不计成本）。"""
+        try:
+            usage = data.get("usage") if isinstance(data, dict) else None
+            if not isinstance(usage, dict) or not usage:
+                return
+            plain = int(usage.get("input_tokens", 0) or 0)
+            read = int(usage.get("cache_read_input_tokens", 0) or 0)
+            creation = int(usage.get("cache_creation_input_tokens", 0) or 0)
+            output = int(usage.get("output_tokens", 0) or 0)
+            if not (plain or read or creation or output):
+                return
+            from ..core.constants import STREAM_LABEL_WEB_SEARCH
+            from ..core.stats import accumulate_usage
+
+            accumulate_usage(
+                {
+                    "input": plain + read + creation,
+                    "output": output,
+                    "input_cache_hit": read,
+                    "input_cache_miss": plain + creation,
+                },
+                label=STREAM_LABEL_WEB_SEARCH,
+                model=model,
+            )
+        except Exception:
+            _logger.debug("web_search usage 统计失败", exc_info=True)
 
     @staticmethod
     def _error_detail(resp: httpx.Response) -> str:

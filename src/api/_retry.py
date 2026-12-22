@@ -10,7 +10,7 @@ import httpx
 from .errors import (
     APIError, RateLimitError, CONNECTION_ERRORS as _CONNECTION_ERRORS,
     EmptyResponseError, is_retryable, compute_retry_delay,
-    compute_empty_response_delay, format_user_error,
+    compute_empty_response_delay,
 )
 from .interrupt_async import is_interrupted_async, wait_for_interrupt_async
 from ..config import MAX_RETRIES, RETRY_BASE_SEC, EMPTY_RESPONSE_MAX_RETRIES
@@ -194,8 +194,10 @@ async def retry_api_call_async(
                         "模型连续返回空响应 %d 次仍无产出，停止重发: %s",
                         empty_attempts, e,
                     )
-                    await _report(f"API 调用失败 (已重试{empty_attempts}次): {e}")
-                    return ("", format_user_error(e), {"input": 0, "output": 0}, [])
+                    # ★ 不得把错误文本当作模型正文返回（否则主对话/压缩摘要/
+                    #   会话标题会把「模型返回空响应…」当回答落库或当摘要替换
+                    #   历史）。抛出原异常，由调用方按各自语义处理/呈现。
+                    raise
                 # 连续空响应多为同一请求的确定性结果：第 N 次后追加续接
                 # 提示词改变请求尾部（仅发送副本），提高恢复概率
                 if empty_attempts == _EMPTY_NUDGE_AFTER and _apply_empty_nudge(api_args):
@@ -229,8 +231,13 @@ async def retry_api_call_async(
                 if await wait_for_interrupt_async(wait):
                     return ("", "(已中断)", {"input": 0, "output": 0}, [])
             else:
-                await _report(f"{category} (已重试{effective_max_retries}次): {e}")
-                return ("", format_user_error(e), {"input": 0, "output": 0}, [])
+                _logger.error(
+                    "%s (已重试%d次): %s", category, effective_max_retries, e,
+                )
+                # ★ 同上：不返回错误文本冒充模型正文；由调用方处理异常
+                #   （pipeline 呈现错误、SubAgent 快速失败返回错误、压缩/标题
+                #   服务记录失败且不替换历史）。
+                raise
         except asyncio.CancelledError:
             await _report("已中断生成（保留部分内容）")
             raise

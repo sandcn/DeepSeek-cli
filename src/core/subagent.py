@@ -9,6 +9,7 @@ SubAgent 共享 MainAgent 的文件沙盒（SandboxManager），
 """
 
 import asyncio
+import inspect
 import logging
 import sys
 import threading
@@ -498,16 +499,28 @@ class SubAgent(BaseAgent):
           提供有限次快速重试（每次请求秒级失败，不叠加长等待）。
         """
         if self._model_port is not None:
-            # 兼容不支持重试参数的自定义端口（旧 Mock 等）：TypeError 回退默认调用。
-            # 注：若 ModelPort.call 内部因真实 bug 抛 TypeError，此处会误回退并
-            # 掩盖错误——权衡取兼容性优先（自定义端口以旧签名为主，内部 TypeError
-            # 罕见且二次调用会再次暴露）；如需精确可改签名探测（review P3）。
+            # 兼容不支持重试参数的自定义端口（旧 Mock 等）：按签名探测决定是否
+            # 传重试参数。此前用 except TypeError 兜底——若 ModelPort.call 内部
+            # 因真实 bug 抛 TypeError 会被误判成「旧签名」并二次调用，掩盖根因。
+            accepts_retry = True
             try:
+                params = inspect.signature(self._model_port.call).parameters
+                accepts_retry = (
+                    "override_max_retries" in params
+                    or "fixed_delay_sec" in params
+                    or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts_retry = True
+            if accepts_retry:
                 result = await self._model_port.call(
                     messages, model, tools, display, label, silent,
                     override_max_retries=1, fixed_delay_sec=0,
                 )
-            except TypeError:
+            else:
                 result = await self._model_port.call(
                     messages, model, tools, display, label, silent,
                 )

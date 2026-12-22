@@ -132,7 +132,7 @@ class SyncModelBridge:
     """
 
     def summarize(self, messages, model=None, tools=None, display=None,
-                  label=None):
+                  label=None, max_tokens=None):
         """同步**流式**模型调用，返回 (reasoning, content, usage, tool_calls)。
 
         内部延迟导入 api.model_async.call_model_summarize_sync，避免模块加载时
@@ -143,9 +143,14 @@ class SyncModelBridge:
         - 调用强制 ``silent`` + 内部 label（``label`` 恒忽略），不渲染到终端、
           不进入主 Agent/SubAgent 渲染通道。
 
+        ``max_tokens``：摘要输出上限透传（``0`` = 不限制）；此前签名不接收
+        该参数，导致压缩配置的 ``max_tokens`` 实际未生效。
+
         ★ 内部 label（``"summarize"``）——**非主 Agent 对话轮次**：core 侧的
         真实 prompt token 基线与上下文使用率实时增量均按该标签跳过，内部调用
         不得污染 ``main · N%`` 上下文使用率。
         """
         from ...api.model_async import call_model_summarize_sync
-        return call_model_summarize_sync(messages, model)
+        return call_model_summarize_sync(
+            messages, model, max_tokens=max_tokens,
+        )

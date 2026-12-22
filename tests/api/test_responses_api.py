@@ -920,7 +920,7 @@ async def test_responses_sync_incomplete_adds_truncation_note(monkeypatch):
             "usage": {"input_tokens": 3, "output_tokens": 2},
         }
 
-    monkeypatch.setattr(ma, "_effective_api_type", lambda: "responses")
+    monkeypatch.setattr(ma, "_effective_api_type", lambda *a, **k: "responses")
     monkeypatch.setattr(ma, "get_adapter", lambda model: DeepSeekAdapter())
     monkeypatch.setattr(ma, "chat_completions_async_responses", _fake_responses)
 

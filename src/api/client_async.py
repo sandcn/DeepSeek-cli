@@ -1,11 +1,9 @@
-"""Async HTTP 客户端 — 基于 httpx.AsyncClient
+"""Async HTTP 客户端 — 基于 httpx.AsyncClient。
 
-与同步版 client.py 保持接口兼容，但返回 async generator / awaitable。
 特性：
-- 连接池自动管理（Python 3.13+ asyncio 原生支持）
-- SSE 流式解析（async generator）
+- 每事件循环独立连接池与独立 asyncio.Lock（可跨线程并发，不共享跨循环锁）
+- SSE 流式解析（async generator，finish_reason 后短暂 drain 以捕获 usage）
 - 连接错误自动恢复（重置客户端后重试）
-- 线程安全（asyncio lock）
 """
 
 from __future__ import annotations
@@ -26,8 +24,8 @@ from ..config import (
     HTTP_ENABLE_POOL, HTTP_ENABLE_HTTP2,
 )
 from .errors import (  # noqa: F401  （re-export 保持既有导入路径兼容）
-    APIError, RateLimitError, ServerError, classify_http_error, classify_stream_error,
-    parse_retry_after,
+    APIError, InvalidRequestError, RateLimitError, ServerError,
+    classify_http_error, classify_stream_error, parse_retry_after,
 )
 from .errors import CONNECTION_ERRORS as _CONNECTION_ERRORS
 
@@ -78,42 +76,93 @@ def _create_async_client() -> httpx.AsyncClient:
         max_keepalive_connections=HTTP_MAX_CONNECTIONS_PER_HOST,
     ) if HTTP_ENABLE_POOL else None
 
-    return httpx.AsyncClient(timeout=timeout, limits=limits, http2=http2_enabled)
+    # follow_redirects=True：http→https / 补斜杠等 3xx 重定向不再被当作永久
+    # API 错误（此前默认 False，遇到 301/307 直接 classify 成不可重试错误）。
+    return httpx.AsyncClient(
+        timeout=timeout, limits=limits, http2=http2_enabled, follow_redirects=True,
+    )
+
+
+#: 流式请求的 HTTP 读取超时（秒）。推理模型在思考阶段可能长时间无可见输出，
+#: 用与普通请求相同的 120s 读超时会导致「深度思考中途被掐断」；流空闲由
+#: pipeline 的 ``_STREAM_IDLE_TIMEOUT``（同为 300s）兜底并可被中断轮询唤醒。
+_STREAM_HTTP_READ_TIMEOUT = 300.0
+
+
+def _stream_timeout() -> httpx.Timeout:
+    """流式请求使用的超时配置（读取阶段放宽至 300s）。"""
+    try:
+        read_timeout = max(float(HTTP_READ_TIMEOUT or 0), _STREAM_HTTP_READ_TIMEOUT)
+    except (TypeError, ValueError):
+        read_timeout = _STREAM_HTTP_READ_TIMEOUT
+    return httpx.Timeout(
+        connect=HTTP_CONNECT_TIMEOUT,
+        read=read_timeout,
+        write=HTTP_WRITE_TIMEOUT,
+        pool=HTTP_KEEP_ALIVE_TIMEOUT,
+    )
 
 
 # ── 每事件循环独立 AsyncClient 池 ──────────────────────────
 # 不同事件循环（Agent 主循环 / 共享桥接循环 / asyncio.run() 临时循环）
-# 各自持有独立 httpx.AsyncClient，避免 "bound to a different event loop"。
-# ★ 使用 asyncio.Lock 而非 threading.RLock：避免阻塞事件循环。
-#   所有访问 _clients 的操作均为 async def，可用 async with 安全等待。
-_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-# ★ 2026-08-20（稳定性修复）：模块级 asyncio.Lock() 在 import 时依赖事件循环
-#   （Python 3.9 get_event_loop）——asyncio.run 之后的同进程内 import 本模块会抛
-#   RuntimeError（xdist 全量测试偶发）。改为 None + 首次 async 使用惰性创建。
-_clients_lock: Optional[asyncio.Lock] = None
+# 各自持有独立的 httpx.AsyncClient **与 asyncio.Lock**，避免跨循环共享
+# 导致 asyncio 原语 "bound to a different event loop" 错误。
+#   - 跨线程访问 WeakKeyDictionary 由 threading.Lock（_client_states_guard）
+#     保护（仅短临界区，不阻塞事件循环）；
+#   - 每个事件循环内部用**该循环创建**的 asyncio.Lock 串行化客户端创建/重置
+#     （Python 3.9 下 asyncio.Lock 绑定创建时的事件循环，竞争时会 throw
+#     "got Future attached to a different loop"——模块级单锁无法跨循环复用）。
+# ★ 原先模块级单个 _clients_lock 在「主循环 + 桥接循环」同时请求时必现该错误。
+class _LoopClientState:
+    """单事件循环持有的客户端与锁。"""
+
+    __slots__ = ("client", "lock")
+
+    def __init__(self) -> None:
+        self.client: Optional[httpx.AsyncClient] = None
+        self.lock = asyncio.Lock()
 
 
-def _get_clients_lock() -> asyncio.Lock:
-    """惰性创建客户端池锁（仅 async 上下文调用，保证存在运行事件循环）。"""
-    global _clients_lock
-    if _clients_lock is None:
-        _clients_lock = asyncio.Lock()
-    return _clients_lock
+_client_states: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_client_states_guard = threading.Lock()
+
+
+def _get_client_state(loop) -> _LoopClientState:
+    """获取/创建某事件循环的状态（同步短临界区，可在任意线程调用）。"""
+    with _client_states_guard:
+        state = _client_states.get(loop)
+        if state is None:
+            state = _LoopClientState()
+            _client_states[loop] = state
+        return state
 
 
 async def get_async_client() -> httpx.AsyncClient:
     """按当前事件循环获取或创建 AsyncClient。
 
-    每一事件循环持有独立的 httpx.AsyncClient，避免跨循环共享
-    导致 asyncio 原语（Event/Lock）"bound to a different event loop" 错误。
+    每一事件循环持有独立的 httpx.AsyncClient 与独立 asyncio.Lock，避免跨
+    循环共享导致 asyncio 原语 "bound to a different event loop" 错误。
     """
     loop = asyncio.get_running_loop()
-    async with _get_clients_lock():
-        client = _clients.get(loop)
-        if client is None:
+    state = _get_client_state(loop)
+    async with state.lock:
+        client = state.client
+        if client is None or client.is_closed:
             client = _create_async_client()
-            _clients[loop] = client
+            state.client = client
         return client
+
+
+async def _close_state_client(state: _LoopClientState) -> None:
+    """关闭并清空某状态持有的客户端（幂等）。"""
+    async with state.lock:
+        client = state.client
+        state.client = None
+    if client is not None:
+        try:
+            await client.aclose()
+        except Exception:
+            _logger.debug("关闭 AsyncClient 异常（事件循环可能已关闭）", exc_info=True)
 
 
 async def reset_async_client() -> None:
@@ -122,16 +171,33 @@ async def reset_async_client() -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    async with _get_clients_lock():
-        client = _clients.pop(loop, None)
-        if client is not None:
-            try:
-                await client.aclose()
-            except Exception:
-                _logger.debug("关闭 AsyncClient 异常（事件循环可能已关闭）", exc_info=True)
+    with _client_states_guard:
+        state = _client_states.get(loop)
+    if state is None:
+        return
+    await _close_state_client(state)
 
 
+async def close_async_clients() -> None:
+    """关闭当前事件循环的 AsyncClient（应用退出路径调用）。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _client_states_guard:
+        state = _client_states.get(loop)
+    if state is None:
+        return
+    await _close_state_client(state)
 
+
+async def close_client_for_loop(loop) -> None:
+    """关闭指定事件循环持有的 AsyncClient（供桥接循环关闭时调度）。"""
+    with _client_states_guard:
+        state = _client_states.get(loop)
+    if state is None:
+        return
+    await _close_state_client(state)
 
 
 # ── 请求头 ──────────────────────────────────────────────────
@@ -140,20 +206,67 @@ _api_key_warned = False
 _api_key_warned_lock = threading.Lock()
 
 
-def _current_api_key() -> str:
-    """当前生效档案的 API 密钥（每次读取，切换模型档案后立即生效）。
+def _current_api_key(model: str | None = None) -> str:
+    """API 密钥：优先按 ``model`` 定位模型档案，否则当前生效档案。
 
-    不能把 ``config.API_KEY`` 在模块导入时绑定成常量——``/models`` 切换档案
-    只更新当前生效档案指针与 RC，绑定值会继续使用旧密钥（切到 Anthropic
-    档案后仍带旧 key → 401）。
+    每次读取（不缓存），切换模型档案后立即生效。按 model 解析档案可避免
+    「请求模型名来自档案 A、连接参数却来自当前激活档案 B」的跨厂商错配
+    （SubAgent 低优先级模型 / ``--load`` 恢复会话 / ClawBot ``/model``）。
     """
+    if model:
+        try:
+            from ..config.model_profiles import model_profile_for_model
+
+            profile = model_profile_for_model(model)
+            if profile is not None:
+                return str(profile.get("api_key") or "").strip()
+        except Exception:
+            _logger.debug("按模型解析 API 密钥失败，回退当前档案", exc_info=True)
     from .. import config as _cfg
     return str(_cfg.API_KEY or "")
 
 
-def _headers() -> dict[str, str]:
+def _base_url_for_model(model: str | None = None) -> str:
+    """接口地址：优先按 ``model`` 定位模型档案，否则当前生效档案。"""
+    if model:
+        try:
+            from ..config.model_profiles import (
+                effective_base_url,
+                model_profile_for_model,
+                resolve_provider,
+            )
+
+            profile = model_profile_for_model(model)
+            if profile is not None:
+                return effective_base_url(profile, resolve_provider(profile, ""))
+        except Exception:
+            _logger.debug("按模型解析接口地址失败，回退当前档案", exc_info=True)
+    from .. import config as _cfg
+    return str(_cfg.BASE_URL or "")
+
+
+def _completions_url(base_url: str) -> str:
+    """规范化 Chat Completions 请求端点（根地址 / ``/v1`` 补全端点）。
+
+    - 已以 ``/chat/completions`` 结尾 → 原样；
+    - 以 ``/responses`` / ``/messages`` 结尾 → 替换为 ``/chat/completions``；
+    - 其它（如 ``https://api.openai.com/v1``）→ 追加 ``/chat/completions``。
+    """
+    base = str(base_url or "").strip()
+    if not base:
+        return ""
+    lowered = base.lower()
+    if lowered.endswith("/chat/completions"):
+        return base
+    for suffix in ("/responses", "/messages"):
+        if lowered.endswith(suffix):
+            return base[: -len(suffix)] + "/chat/completions"
+    return base.rstrip("/") + "/chat/completions"
+
+
+def _headers(model: str | None = None) -> dict[str, str]:
     global _api_key_warned
-    api_key = _current_api_key()
+    api_key = _current_api_key(model)
     if not api_key:
         with _api_key_warned_lock:
             if not _api_key_warned:
@@ -165,7 +278,7 @@ def _headers() -> dict[str, str]:
     }
 
 
-def _headers_anthropic() -> dict[str, str]:
+def _headers_anthropic(model: str | None = None) -> dict[str, str]:
     """构建 Anthropic API 请求头（x-api-key 认证 + anthropic-version）。
 
     同时携带 ``Authorization: Bearer`` 与 ``api-key`` 兼容头：Anthropic 官方
@@ -174,7 +287,7 @@ def _headers_anthropic() -> dict[str, str]:
     避免切换到兼容厂商时 401（各厂商均忽略不认识的请求头）。
     """
     global _api_key_warned
-    api_key = _current_api_key()
+    api_key = _current_api_key(model)
     if not api_key:
         with _api_key_warned_lock:
             if not _api_key_warned:
@@ -259,6 +372,11 @@ def _has_finish_reason(chunk: dict) -> bool:
         return False
 
 
+#: OpenAI ``finish_reason`` 之后等待 ``usage`` 尾块 / ``[DONE]`` 的最长时间。
+#: ``stream_options.include_usage=true`` 时 usage chunk 跟在 finish_reason 之后；
+#: 继续读取但给短超时，避免不关闭连接的服务端挂到空闲超时。
+_STREAM_TERMINAL_DRAIN_TIMEOUT = 2.0
+
 #: 各协议的流终止事件类型（非 OpenAI 兼容协议没有 finish_reason）。
 _TERMINAL_EVENT_TYPES = frozenset({
     "message_stop",                          # Anthropic Messages API
@@ -296,12 +414,16 @@ async def chat_completions_async(
     tools: list | None = None,
     stream: bool = False,
     stream_options: dict | None = None,
+    _copy_messages: bool = True,
     **extra: Any,
 ) -> dict | AsyncIterator[dict]:
     """异步调用 /v1/chat/completions 接口。
 
     非流式返回解析后的 JSON dict；
     流式返回 async generator，逐个 yield 解析后的 chunk dict。
+
+    ``_copy_messages``：调用方已传入独立副本（model_async / 流式管线已
+    deepcopy）时传 False，避免二次深拷贝（多图 base64 长会话开销显著）。
     """
     payload: dict = {"model": model, "messages": messages}
     if tools:
@@ -314,16 +436,22 @@ async def chat_completions_async(
     payload.update({k: v for k, v in extra.items()
                     if k not in ("model", "messages", "stream", "stream_options", "tools")})
 
-    from .. import config as _cfg
-    url = _cfg.BASE_URL
-    headers = _headers()
+    url = _completions_url(_base_url_for_model(model))
+    if not url:
+        raise APIError(
+            400,
+            "未配置 Chat Completions API 接口地址：请在 /models 中为该模型填写接口地址",
+        )
+    headers = _headers(model)
 
     if not stream:
         resp = await _call_with_recovery("post", url, headers=headers, json=payload)
         _check_response(resp)
         return resp.json()
 
-    return _stream_iter_async(url, headers, payload, model)
+    return _stream_iter_async(
+        url, headers, payload, model, copy_messages=_copy_messages,
+    )
 
 
 async def chat_completions_async_anthropic(
@@ -334,6 +462,7 @@ async def chat_completions_async_anthropic(
     stream: bool = False,
     stream_options: dict | None = None,
     base_url: str | None = None,
+    _copy_messages: bool = True,
     **extra: Any,
 ) -> dict | AsyncIterator[dict]:
     """异步调用 Anthropic Messages 接口。
@@ -361,24 +490,25 @@ async def chat_completions_async_anthropic(
     payload.update({k: v for k, v in extra.items()
                     if k not in ("model", "messages", "stream", "tools")})
 
-    from .. import config as _cfg
     from ..config.model_profiles import anthropic_messages_url
 
-    effective_base = str(base_url or _cfg.BASE_URL or "").strip()
+    effective_base = str(base_url or _base_url_for_model(model) or "").strip()
     url = anthropic_messages_url(effective_base)
     if not url:
         raise APIError(
             400,
             "未配置 Anthropic API 接口地址：请在 /models 中为该模型填写接口地址",
         )
-    headers = _headers_anthropic()
+    headers = _headers_anthropic(model)
 
     if not stream:
         resp = await _call_with_recovery("post", url, headers=headers, json=payload)
         _check_response(resp)
         return resp.json()
 
-    return _stream_iter_async(url, headers, payload, model)
+    return _stream_iter_async(
+        url, headers, payload, model, copy_messages=_copy_messages,
+    )
 
 
 def _responses_url(base_url: str) -> str:
@@ -394,7 +524,11 @@ def _responses_url(base_url: str) -> str:
 
 
 async def chat_completions_async_responses(
-    *, model: str, stream: bool = False, **fields: Any,
+    *,
+    model: str,
+    stream: bool = False,
+    _copy_messages: bool = True,
+    **fields: Any,
 ) -> dict | AsyncIterator[dict]:
     """异步调用 OpenAI Responses API（``/responses``）。
 
@@ -411,21 +545,22 @@ async def chat_completions_async_responses(
     if stream:
         payload["stream"] = True
 
-    from .. import config as _cfg
-    url = _responses_url(_cfg.BASE_URL)
+    url = _responses_url(_base_url_for_model(model))
     if not url:
         raise APIError(
             400,
             "未配置 Responses API 接口地址：请在 /models 中为该模型填写接口地址",
         )
-    headers = _headers()
+    headers = _headers(model)
 
     if not stream:
         resp = await _call_with_recovery("post", url, headers=headers, json=payload)
         _check_response(resp)
         return resp.json()
 
-    return _stream_iter_async(url, headers, payload, model)
+    return _stream_iter_async(
+        url, headers, payload, model, copy_messages=_copy_messages,
+    )
 
 
 async def _call_with_recovery(method: str, *args, **kwargs) -> httpx.Response:
@@ -445,14 +580,27 @@ async def _stream_iter_async(
     headers: dict,
     payload: dict,
     model: str | None = None,
+    *,
+    copy_messages: bool = True,
 ) -> AsyncIterator[dict]:
-    """SSE 流式异步迭代器，yield 解析后的 JSON dict。"""
-    # 深拷贝 messages 层，防止并发修改竞态
+    """SSE 流式异步迭代器，yield 解析后的 JSON dict。
+
+    终止语义：
+      - ``[DONE]`` / Anthropic ``message_stop`` / Responses 终态事件 → 立即结束；
+      - OpenAI ``finish_reason`` → **软终止**：继续读取至多 2 秒以捕获紧随其后
+        的 ``usage`` 尾块（``include_usage=true``）与 ``[DONE]``，避免 usage
+        丢失，也避免服务端不关闭连接时挂到空闲超时；
+      - 收到非空响应体却解析不出任何 SSE data 帧 → 抛不可重试 APIError(501)，
+        不再按空响应无限重试。
+    """
+    # 深拷贝 messages 层，防止并发修改竞态；调用方已传独立副本时可跳过。
     msgs = payload.get("messages") or []
-    if msgs:
+    if copy_messages and msgs:
         payload["messages"] = copy.deepcopy(msgs)
 
-    max_attempts = 10
+    # 内层仅做 1 次连接级重试（外层 retry_api_call_async 有完整退避预算），
+    # 避免内层 10 次无间隔重试与外层退避叠加成请求风暴。
+    max_attempts = 2
     # ★ 修复重复渲染：标记是否已向调用方产出过 chunk。
     # 一旦已产出任何 chunk，断线时绝不能重启流（重启会从开头重新 yield
     # 已渲染过的内容 → 下游重复显示）；此时直接抛出连接错误，由
@@ -462,10 +610,28 @@ async def _stream_iter_async(
     for attempt in range(max_attempts):
         try:
             client = await get_async_client()
-            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+            async with client.stream(
+                "POST", url, headers=headers, json=payload, timeout=_stream_timeout(),
+            ) as resp:
                 if resp.status_code != 200:
                     await resp.aread()
-                _check_response(resp)
+                try:
+                    _check_response(resp)
+                except InvalidRequestError as e:
+                    # 部分 OpenAI 兼容网关不支持 stream_options/include_usage：
+                    # 400 且报文指向该字段时去掉后重试一次（兼容性兜底）。
+                    message = str(e).lower()
+                    if (
+                        payload.get("stream_options")
+                        and ("stream_options" in message or "include_usage" in message)
+                        and attempt < max_attempts - 1
+                    ):
+                        _logger.warning(
+                            "服务端不支持 stream_options，去掉该字段后重试: %s", e,
+                        )
+                        payload.pop("stream_options", None)
+                        continue
+                    raise
 
                 # ★ 本地无法解码的压缩编码（如未安装 brotli 时的 br）：httpx 会
                 #   静默按 IdentityDecoder 透传压缩字节 → SSE 一行都匹配不到。
@@ -492,11 +658,14 @@ async def _stream_iter_async(
                 def _process_sse_line(line_bytes: bytes):
                     """处理单行 SSE 数据（完整行与尾部残余无换行行共用）。
 
-                    返回 (parsed, should_yield, stop)：
+                    返回 ``(parsed, should_yield, hard_stop, soft_stop)``：
                       - parsed: JSON 解析结果（JSON 为 null 时可能为 None，
                         仍会 yield——与原完整行路径行为一致）
                       - should_yield: 是否应 yield parsed
-                      - stop: 是否应停止迭代（[DONE] 或 finish_reason 非空）
+                      - hard_stop: 立即停止（[DONE] / Anthropic message_stop /
+                        Responses 终态事件）
+                      - soft_stop: 软终止（OpenAI finish_reason 非空）——继续
+                        读取少量时间以捕获 usage 尾块 / [DONE]
                     JSON 解析失败按既有 consecutive_failures 计数/跳过策略处理。
                     """
                     nonlocal consecutive_failures
@@ -506,9 +675,9 @@ async def _stream_iter_async(
                     # 且不发送 finish_reason 的服务端无法提前结束迭代）。
                     line_bytes = line_bytes.rstrip(b"\r")
                     if not line_bytes:
-                        return None, False, False
+                        return None, False, False, False
                     if not line_bytes.startswith(_SSE_DATA_PREFIX):
-                        return None, False, False
+                        return None, False, False, False
                     data_bytes = line_bytes[len(_SSE_DATA_PREFIX):]
                     # SSE 规范：字段名 ``data`` 后是**可选的单个前导空格**。
                     # 此前只认 ``data: ``（带空格）——省略空格的 ``data:{...}``
@@ -517,7 +686,7 @@ async def _stream_iter_async(
                     if data_bytes.startswith(b" "):
                         data_bytes = data_bytes[1:]
                     if data_bytes == b"[DONE]":
-                        return None, False, True
+                        return None, False, True, False
                     try:
                         parsed = _json_loads(data_bytes.decode("utf-8"))
                         consecutive_failures = 0
@@ -533,7 +702,7 @@ async def _stream_iter_async(
                                 "流式数据 JSON 解析失败，已跳过: %s",
                                 line_bytes[:100], exc_info=True,
                             )
-                        return None, False, False
+                        return None, False, False, False
                     # ★ 错误帧检测（2026-10-09）：部分 OpenAI 兼容服务端在 HTTP
                     #   200 的 SSE 流里以 ``{"error": {...}}`` 帧报告失败（不在
                     #   HTTP 层抛错）。本函数此前把它当普通帧 yield——该帧没有
@@ -546,11 +715,12 @@ async def _stream_iter_async(
                     error_payload = parsed.get("error") if isinstance(parsed, dict) else None
                     if error_payload:
                         raise classify_stream_error({"error": error_payload})
-                    # 流结束事件检查：finish_reason / Anthropic message_stop /
-                    # Responses 终态（先 yield 当前 chunk 再结束，确保最后一个
-                    # delta 被下游处理）。对不发送 [DONE] 且连接不关闭的服务端，
-                    # 避免流挂起至空闲超时。
-                    return parsed, True, is_stream_terminal_event(parsed)
+                    # finish_reason 为软终止（后面可能跟 usage 尾块 / [DONE]）；
+                    # 协议级终态事件（message_stop / response.completed 等）为
+                    # 硬终止——事件本身已携带终态，无需继续读。
+                    soft_stop = _has_finish_reason(parsed)
+                    hard_stop = (not soft_stop) and is_stream_terminal_event(parsed)
+                    return parsed, True, hard_stop, soft_stop
 
                 # ★ 2026-10-13 修复（「模型返回空响应（无正文、无推理、无工具
                 #   调用）」根因）：官方 API 的 SSE 响应带 ``Content-Encoding:
@@ -562,44 +732,68 @@ async def _stream_iter_async(
                 #   ``aiter_bytes()`` 按 Content-Encoding 增量解码（gzip/deflate/
                 #   br/zstd；无编码时与原 aiter_raw() 行为等价），且解码是流式的
                 #   （服务端 Z_SYNC_FLUSH 逐帧压缩，首 token 延迟不受影响）。
-                async for chunk in resp.aiter_bytes():
-                    if done:
-                        break
+                byte_iter = resp.aiter_bytes().__aiter__()
+                soft_stopped = False
+                while not done:
+                    if soft_stopped:
+                        # 软终止后最多再等 2 秒：捕获 usage 尾块与 [DONE]；
+                        # 超时按正常结束处理（不关闭连接的服务端不再挂起）。
+                        try:
+                            chunk = await asyncio.wait_for(
+                                byte_iter.__anext__(),
+                                timeout=_STREAM_TERMINAL_DRAIN_TIMEOUT,
+                            )
+                        except (asyncio.TimeoutError, StopAsyncIteration):
+                            break
+                    else:
+                        try:
+                            chunk = await byte_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
                     received_bytes += len(chunk)
                     buffer += chunk
+                    if not chunk:
+                        continue
                     while b"\n" in buffer:
                         line_bytes, buffer = buffer.split(b"\n", 1)
-                        parsed, should_yield, stop = _process_sse_line(line_bytes)
+                        parsed, should_yield, hard_stop, soft_stop = _process_sse_line(line_bytes)
                         if should_yield:
                             yielded_any = True
                             yield parsed
-                        if stop:
+                        if hard_stop:
                             done = True
                             break
+                        if soft_stop:
+                            soft_stopped = True
                 # 循环结束后残余 buffer（尾部 data 行无 \n，原实现从不解析）——
                 # 修复尾 token 丢失：残余行按与完整行相同逻辑处理（含 [DONE]/
                 # finish_reason 结束检查；解析失败按既有策略跳过，不抛错）。
-                # 已命中终止事件（done=True）时不再解析残余（终止后的事件忽略）。
+                # 已命中硬终止事件（done=True）时不再解析残余（终止后的事件忽略）。
                 if buffer and not done:
                     line_bytes = buffer.rstrip(b"\r\n")
                     buffer = b""
-                    parsed, should_yield, stop = _process_sse_line(line_bytes)
+                    parsed, should_yield, hard_stop, soft_stop = _process_sse_line(line_bytes)
                     if should_yield:
                         yielded_any = True
                         yield parsed
-                    if stop:
+                    if hard_stop:
                         done = True
-                # ★ 诊断（2026-10-13）：收到响应体却解析不出任何 SSE 帧——典型成因
-                #   是 Content-Encoding 未被解码、服务端返回非 SSE 响应体、或 SSE
-                #   行前缀不是 ``data: ``。上层会把本轮判为「空响应」并重试，这里
-                #   留下可定位的 WARNING（否则故障完全静默，只能看到重试文案）。
+                # ★ 收到响应体却解析不出任何 SSE 帧：协议/编码错误（典型成因：
+                #   服务端返回非 SSE 200 响应、Content-Encoding 不可解码、行前缀
+                #   不是 data:）。确定性失败，重试不会改变结果 → 抛不可重试
+                #   APIError(501)，避免上层判空响应无限重发。
                 if not yielded_any and received_bytes > 0:
                     _logger.warning(
                         "流式响应收到 %d 字节但未解析出任何 SSE data 帧"
-                        "（HTTP %s，Content-Encoding=%r）——按空响应处理，请检查"
-                        "响应体是否为 SSE 且编码可解码",
+                        "（HTTP %s，Content-Encoding=%r）",
                         received_bytes, resp.status_code,
                         resp.headers.get("content-encoding"),
+                    )
+                    raise APIError(
+                        501,
+                        "流式响应收到数据但无法解析出任何 SSE data 帧"
+                        "（可能不是 SSE 响应或响应编码不可解码）；"
+                        "请检查接口地址与响应格式",
                     )
                 break  # 正常完成 (含 [DONE] 正常结束)
 
@@ -613,6 +807,7 @@ async def _stream_iter_async(
                     attempt + 1, max_attempts, e,
                 )
                 await reset_async_client()
+                await asyncio.sleep(0.2)
                 continue
             if yielded_any:
                 _logger.warning(

@@ -34,17 +34,36 @@ _logger = logging.getLogger(__name__)
 
 
 def _select_request_adapter(api_type: str, model: str):
-    """按当前生效档案的 API 类型选择请求适配器。
+    """按 API 类型 + 模型档案选择请求适配器。
 
-    ``api_type == "anthropic"`` 时强制使用 ``AnthropicAdapter``（消息转换 /
-    流式解析均按 Anthropic Messages 协议），不再依赖模型名路由——支持任意
-    模型名 / provider 下显式选择 Anthropic API；其余类型沿用模型名路由
-    （保留历史 anthropic 档案按 ``claude`` 模型名走 Anthropic 的兼容路径）。
+    ``api_type == "anthropic"`` 时强制使用 ``AnthropicAdapter``。其余类型：
+    模型存在对应模型档案时，以档案的 ``api_type`` 为唯一真源——即使模型名
+    含 ``claude``（会被 provider 注册表按名称路由到 AnthropicAdapter），
+    显式 ``completions`` / ``responses`` 也必须走 OpenAI 兼容适配器，否则
+    会向 OpenAI 兼容网关发出 Anthropic 协议请求（404）。无档案时保留历史
+    「按模型名路由」兼容路径。
     """
     if api_type == "anthropic":
         from .adapters.anthropic import AnthropicAdapter
         return AnthropicAdapter()
-    return get_adapter(model)
+    adapter = get_adapter(model)
+    try:
+        from ..config.model_profiles import model_profile_for_model
+        has_profile = model_profile_for_model(model) is not None
+    except Exception:
+        has_profile = False
+    if has_profile and getattr(adapter, "_protocol", "") == "anthropic":
+        from .adapters.openai_compat import OpenAICompatAdapter
+        return OpenAICompatAdapter()
+    return adapter
+
+
+def _resolve_api_type(model: str | None):
+    """按模型解析 API 类型（兼容无参 monkeypatch 的测试替身）。"""
+    try:
+        return _effective_api_type(model)
+    except TypeError:
+        return _effective_api_type()
 
 
 def _optimize_messages_for_upload(messages: list) -> dict:
@@ -100,7 +119,7 @@ async def call_model_async(
             provider 不发送该字段；Anthropic 使用其最大输出常量）。
     """
     model = model or MODEL
-    api_type = _effective_api_type()
+    api_type = _resolve_api_type(model)
     adapter = _select_request_adapter(api_type, model)
     messages_copy = copy.deepcopy(messages)
     messages_copy = adapter.prepare_messages(messages_copy, model)
@@ -137,7 +156,7 @@ async def call_model_sync_async(
     不做无限重试）。
     """
     model = model or MODEL
-    api_type = _effective_api_type()
+    api_type = _resolve_api_type(model)
     adapter = _select_request_adapter(api_type, model)
     messages_copy = copy.deepcopy(messages)
     messages_copy = adapter.prepare_messages(messages_copy, model)
@@ -166,6 +185,7 @@ async def call_model_summarize_async(
     override_max_retries: int | None = None,
     fixed_delay_sec: float | None = None,
     empty_response_retries: int | None = None,
+    max_tokens: int | None = None,
 ) -> tuple:
     """异步**流式**摘要调用（上下文压缩摘要等内部调用专用）。
 
@@ -185,6 +205,14 @@ async def call_model_summarize_async(
         ``(reasoning_content, content, usage, tool_calls)``。
     """
     started = time.monotonic()
+    # 后台内部调用：独立的有界重试预算（不要沿用交互主对话的 MAX_RETRIES=10
+    # × 30s 退避——一次失败可拖 8~10 分钟且阻塞每个 step 前的自动压缩）。
+    if override_max_retries is None:
+        override_max_retries = 2
+    if fixed_delay_sec is None:
+        fixed_delay_sec = 1.0
+    if empty_response_retries is None:
+        empty_response_retries = 2
     reasoning, content, usage, tool_calls = await call_model_async(
         messages,
         model=model,
@@ -194,14 +222,8 @@ async def call_model_summarize_async(
         silent=True,
         override_max_retries=override_max_retries,
         fixed_delay_sec=fixed_delay_sec,
-        # 压缩摘要是后台内部调用：空响应**不无限重试**（默认按全局 MAX_RETRIES
-        # 有界），避免服务端持续返回空响应时压缩流程永久挂起；用尽后返回可读
-        # 错误文本，由压缩引擎按自身 compaction_retries 决定后续。
-        empty_response_retries=(
-            empty_response_retries
-            if empty_response_retries is not None
-            else max(int(MAX_RETRIES or 0), 1)
-        ),
+        empty_response_retries=empty_response_retries,
+        max_tokens=max_tokens,
     )
     # 推理模型兼容：仅返回 reasoning（无 content）时以 reasoning 作为摘要文本
     # ——与非流式路径 ``_call_sync_async`` 的兜底语义保持一致。
@@ -232,7 +254,7 @@ async def _call_sync_async(
     if await is_interrupted_async():
         return "", "(已中断)", {"input": 0, "output": 0}, []
 
-    api_type = _effective_api_type()
+    api_type = _resolve_api_type(model)
     adapter = _select_request_adapter(api_type, model)
 
     start_time = time.monotonic()
@@ -243,7 +265,9 @@ async def _call_sync_async(
             model=model,
             tools=tools,
         )
-        response = await chat_completions_async_responses(**kwargs)
+        response = await chat_completions_async_responses(
+            _copy_messages=False, **kwargs,
+        )
     else:
         kwargs = adapter.build_request_kwargs(
             messages=messages,
@@ -251,11 +275,13 @@ async def _call_sync_async(
             tools=tools,
         )
         if api_type == "anthropic" or getattr(adapter, '_protocol', '') == 'anthropic':
-            # 不传 adapter._base_url（适配器默认值）——客户端读取当前生效
-            # 档案 BASE_URL 并规范化 .../messages 端点。
-            response = await chat_completions_async_anthropic(**kwargs)
+            # 不传 adapter._base_url（适配器默认值）——客户端按 model 定位
+            # 模型档案接口地址并规范化 .../messages 端点。
+            response = await chat_completions_async_anthropic(
+                _copy_messages=False, **kwargs,
+            )
         else:
-            response = await chat_completions_async(**kwargs)
+            response = await chat_completions_async(_copy_messages=False, **kwargs)
     api_duration = time.monotonic() - start_time
 
     if await is_interrupted_async():
@@ -350,7 +376,7 @@ def call_model_sync(messages, model=None, tools=None, display=None, label=None):
         call_model_sync_async(messages, model, tools, display, label),
     )
 
-def call_model_summarize_sync(messages, model=None):
+def call_model_summarize_sync(messages, model=None, max_tokens=None):
     """同步**流式**摘要调用包装（上下文压缩摘要等内部调用专用）。
 
     在与 ``call_model_sync`` 相同的共享桥接事件循环中运行
@@ -359,7 +385,7 @@ def call_model_summarize_sync(messages, model=None):
     label，不渲染、不计入主 Agent 上下文使用率）。
     """
     return run_coroutine_blocking(
-        call_model_summarize_async(messages, model),
+        call_model_summarize_async(messages, model, max_tokens=max_tokens),
     )
 
 def call_model(messages, model=None, tools=None, display=None, label=None, silent=False):

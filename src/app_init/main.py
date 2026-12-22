@@ -106,6 +106,13 @@ async def main():
             restore_terminal_title()
         except Exception:
             _logger.debug("还原终端窗口标题异常", exc_info=True)
+        # ── 关闭当前事件循环的 httpx 客户端连接池（退出清理） ──
+        try:
+            from ..api.client_async import close_async_clients
+
+            await close_async_clients()
+        except Exception:
+            _logger.debug("关闭 AsyncClient 异常", exc_info=True)
         # ── 卸载内核插件树（逆序撤销全部注册，含 MCP 连接关闭） ──
         try:
             await shutdown_kernel(kernel)
