@@ -2,7 +2,9 @@
 
 职责划分：
   - 本模块：平台后端注册表 + 公共入口 :func:`capture_process_window`
-    （窗口截图）与 :func:`capture_screen`（整屏 / 多显示器截图）；
+    （窗口截图）与 :func:`capture_screen`（整屏 / 多显示器截图），以及
+    不落盘用户文件的字节形态 :func:`capture_process_window_bytes` /
+    :func:`capture_screen_bytes`（临时文件用完即删，供工具直接返回图片）；
   - ``win`` / ``x11`` / ``macos``：各平台后端（相同契约：``supports()`` +
     ``capture(pid, path, crop=None, window=None, grid=None)`` +
     ``list_windows(pid)`` + ``list_monitors()`` + ``capture_screen(...)``）；
@@ -23,6 +25,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import tempfile
 import threading
 from typing import Callable
 
@@ -135,6 +138,75 @@ def capture_process_window(pid: int, path: str,
     return result
 
 
+def _capture_to_bytes(capture_fn) -> tuple[CaptureResult, bytes]:
+    """执行一次截图并把 PNG 字节读回内存（临时文件用完即删，不保留文件）。
+
+    平台后端（Windows / X11 / macOS）统一把 PNG 写到传入的路径：这里在系统
+    临时目录建一次性目录，截图后读回字节并删除整个临时目录，调用方（
+    ``bash_opt``）只拿到内存字节，不再创建用户可见的截图文件。
+
+    Args:
+        capture_fn: 接收临时 PNG 路径、执行截图并返回 :class:`CaptureResult`
+            的可调用对象。
+
+    Returns:
+        ``(CaptureResult, png_bytes)``；``CaptureResult.path`` 置空（无落盘产物）。
+
+    Raises:
+        ScreenshotError: 截图失败、产物读取失败或产物为空。
+    """
+    with tempfile.TemporaryDirectory(prefix="bash_opt-shot-") as temp_dir:
+        temp_path = os.path.join(temp_dir, "screenshot.png")
+        result = capture_fn(temp_path)
+        try:
+            with open(temp_path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise ScreenshotError(f"截图产物读取失败: {exc}") from exc
+        if not data:
+            raise ScreenshotError("截图命令已执行但产物为空")
+        result.path = ""
+        return result, data
+
+
+def capture_process_window_bytes(
+    pid: int,
+    crop: CropRegion | None = None,
+    window: str | None = None,
+    grid: int | None = None,
+) -> tuple[CaptureResult, bytes]:
+    """截取进程窗口并在内存中返回 PNG 字节（不保存用户文件）。
+
+    参数语义与 :func:`capture_process_window` 一致；临时文件在返回前已删除，
+    ``CaptureResult.path`` 为空串。
+
+    Raises:
+        ScreenshotError / SelectorError / CropError: 同 :func:`capture_process_window`。
+    """
+    return _capture_to_bytes(
+        lambda path: capture_process_window(
+            pid, path, crop=crop, window=window, grid=grid)
+    )
+
+
+def capture_screen_bytes(
+    monitor: Monitor,
+    crop: CropRegion | None = None,
+    grid: int | None = None,
+) -> tuple[CaptureResult, bytes]:
+    """截取显示器区域并在内存中返回 PNG 字节（不保存用户文件）。
+
+    参数语义与 :func:`capture_screen` 一致；临时文件在返回前已删除，
+    ``CaptureResult.path`` 为空串。
+
+    Raises:
+        ScreenshotError / CropError: 同 :func:`capture_screen`。
+    """
+    return _capture_to_bytes(
+        lambda path: capture_screen(monitor, path, crop=crop, grid=grid)
+    )
+
+
 def list_monitors() -> list[Monitor]:
     """枚举当前平台的显示器（多显示器 / 全屏截取用）。
 
@@ -219,7 +291,9 @@ __all__ = [
     "apply_crop_to_png_file",
     "available_backends",
     "capture_process_window",
+    "capture_process_window_bytes",
     "capture_screen",
+    "capture_screen_bytes",
     "draw_grid_bgra",
     "indexed_summary",
     "list_monitors",

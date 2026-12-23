@@ -27,7 +27,7 @@ _DESC_LIMIT = 550
 
 #: 个别工具的 description 预算（其余工具仍用 :data:`_DESC_LIMIT`）。
 #: ``bash_opt`` 需逐 op 给出「用法例 + 反例」（15 个 op），且 GUI 窗口输入
-#: op 的用法例统一演示「操作完成后按 path 自动截图」，正文自然更长；这是
+#: op 的用法例统一演示「操作完成后自动返回截图图片」，正文自然更长；这是
 #: 模型最容易用错 op 的工具，提词收益高于同等长度的其它描述。
 #: ``bash`` 需声明「后台任务一定要用 bash_opt 清理」及其跨工具示例（bash 启动
 #: → bash_opt wait/kill 收尾），比原「转后台后可用 bash_opt 操作」多约 220
@@ -144,18 +144,18 @@ def test_bash_opt_schema_keeps_ops_and_op_list() -> None:
     assert function["parameters"]["required"] == ["op"]
 
     props = function["parameters"]["properties"]
-    for key in ("task_id", "op", "timeout", "path", "window",
+    for key in ("task_id", "op", "timeout", "window",
                 "crop", "screen", "x", "y", "button", "count",
                 "direction", "amount", "from_x", "from_y", "to_x", "to_y"):
         assert key in props
-    # 已移除的 GUI 能力 / 调参项不得再暴露参数
+    # 已移除的 GUI 能力 / 调参项不得再暴露参数（path 已移除：截图不保存文件）
     for key in ("allow_hidden", "actions", "element", "window_action",
                 "clipboard_action", "template", "query", "macro", "times",
                 "wait_for", "diff", "tolerance", "color", "boxes",
                 "grid", "shot", "settle", "hold", "interval", "dwell",
                 "duration", "steps", "method", "phase", "repeat",
                 "relative_event", "hold_keys", "keys", "buttons",
-                "dx", "dy", "modifiers"):
+                "dx", "dy", "modifiers", "path"):
         assert key not in props
 
     enum = props["op"]["enum"]
@@ -200,17 +200,18 @@ def test_bash_opt_op_guide_has_usage_and_counterexample_per_op() -> None:
 
 
 def test_bash_opt_gui_input_ops_document_auto_screenshot() -> None:
-    """GUI 窗口输入 op 的用法例要演示 path（操作完成后自动截图）。"""
+    """截图直接返回图片（不保存文件）；GUI 输入 op 操作后自动截图。"""
     schema = build_bash_opt_schema()
-    props = schema["function"]["parameters"]["properties"]
-    # path 参数同时服务 screenshot 与 GUI 输入 op，描述须讲清两种语义
-    assert "op=screenshot" in props["path"]["description"]
-    assert "自动截图" in props["path"]["description"]
-    assert "自动截图" in schema["function"]["description"]
+    description = schema["function"]["description"]
+    assert "自动截图" in description
+    assert "不保存文件" in description
 
     for op in ("click", "move", "hover", "drag", "scroll", "key", "type"):
-        assert '"path":"shot.png"' in OP_GUIDE[op]["usage"], f"{op} 用法例缺少 path"
-        assert "截图" in OP_GUIDE[op]["usage"], f"{op} 用法例未说明截图"
+        usage = OP_GUIDE[op]["usage"]
+        assert "path" not in usage, f"{op} 用法例不应再带 path"
+        assert "截图" in usage, f"{op} 用法例未说明自动截图"
+    assert "path" not in OP_GUIDE["screenshot"]["usage"]
+    assert "返回图片" in OP_GUIDE["screenshot"]["usage"]
 
 
 def test_tool_selection_guidance_present() -> None:

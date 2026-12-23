@@ -9,10 +9,11 @@
 常见的错误不是「不知道有某个 op」，而是用错 op（read 当 wait、keys 代替
 kill、屏幕绝对坐标点窗口、对 GUI 用 stdin 等），反例直接给出替代做法。
 
-GUI 窗口输入 op（click / move / hover / drag / scroll / key / type）统一支持
-``path``：传了就在**输入注入完成后**立即截取目标窗口（同一 ``window`` 选择器），
-文件名由 ``path`` 指定；不传则只注入输入、不产生截图。用法例因此统一带上
-``"path":"shot.png"``，让模型默认养成「操作后留证」的习惯。
+GUI 截图（op=screenshot 与 GUI 输入 op 的自动截图）**不保存文件**：截图
+直接作为图片随工具结果返回（与 ``read_image`` 相同的图片块，存入内容寻址
+附件库）。GUI 窗口输入 op（click / move / hover / drag / scroll / key / type）
+在**输入注入完成后**会自动截取目标窗口（同一 ``window`` 选择器）并返回图片；
+release 只释放全局按键 / 鼠标按钮，不截图。
 
 GUI 能力只有三类：光标（鼠标）操作、截图、键盘输入；参数只保留完成这三类
 操作所必需的项（坐标 / 按钮 / 次数 / 滚动 / 拖动 / 窗口 / 截图区域），
@@ -65,42 +66,42 @@ OP_GUIDE: dict[str, dict[str, str]] = {
         "counter": "一次多键或整段文本（分次或 type）",
     },
     "screenshot": {
-        "usage": '{"task_id":"bg-1","op":"screenshot","path":"shot.png"}',
-        "counter": "无 path / 任务已结束截窗口（截桌面 screen=true）",
+        "usage": '{"task_id":"bg-1","op":"screenshot"} 截图直接返回图片',
+        "counter": "另存截图文件再 read_image（截图结果本身就是图片）；截桌面传 screen=true",
     },
     "click": {
         "usage": ('{"task_id":"bg-1","op":"click","x":"center","y":"50%",'
-                  '"count":2,"path":"shot.png"} 点击后自动截图'),
-        "counter": "屏幕绝对坐标 / 把 path 当坐标（path 只用于操作后截图）",
+                  '"count":2} 点击后自动返回截图图片'),
+        "counter": "屏幕绝对坐标 / 把截图坐标当屏幕坐标",
     },
     "move": {
-        "usage": ('{"task_id":"bg-1","op":"move","x":100,"y":80,'
-                  '"path":"shot.png"} 只移光标，操作后自动截图'),
+        "usage": ('{"task_id":"bg-1","op":"move","x":100,"y":80} '
+                  '只移光标，操作后自动返回截图图片'),
         "counter": "代替 click/hover（不会点击/悬停）",
     },
     "hover": {
-        "usage": ('{"task_id":"bg-1","op":"hover","x":"center","y":"top+5",'
-                  '"path":"shot.png"} 悬停后自动截图'),
+        "usage": ('{"task_id":"bg-1","op":"hover","x":"center","y":"top+5"} '
+                  '悬停后自动返回截图图片'),
         "counter": "当点击用（悬停不按下）",
     },
     "drag": {
-        "usage": ('{"task_id":"bg-1","op":"drag","to_x":200,"to_y":120,'
-                  '"path":"shot.png"} 起点省略=窗口中心，操作后自动截图'),
+        "usage": ('{"task_id":"bg-1","op":"drag","to_x":200,"to_y":120} '
+                  '起点省略=窗口中心，操作后自动返回截图图片'),
         "counter": "漏 to_x/to_y 或只给一半起点",
     },
     "scroll": {
         "usage": ('{"task_id":"bg-1","op":"scroll","direction":"down",'
-                  '"amount":5,"path":"shot.png"} 滚动后自动截图'),
+                  '"amount":5} 滚动后自动返回截图图片'),
         "counter": "移动/点击（只滚轮）；amount≤100",
     },
     "key": {
-        "usage": ('{"task_id":"bg-1","op":"key","key":"ctrl+shift+s",'
-                  '"path":"shot.png"} 按键后自动截图'),
+        "usage": ('{"task_id":"bg-1","op":"key","key":"ctrl+shift+s"} '
+                  '按键后自动返回截图图片'),
         "counter": "输整段文本（用 type）",
     },
     "type": {
         "usage": ('{"task_id":"bg-1","op":"type","text":"hello",'
-                  '"newline":true,"path":"shot.png"} 输入后自动截图'),
+                  '"newline":true} 输入后自动返回截图图片'),
         "counter": "终端输入命令（用 stdin）；以为默认带回车",
     },
     "release": {
@@ -138,13 +139,13 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "timeout=true 且任务继续运行；kill 杀进程树并校验残留。GUI 只有"
                 "光标、截图、键盘：window 选目标窗口（缺省 main，可 #N/title:"
                 "子串），坐标以窗口截图左上角为原点，支持 center/50%/center+20 "
-                "等语义值；screenshot 用 path 存 PNG（可 crop/screen）；GUI 窗口"
-                "输入 op（click/move/hover/drag/scroll/key/type）传 path 即在操作"
-                "完成后自动截图（文件名由 path 指定，固定截目标窗口），不传 path "
-                "只注入输入。GUI 流程例："
+                "等语义值；截图不保存文件、直接作为图片随结果返回（可 "
+                "crop/screen）；GUI 窗口输入 op（click/move/hover/drag/scroll/"
+                "key/type）操作完成后自动截图并返回图片（固定截目标窗口），"
+                "release 除外。GUI 流程例："
                 "bash({\"command\": \"notepad.exe\", \"background\": true}) 启动取得 "
-                "task_id → bash_opt({\"task_id\": \"bg-1\", \"op\": \"screenshot\", "
-                "\"path\": \"shot.png\"}) 截图 → read_image 看图 → click/type 操作 → "
+                "task_id → bash_opt({\"task_id\": \"bg-1\", \"op\": \"screenshot\"}) "
+                "截图并直接看到图片 → click/type 操作（每次操作后自动返回截图）→ "
                 "wait 或 kill 结束。反例：bash 不带 background 启动 GUI（start "
                 "立即返回、进程脱离任务，bash_opt 找不到窗口）。"
                 + _render_op_guide()
@@ -190,10 +191,6 @@ def build_bash_opt_schema() -> dict[str, Any]:
                     "window": {
                         "type": "string",
                         "description": "窗口选择器（缺省 main；active/#N/title:子串）",
-                    },
-                    "path": {
-                        "type": "string",
-                        "description": "截图输出路径；op=screenshot 必填，GUI 输入 op 传它则操作后自动截图（缺扩展名补 .png）",
                     },
                     "crop": {
                         "type": "string",

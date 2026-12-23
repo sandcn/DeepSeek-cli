@@ -156,9 +156,9 @@
 > 本条管的「操作当前电脑的应用」= 对本机上的图形界面应用与交互式命令行应用（GUI 窗口程序、TUI 程序）做启动、查看界面、鼠标键盘输入、交互读写、结束等一切操作。
 
 - **强制用 `bash_opt` 操作当前电脑的应用**：操作本机应用一律强制经 `bash_opt` 按 `task_id` 完成——先用 `bash` 的 `background=true` 启动应用并取得 `task_id`，其后对该应用的全部操作只用 `bash_opt`：`screenshot`（截图）、`click` / `move` / `hover` / `drag` / `scroll`（鼠标）、`key` / `type`（键盘）、`read` / `stdin` / `close_stdin` / `keys`（命令行交互读写）、`wait`（取最终输出）、`kill`（结束并校验清理）。**未用 `bash_opt` 操作本机应用一律视为未验证、不算完成，禁止标记任务完成、禁止交付。**
-- **窗口选择与坐标口径**：`window` 选择器缺省 `main`，多窗口用 `title:子串` / `#N` / `active` 精确选择；坐标一律以**窗口截图左上角**为原点（像素或 `center` / `50%` / `center+20` 等语义值），禁止使用屏幕绝对坐标；操作前先 `screenshot` 并用 `read_image` 看清界面，再定位。
-- **截图必须用 `read_image` 读取**：`bash_opt` 的 `screenshot` 只是落盘截图文件，界面内容一律用 `read_image` 查看核对，禁止用 `bash` / `base64` / `xxd` / `python` 等任何 shell 或脚本方式看图；禁止只看 `read` 的进程输出就宣称界面已核实。
-- **交互逐次复核**：每次 `click` / `type` / `key` / `drag` / `scroll` 后带 `path` 自动截图并用 `read_image` 复核结果，再决定下一步，禁止盲点、禁止连续输入不核对；应用 daemon 化 / 任务状态显示 `completed` 不等于窗口消失（如 mintty），只要窗口仍在就继续用 `bash_opt` 的 `screenshot` / `type` / `key` / `click` 操作，不得因任务状态误判而重启应用。
+- **窗口选择与坐标口径**：`window` 选择器缺省 `main`，多窗口用 `title:子串` / `#N` / `active` 精确选择；坐标一律以**窗口截图左上角**为原点（像素或 `center` / `50%` / `center+20` 等语义值），禁止使用屏幕绝对坐标；操作前先 `screenshot` 直接查看返回的截图图片，再定位。
+- **截图直接返回图片**：`bash_opt` 的 `screenshot` 与 GUI 输入后的自动截图都把截图作为图片随工具结果直接返回（不保存文件，无需再用 `read_image` 读取文件），界面内容一律据此核对，禁止用 `bash` / `base64` / `xxd` / `python` 等任何 shell 或脚本方式看图；禁止只看 `read` 的进程输出就宣称界面已核实。
+- **交互逐次复核**：每次 `click` / `type` / `key` / `drag` / `scroll` 后会自动截图并返回图片，据此复核结果再决定下一步，禁止盲点、禁止连续输入不核对；应用 daemon 化 / 任务状态显示 `completed` 不等于窗口消失（如 mintty），只要窗口仍在就继续用 `bash_opt` 的 `screenshot` / `type` / `key` / `click` 操作，不得因任务状态误判而重启应用。
 - **禁止绕过 `bash_opt` 操作应用**：禁止用 `bash` / `python` / PowerShell / 自动化脚本（pyautogui / xdotool / SendKeys / 窗口消息 / 系统 API 等）模拟鼠标键盘或直接操作本机应用；禁止用 `bash` 的 `kill` / `killall` / `taskkill` 清理应用进程（结束一律用 `bash_opt` 的 `op=kill`，取最终输出用 `op=wait`）；禁止用 `bash` 不带 `background=true` 启动 GUI / TUI 应用（start 立即返回、进程脱离任务，`bash_opt` 找不到窗口）。
 - **例外（仅限非交互的命令行调用）**：构建 / 编译 / 跑测试 / 一次性命令 / git 只读查询 / 进程与系统信息查询等非交互的纯命令行调用不属「操作本机应用」，按〈验证时序〉② 用 `bash` / `bash_opt` 执行即可；启动应用本身用 `bash` + `background=true` 取得 `task_id` 属本条的启动步骤；无图形环境（无头 / SSH / CI）无应用可操作时按〈实操三查与例外〉⑤ 举证。
 - **依据**：〈文件与工具〉的 `bash` 用途边界；〈实操三查与例外〉的 GUI / 无图形环境证据形态；正反例见「例 12｜bash_opt 操作 TUI（mintty 窗口）」。
@@ -319,8 +319,8 @@
 - 场景：Cygwin 上改了 TUI 的渲染或按键，要在真实的 mintty 窗口里核对界面与交互——GUI 程序不能用普通 `bash` 跑完取 stdout，必须后台启动后用 `bash_opt` 按 `task_id` 操作。
 - ✓ 正例：
   1. **带 `background=true` 启动**：`bash({"command": "mintty -t demo-tui -e less README.md", "background": true})` → 取 `task_id`（`bg-xxx`）；`-t` 固定窗口标题，多窗口时用 `window: "title:demo-tui"` 精确选择。
-  2. **先截图再定位**：`bash_opt({"task_id": "bg-xxx", "op": "screenshot", "path": "tui.png"})` → 用 `read_image` 看界面；窗口创建有延迟时会自动等待（约 5 秒），坐标原点为**窗口截图左上角**，输入可用像素或 `center` / `50%` 语义值。
-  3. **逐次操作并复核**：`bash_opt({"task_id": "bg-xxx", "op": "type", "text": "q", "path": "tui_after.png"})` 给 TUI 发可打印按键（本例 less 收到 `q` 直接退出，随后截图报「进程已退出」属正常结束）；组合键用 `op=key`（如 `ctrl+c`），鼠标用 `op=click` / `op=drag`，每次操作后自动截图复核。
+  2. **先截图再定位**：`bash_opt({"task_id": "bg-xxx", "op": "screenshot"})` → 截图直接作为图片随结果返回（不保存文件），直接查看界面；窗口创建有延迟时会自动等待（约 5 秒），坐标原点为**窗口截图左上角**，输入可用像素或 `center` / `50%` 语义值。
+  3. **逐次操作并复核**：`bash_opt({"task_id": "bg-xxx", "op": "type", "text": "q"})` 给 TUI 发可打印按键（本例 less 收到 `q` 直接退出，随后自动截图报「进程已退出」属正常结束）；组合键用 `op=key`（如 `ctrl+c`），鼠标用 `op=click` / `op=drag`，每次操作后都会自动截图并返回图片，据此复核。
   4. **结束**：`bash_opt({"task_id": "bg-xxx", "op": "kill"})`——mintty 会 daemon 化（父进程退出、不在进程树 / Job 里），kill 按「命令行里出现过的程序名 + 启动时间窗」兜底并校验是否真正退出；要最终输出时用 `op=wait`。
   5. **daemon 化不等于窗口消失**：mintty 自劫持后任务可能已显示 `completed`，但窗口仍在——继续 `screenshot` / `type` / `key` / `click` 有效，`bash_opt` 按登记的 exe 名（`mintty`）找回窗口；不要因为 `completed` 就判定窗口不存在而重启。
 - ✗ 反例：`bash({"command": "mintty -t demo-tui -e less README.md"})` 不带 `background` —— start 立即返回、进程脱离任务，`bash_opt` 找不到窗口；或按屏幕绝对坐标 `click`、不看截图就点；或只 `read` 进程输出就宣称「界面正常」。

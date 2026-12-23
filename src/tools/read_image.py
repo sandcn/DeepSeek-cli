@@ -39,6 +39,7 @@ import io
 import logging
 import math
 import os
+import struct
 
 from .base import Func
 from .file_ops import validate_path_security
@@ -483,6 +484,103 @@ def _encode_with_ladder(img) -> tuple[bytes, str]:
     if fitting:
         return min(fitting, key=len), media_type
     return min(candidates, key=len), media_type
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_dimensions(data: bytes) -> tuple[int, int] | None:
+    """从 PNG 字节头解析 ``(width, height)``（非 PNG 返回 None）。"""
+    if len(data) < 24 or data[:8] != _PNG_SIGNATURE or data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    return int(width), int(height)
+
+
+def store_png_image(data: bytes, *, name: str | None = None) -> dict:
+    """把 PNG 图像字节规范化后存入持久化附件库（对齐 read_image 的输出形态）。
+
+    供 ``bash_opt`` 截图等「直接把图片返回给模型」的调用方复用同一套预算 /
+    编码 / 附件存储语义：
+
+    - 预算内（单边 ≤8192、总像素 ≤2048×2048、≤4 MiB）的干净 8-bit PNG
+      字节直通存储（不引入 PIL 依赖）；
+    - 超出预算时按 :func:`_normalize_srgb` / :func:`_downscale_to_budget` /
+      :func:`_encode_with_ladder` 规范化、降采样并重编码（不透明 JPEG /
+      透明 WebP）。
+
+    Args:
+        data: PNG 文件字节。
+        name: 展示用文件名（仅记录在附件元数据，不参与路径）。
+
+    Returns:
+        ``{"ref": 附件引用, "media_type": str, "width": int, "height": int,
+        "original_dimensions": (w, h) | None}``——发生降采样时
+        ``original_dimensions`` 为原始尺寸（调用方据此给出坐标倍数提示）。
+
+    Raises:
+        AttachmentError: 字节非法、规范化失败或附件写入失败。
+    """
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise AttachmentError("ATTACHMENT_EMPTY", "image attachment payload is empty")
+    raw = bytes(data)
+    dims = _png_dimensions(raw)
+    if dims is None:
+        raise AttachmentError(
+            "ATTACHMENT_INVALID_IMAGE", "image bytes are not a PNG image"
+        )
+    width, height = dims
+    long_side = max(width, height)
+    within_budget = (
+        long_side <= _NORMALIZED_MAX_DIMENSION
+        and width * height <= _NORMALIZED_MAX_PIXELS
+        and len(raw) <= _NORMALIZED_MAX_BYTES
+    )
+    original_dimensions: tuple[int, int] | None = None
+    if within_budget:
+        output_bytes, media_type = raw, "image/png"
+        out_w, out_h = width, height
+    else:
+        try:
+            from PIL import Image
+        except ImportError as exc:
+            raise AttachmentError(
+                "ATTACHMENT_NORMALIZE_FAILED",
+                "image is too large to store as-is and Pillow is not installed",
+            ) from exc
+        try:
+            with Image.open(io.BytesIO(raw)) as opened:
+                opened.load()
+                img = opened.copy()
+            # 截图产物本身无 EXIF 方向，apply_exif=False 避免重复摆正
+            img = _normalize_srgb(img, apply_exif=False)
+            img, original_dimensions = _downscale_to_budget(img)
+            out_w, out_h = img.size
+            output_bytes, media_type = _encode_with_ladder(img)
+        except AttachmentError:
+            raise
+        except Exception as exc:
+            raise AttachmentError(
+                "ATTACHMENT_NORMALIZE_FAILED", f"could not normalize image: {exc}"
+            ) from exc
+    ref = save_image(
+        output_bytes,
+        media_type,
+        width=out_w,
+        height=out_h,
+        name=name,
+        original_dimensions=(
+            {"width": original_dimensions[0], "height": original_dimensions[1]}
+            if original_dimensions else None
+        ),
+    )
+    return {
+        "ref": ref,
+        "media_type": media_type,
+        "width": out_w,
+        "height": out_h,
+        "original_dimensions": original_dimensions,
+    }
 
 
 class ReadImageFunc(Func):

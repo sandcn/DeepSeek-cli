@@ -563,7 +563,7 @@ AI 代理在对话中可调用以下工具完成各类操作。共 **19 个内�
 | `glob` | gl | 搜索 | ✅ | 按文件名/路径通配符查找文件和目录，支持 `**` 跨目录（如 `**/*.py`、`**/*`）与 `{a,b}` 大括号展开（如 `**/*.{c,h,cpp,hpp,cc,py,mk}`） |
 | `ls` | ls | IO | ✅ | 列出目录内容，支持详细格式和隐藏文件显示 |
 | `bash` | bs | 执行 | ❌ | 执行 shell 命令（安全沙盒保护，禁止替代专用工具） |
-| `bash_opt` | bo | 执行 | ❌ | 按 task_id 操作后台 bash 任务：read（增量读取当前输出并清空缓冲，立即返回；只读观察、不接管任务）/ wait（等待完成取输出；超时返回结构化 JSON，任务继续运行）/ kill（杀死整个进程树并校验，未死自动补杀）/ stdin（发送文本输入；编码缺省 UTF-8；newline 控制换行）/ close_stdin（发送 EOF/EOT）/ keys（发送光标键盘消息：有 GUI 窗口时注入窗口，否则写入终端 PTY/stdin；支持 ctrl+c、esc/pageup、f1-f20）/ screenshot（窗口或整屏截图存为 PNG，需 path；可选 crop、window、screen=true/primary/序号）/ move（移动到窗口内 x/y）/ hover（移动到目标点停留）/ click（左右中键、双击：button/count）/ drag（拖动：from_x/from_y → to_x/to_y）/ scroll（滚轮 direction/amount）/ key（窗口级按键，如 ctrl+s）/ type（向窗口逐字符输入 Unicode 文本）/ release（释放全部按下的键与鼠标按钮）；坐标以窗口截图左上角为原点，支持 center/50%/center+20 等语义坐标 |
+| `bash_opt` | bo | 执行 | ❌ | 按 task_id 操作后台 bash 任务：read（增量读取当前输出并清空缓冲，立即返回；只读观察、不接管任务）/ wait（等待完成取输出；超时返回结构化 JSON，任务继续运行）/ kill（杀死整个进程树并校验，未死自动补杀）/ stdin（发送文本输入；编码缺省 UTF-8；newline 控制换行）/ close_stdin（发送 EOF/EOT）/ keys（发送光标键盘消息：有 GUI 窗口时注入窗口，否则写入终端 PTY/stdin；支持 ctrl+c、esc/pageup、f1-f20）/ screenshot（窗口或整屏截图直接作为图片随结果返回，不保存文件；可选 crop、window、screen=true/primary/序号）/ move（移动到窗口内 x/y）/ hover（移动到目标点停留）/ click（左右中键、双击：button/count）/ drag（拖动：from_x/from_y → to_x/to_y）/ scroll（滚轮 direction/amount）/ key（窗口级按键，如 ctrl+s）/ type（向窗口逐字符输入 Unicode 文本）/ release（释放全部按下的键与鼠标按钮）；GUI 输入 op 操作完成后自动截图并返回图片；坐标以窗口截图左上角为原点，支持 center/50%/center+20 等语义坐标 |
 | `cp` | cp | IO | ✅ | 复制文件或目录，保留元数据，支持沙盒撤回 |
 | `mv` | mv | IO | ✅ | 移动文件或目录，支持跨文件系统 |
 | `rm` | rm | IO | ❌ | 删除文件或目录（删除前自动备份到沙盒） |
@@ -582,7 +582,7 @@ AI 代理在对话中可调用以下工具完成各类操作。共 **19 个内�
 |------|------|------|
 | **文件 IO** | read, write, edit, ls, cp, mv, rm, mkdir, read_image | 读写文件、目录操作、文件管理、图像读取 |
 | **代码搜索** | grep, glob | 正则搜索源码、通配符查找文件 |
-| **命令执行** | bash, bash_opt | 安全沙盒中执行 shell 命令；按 task_id 操作后台 bash 任务（bash 后台任务注册在 bash 专用表 `_background_tasks`），含读取/等待/终止/终端输入、窗口截图（screenshot，含整屏与多显示器截取）与 GUI 鼠标键盘输入注入（move/hover/click/drag/scroll/key/type/release，支持语义坐标） |
+| **命令执行** | bash, bash_opt | 安全沙盒中执行 shell 命令；按 task_id 操作后台 bash 任务（bash 后台任务注册在 bash 专用表 `_background_tasks`），含读取/等待/终止/终端输入、窗口截图（screenshot，含整屏与多显示器截取；截图直接作为图片返回、不保存文件）与 GUI 鼠标键盘输入注入（move/hover/click/drag/scroll/key/type/release，支持语义坐标，操作后自动截图返回图片） |
 | **网络访问** | web_search, web_fetch | 网页搜索（DeepSeek 官方原生搜索）与网页全文获取 |
 | **用户交互** | user_select | 交互式选择弹窗（单选/多选/1 分钟无操作超时回退；`options[].description` 说明并入选项、选中项多行展开其余折叠单行；支持并发提问，多问题 tab 一起显示；Claude 风格 tab 栏 `← [x] 标题 ... √ 提交 →` + `> ` 指针选项 + 选项下方说明/标题元信息/序号数字键快选/Home-End-PgUp-PgDn 导航/两行提示/长列表上下指示/多选 `[√]`+a 全选 c 清空/自定义输入多行编辑（Shift+Enter/Ctrl+O 换行、光标常显、空输入提示、输入中暂停超时、长内容按光标滚动）/输入 Ctrl+U Ctrl+W 与 ←→↑↓ 光标移动/Submit `检查你的答案` 分页与 1-9 跳题、多行答案逐行显示） |
 | **Agent 调度** | subagent, subagent_opt | 并发派发原子 Agent 执行独立任务；按 task_id 操作后台 subagent 任务（subagent 后台任务注册在独立表 `_subagent_tasks`，与 bash 后台任务分表隔离） |

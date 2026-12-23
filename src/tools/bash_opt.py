@@ -31,25 +31,28 @@ bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
 1. ``bash({"command": "notepad.exe", "background": true})`` → 返回
    ``{"task_id": "bg-xxx", "status": "running"}``。窗口创建有延迟，
    screenshot / 输入 op 会自动等待窗口出现（约 5 秒）；
-2. ``bash_opt({"task_id": "bg-xxx", "op": "screenshot", "path": "shot.png"})``
-   → 用 ``read_image`` 查看界面，按截图左上角像素坐标定位控件；
+2. ``bash_opt({"task_id": "bg-xxx", "op": "screenshot"})``
+   → 截图直接作为图片随结果返回（与 read_image 相同的图片块，不保存文件），
+   按截图左上角像素坐标定位控件；
 3. ``bash_opt({"task_id": "bg-xxx", "op": "click", "x": 120, "y": 80})`` /
    ``bash_opt({"task_id": "bg-xxx", "op": "type", "text": "hello"})``
-   逐步操作；每次操作后可用 op=screenshot 截图复核；
+   逐步操作；每次输入注入完成后自动截图并随结果返回图片，可直接复核；
 4. 结束：``bash_opt({"task_id": "bg-xxx", "op": "wait"})`` 取最终输出，
    或 ``bash_opt({"task_id": "bg-xxx", "op": "kill"})`` 终止程序。
 
 GUI 能力只保留三类：**鼠标 / 光标操作、截图、键盘输入**。
 
-- op=screenshot  把后台命令（及其子进程）的窗口，或整个屏幕，截图保存为 PNG
-                 （path 参数指定文件路径；可选 crop 指定只截取的像素区域，
-                 window 选择目标窗口；screen=true（含字符串 'true'）/
+- op=screenshot  把后台命令（及其子进程）的窗口，或整个屏幕，截图并直接
+                 作为图片返回（不保存截图文件：PNG 字节存入内容寻址附件库，
+                 结果同时含文本元信息与图片块；可选 crop 指定只截取的像素
+                 区域，window 选择目标窗口；screen=true（含字符串 'true'）/
                  'primary'/序号 做整屏 / 多显示器截取（不需要进程句柄））
 - op=move / hover / click / drag / scroll / key / type / release
                  向后台命令的 **GUI 窗口**注入鼠标 / 键盘 / 文本输入
                  （window 选择目标窗口；鼠标按钮、双击、拖动、滚轮、组合键、
                   任意 Unicode 文本；release 释放按下的键与鼠标按钮，清理
-                  长按留下的悬空状态）
+                  长按留下的悬空状态）。除 release 外，输入注入完成后都会
+                  自动截取目标窗口并随结果返回图片（无需 path 参数）
 
 坐标语义（输入 op 通用）：x / y 除像素整数外，还支持语义值——'center' /
 'middle'、'left' / 'right' / 'top' / 'bottom'、百分比 '50%'、偏移写法
@@ -107,7 +110,6 @@ from .bash import (
 )
 from ._bash_opt_schema import build_bash_opt_schema
 from ._process_output import CHILD_STDIO_ENCODING
-from .file_ops import normalize_user_path, validate_path_security
 
 if TYPE_CHECKING:  # 仅类型检查；运行时经 _screenshot_api() 惰性导入
     from ._screenshot import CropRegion
@@ -348,10 +350,9 @@ class BashOptFunc(Func):
         elif op == "keys":
             extra = str(arguments.get("key", ""))
         elif op == "screenshot":
-            extra = str(arguments.get("path", ""))
             crop = arguments.get("crop")
             if crop:
-                extra = f"{extra} crop={crop}" if extra else f"crop={crop}"
+                extra = f"crop={crop}"
             window = arguments.get("window")
             if window:
                 extra = f"{extra} window={window}" if extra else f"window={window}"
@@ -363,9 +364,6 @@ class BashOptFunc(Func):
             window = arguments.get("window")
             if window:
                 extra = f"{extra} window={window}" if extra else f"window={window}"
-            path = arguments.get("path")
-            if path:
-                extra = f"{extra} shot={path}" if extra else f"shot={path}"
         display = f"{op} {task_id}"
         if extra:
             display += f" {cls._sanitize_display(extra)}"
@@ -404,7 +402,7 @@ class BashOptFunc(Func):
     def __init__(self, task_id: str = "", op: str = "", timeout=None,
                  text: str | None = None, newline: bool | None = None,
                  encoding: str | None = None, max_lines=None,
-                 key: str | None = None, path: str | None = None,
+                 key: str | None = None,
                  crop: str | None = None,
                  x=None, y=None, to_x=None, to_y=None,
                  from_x=None, from_y=None,
@@ -444,7 +442,6 @@ class BashOptFunc(Func):
         # None = 默认；0 / 负数 = 不按行截断；非法值回退默认。
         self.max_lines = self._normalize_max_lines(max_lines)
         self.key = key
-        self.path = path
         self.crop = crop
         # ── 窗口输入参数（move/click/drag/scroll/key/type） ──
         self.x = x
@@ -518,6 +515,9 @@ class BashOptFunc(Func):
         （或传一个已结束的 task_id），不再被任务生命周期绑死；其余 op 仍要求
         有效的 ``bg-xxx`` 记录，并给出与「任务不存在 / 已结束」相符的提示。
         """
+        # 每次执行前重置多模态结果（同一 Func 实例可能被多次调用，避免旧
+        # 图片块残留被执行链路误包装为本次结果——与 read_image 同一约定）。
+        self.result_blocks = None
         agent = getattr(self, 'agent', None)
         if agent is None:
             return "(后台任务操作需要关联 Agent 上下文，当前未关联)"
@@ -1150,7 +1150,7 @@ class BashOptFunc(Func):
             "op": "keys",
             "channel": "gui",
             "hint": ("检测到目标进程有 GUI 窗口，按键已作为窗口级键盘消息注入该窗口；"
-                     "可用 op=screenshot 截图后 read_image 核对界面变化"
+                     "可用 op=screenshot 直接截图返回图片核对界面变化"
                      "（纯 GUI 按键可直接用 op=key）"),
         }
         payload.update(result.to_dict())
@@ -1302,44 +1302,107 @@ class BashOptFunc(Func):
                 f"可用 op=wait 查看最终输出，需要{action}请用 bash "
                 f"background=True 重新启动程序并保持运行)")
 
+    @staticmethod
+    def _image_capability_error(agent) -> str | None:
+        """当前模型不支持图像输入时返回可读错误（支持时返回 None）。
+
+        与 ``read_image`` 使用同一判据（模型档案「多模态读图」开关）：
+        截图结果以图片块返回给模型，模型未声明图像输入时发出去会失败，
+        因此截图前先给出明确提示，而不是产出一个模型看不到的图片块。
+        """
+        from ..config.model_profiles import model_supports_multimodal
+        model = ""
+        if agent is not None:
+            model = getattr(agent, "model", None) or ""
+        if not model:
+            try:
+                from ..config import MODEL
+                model = MODEL or ""
+            except Exception:
+                logger.debug("读取 MODEL 配置失败（视为非多模态）", exc_info=True)
+                model = ""
+        if model_supports_multimodal(model):
+            return None
+        shown = model if model else "<unknown>"
+        return (f"(当前模型 {shown!r} 未声明图像输入，无法返回截图图片；"
+                f"请在 /models 开启「多模态读图」或切换到支持图像输入的模型)")
+
+    @staticmethod
+    def _store_capture_image(data: bytes) -> dict:
+        """把截图 PNG 字节按 read_image 预算存入附件库（返回 store_png_image 结果）。"""
+        from .read_image import store_png_image
+        return store_png_image(data, name="bash_opt-screenshot.png")
+
+    @staticmethod
+    def _image_blocks(text: str, ref: dict) -> list[dict]:
+        """构造多模态工具结果 blocks：文本 JSON + 附件图片块（同 read_image）。"""
+        from ..core.attachments import attachment_image_block
+        return [
+            {"type": "text", "text": text},
+            attachment_image_block(ref),
+        ]
+
+    @staticmethod
+    def _apply_stored_size(shot: dict, stored: dict) -> str | None:
+        """把降采样后的展示尺寸 / 原始尺寸写入截图元信息，返回坐标倍数提示。
+
+        Returns:
+            发生降采样时的提示文本；未降采样时返回 None。
+        """
+        original = stored.get("original_dimensions")
+        if not original:
+            return None
+        ow, oh = int(original[0]), int(original[1])
+        out_w, out_h = int(stored["width"]), int(stored["height"])
+        shot["width"], shot["height"] = out_w, out_h
+        shot["original_dimensions"] = {"width": ow, "height": oh}
+        ratio_x = ow / float(out_w) if out_w else 1.0
+        ratio_y = oh / float(out_h) if out_h else 1.0
+        if f"{ratio_x:.2f}" == f"{ratio_y:.2f}":
+            advice = f"把截图坐标乘 {ratio_x:.2f}"
+        else:
+            advice = f"把截图坐标 x 乘 {ratio_x:.2f}、y 乘 {ratio_y:.2f}"
+        return (f"截图已按模型图像预算降采样：{ow}x{oh} → {out_w}x{out_h}；"
+                f"换算为原始像素需{advice}")
+
     async def _op_screenshot(self, rec: dict) -> str:
-        """把后台任务进程树（含其启动的 GUI 子进程）的窗口截图存为 PNG。
+        """把后台任务进程树（含其启动的 GUI 子进程）的窗口截图，作为图片返回。
 
         适用于后台命令运行图形程序的场景（游戏 / GUI 应用 / 渲染预览）：
-        按 task_id 的进程 PID 定位窗口并抓取像素，产物写入 path 指定的
-        文件；crop 非空时只写出指定像素区域（「指定大小」能力），省略时
-        输出整窗原始像素。截图完成返回 JSON（path/width/height/
-        window_pid/window_title，裁剪时附 crop），大模型随后可用
-        read_image 查看画面。
+        按 task_id 的进程 PID 定位窗口并抓取像素。截图**不保存文件**：PNG
+        字节存入内容寻址附件库，结果同时包含文本元信息（JSON）与图片块
+        （与 read_image 相同的返回形态，模型直接可见画面）。crop 非空时
+        只截取指定像素区域（「指定大小」能力），省略时输出整窗原始像素。
         """
-        if not self.path or not str(self.path).strip():
-            return ("(screenshot 操作需要 path 参数指定截图保存的文件路径，"
-                    "如 path='shot.png' 或 path='/tmp/shot.png')")
         # ★ 整屏截图不依赖任务窗口（任务结束后仍可截桌面），窗口截图才需要
         #   进程存活；先给出「任务已结束」而不是让窗口枚举报「没有可见窗口」。
         if not self._screen_requested():
             ended = self._ended_task_reply(rec, "截图")
             if ended:
                 return ended
+        capability_error = self._image_capability_error(
+            getattr(self, "agent", None))
+        if capability_error:
+            return capability_error
         shot = _screenshot_api()
         try:
             crop = self._resolve_crop()
         except shot.CropError as exc:
             return f"(截图裁剪参数非法: {exc})"
         try:
-            target_path = self._prepare_screenshot_path(str(self.path))
-        except ValueError as exc:
-            return f"(截图路径非法: {exc})"
-        try:
             info = await self._screenshot_target(
-                rec, target_path=target_path, crop=crop,
-                window=self.window, screen=self.screen)
+                rec, crop=crop, window=self.window, screen=self.screen)
         except shot.MonitorError as exc:
             return f"(截图失败: {exc})"
         except (shot.SelectorError, shot.ScreenshotError,
                 shot.CropError, ValueError) as exc:
             scope = f"（window 选择器 {self.window!r}）" if self.window else ""
             return f"(截图失败{scope}: {exc})"
+        try:
+            stored = self._store_capture_image(info["data"])
+        except Exception as exc:  # noqa: BLE001 - 工具层转可读错误
+            logger.debug("截图附件存储失败", exc_info=True)
+            return f"(截图失败: 图片附件存储失败: {exc})"
         result = info["result"]
         region = info["region"]
         payload: dict = {"task_id": self.task_id, "op": "screenshot"}
@@ -1347,7 +1410,7 @@ class BashOptFunc(Func):
             if info.get(key) is not None:
                 payload[key] = info[key]
         payload.update(result.to_dict())
-        notes = ["截图已保存"]
+        notes = ["截图已作为图片随本结果返回（不保存文件）"]
         if self._screen_requested() and self.window:
             notes.append("整屏 / 多显示器截取与 window 无关，已忽略该参数")
         if region is not None:
@@ -1355,6 +1418,9 @@ class BashOptFunc(Func):
             notes.append("已按 crop 裁剪")
         if self.window:
             payload["window"] = str(self.window)
+        downscale_note = self._apply_stored_size(payload, stored)
+        if downscale_note:
+            notes.append(downscale_note)
         notes.append(
             f"截图像素左上角对应屏幕坐标 ({result.window_x},{result.window_y})"
             f"（screen = 原点 + 截图像素；输入 op 的坐标即以本产物左上角为原点）"
@@ -1364,7 +1430,7 @@ class BashOptFunc(Func):
             box_label = "显示器区域" if self._screen_requested() else "窗口外框"
             notes.append(
                 f"{box_label} {rect['width']}x{rect['height']}"
-                f"@({rect['x']},{rect['y']})（产物 {result.width}x{result.height} "
+                f"@({rect['x']},{rect['y']})（截图原始像素 {result.width}x{result.height} "
                 f"与它的差值来自窗口装饰 / DWM 黑边 / crop，二者不必相等）"
             )
             offset_x = result.window_x - rect["x"]
@@ -1392,9 +1458,10 @@ class BashOptFunc(Func):
                 f"{info.get('monitor_index')} 个）；screen=true/'all' 截取整个"
                 f"虚拟桌面，screen=序号 只截单个显示器"
             )
-        payload["hint"] = ("，".join(notes) +
-                           "，可用 read_image 工具读取该文件查看画面")
-        return json.dumps(payload, ensure_ascii=False)
+        payload["hint"] = "，".join(notes)
+        text = json.dumps(payload, ensure_ascii=False)
+        self.result_blocks = self._image_blocks(text, stored["ref"])
+        return text
 
     def _resolve_crop(self) -> "CropRegion | None":
         """解析 crop 参数为裁剪区域（省略 / 空白 → None，输出整窗）。
@@ -1407,23 +1474,23 @@ class BashOptFunc(Func):
             return None
         return _screenshot_api().CropRegion.parse(str(raw))
 
-    async def _capture_with_retry(self, pid: int, path: str,
+    async def _capture_with_retry(self, pid: int,
                                   crop: "CropRegion | None" = None,
                                   *, window: str | None = None):
-        """截图（GUI 程序窗口创建有延迟时轮询重试）。
+        """截图（GUI 程序窗口创建有延迟时轮询重试），返回内存 PNG 字节。
 
         仅在「目标暂无可见窗口」时重试（NoWindowError）；其它错误（含
         裁剪参数越界、窗口选择器无匹配）立即返回。每轮截图在线程中执行
-        （GDI 调用阻塞），并受 _SCREENSHOT_TIMEOUT 保护。
+        （GDI 调用阻塞），并受 _SCREENSHOT_TIMEOUT 保护。截图字节通过
+        ``capture_process_window_bytes`` 返回（临时文件用完即删，不落盘）。
 
         Args:
             pid: 目标进程 PID。
-            path: 输出 PNG 路径。
             crop: 可选裁剪区域。
             window: 可选窗口选择器（缺省 = 主窗口）。
 
         Returns:
-            CaptureResult（成功后）。
+            ``(CaptureResult, png_bytes)``（成功后）。
 
         Raises:
             ScreenshotError: 所有重试均失败，截图命令超时/异常，或裁剪越界。
@@ -1440,7 +1507,7 @@ class BashOptFunc(Func):
             try:
                 return await asyncio.wait_for(
                     asyncio.to_thread(
-                        lambda: shot.capture_process_window(pid, path, **kwargs)),
+                        lambda: shot.capture_process_window_bytes(pid, **kwargs)),
                     timeout=self._SCREENSHOT_TIMEOUT,
                 )
             except shot.NoWindowError as exc:
@@ -1501,8 +1568,8 @@ class BashOptFunc(Func):
                 break
         return monitor, index, len(monitors)
 
-    async def _capture_screen_with_retry(self, monitor, path: str, crop):
-        """整屏 / 多显示器截图（在线程中执行并受超时保护）。"""
+    async def _capture_screen_with_retry(self, monitor, crop):
+        """整屏 / 多显示器截图（在线程中执行并受超时保护），返回内存 PNG 字节。"""
         kwargs: dict = {}
         if crop is not None:
             kwargs["crop"] = crop
@@ -1510,7 +1577,7 @@ class BashOptFunc(Func):
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(
-                    lambda: shot.capture_screen(monitor, path, **kwargs)),
+                    lambda: shot.capture_screen_bytes(monitor, **kwargs)),
                 timeout=self._SCREENSHOT_TIMEOUT,
             )
         except asyncio.TimeoutError:
@@ -1518,22 +1585,21 @@ class BashOptFunc(Func):
                 f"全屏截图超时（超过 {self._SCREENSHOT_TIMEOUT:g} 秒）"
             ) from None
 
-    async def _screenshot_target(self, rec: dict, *, target_path: str, crop,
-                                 window, screen):
-        """执行一次截图（窗口 / 整屏），返回结果与元信息。
+    async def _screenshot_target(self, rec: dict, *, crop, window, screen):
+        """执行一次截图（窗口 / 整屏），返回结果、像素字节与元信息。
 
         Returns:
-            ``{result, region, screen?, monitor?, ...}``。
+            ``{result, data, region, screen?, monitor?, ...}``——``data`` 是
+            PNG 字节（不落盘文件）。
 
         Raises:
             ScreenshotError / SelectorError / CropError: 截图失败。
         """
         if self._screen_spec_requested(screen):
             monitor, index, total = await self._resolve_monitor(screen)
-            result = await self._capture_screen_with_retry(
-                monitor, target_path, crop)
+            result, data = await self._capture_screen_with_retry(monitor, crop)
             return {
-                "result": result, "region": crop,
+                "result": result, "data": data, "region": crop,
                 "screen": screen, "monitor": monitor.to_dict(),
                 "monitor_index": index, "monitors_total": total,
             }
@@ -1543,34 +1609,9 @@ class BashOptFunc(Func):
                 f"后台任务 {self.task_id} 尚无进程句柄（命令未就绪或已退出），"
                 f"无法截图；需要整屏截图可传 screen=true"
             )
-        result = await self._capture_with_retry(
-            pid, target_path, crop, window=window)
-        return {"result": result, "region": crop}
-
-    @staticmethod
-    def _prepare_screenshot_path(path: str) -> str:
-        """规范化截图输出路径：展开 ~、换算 Windows 盘符、补 .png、建父目录、
-        安全校验。
-
-        Raises:
-            ValueError: 路径为空、指向目录、或未通过安全校验。
-        """
-        expanded = normalize_user_path(path)
-        if not expanded:
-            raise ValueError("路径为空")
-        absolute = os.path.abspath(expanded)
-        if os.path.isdir(absolute):
-            raise ValueError(f"目标路径是一个目录: {absolute}")
-        if not os.path.splitext(absolute)[1]:
-            absolute += ".png"
-        validate_path_security(absolute)
-        parent = os.path.dirname(absolute)
-        try:
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-        except OSError as exc:
-            raise ValueError(f"无法创建父目录 {parent}: {exc}") from exc
-        return absolute
+        result, data = await self._capture_with_retry(
+            pid, crop, window=window)
+        return {"result": result, "data": data, "region": crop}
 
     # ── op=窗口输入（move/click/drag/scroll/key/type） ────
 
@@ -1579,12 +1620,13 @@ class BashOptFunc(Func):
 
         坐标以窗口截图左上角为原点（与 op=screenshot 产物一致），便于
         「先截图看清界面，再按像素点操作」。``window`` 可把输入投向指定窗口
-        （右键菜单、下拉浮层、对话框等独立顶层窗口）。传 ``path`` 时在输入
-        注入完成后立即截取同一目标窗口（文件名由 path 指定），结果并入
-        ``screenshot`` 字段；不传 path 不产生截图。
+        （右键菜单、下拉浮层、对话框等独立顶层窗口）。除 ``release`` 外，
+        输入注入完成后会**自动截取同一目标窗口并随结果返回图片**（与
+        read_image 相同的图片块，不保存文件）；截图失败只写 ``screenshot_error``
+        字段，不回滚 / 不掩盖已完成的输入。
 
         结果返回 JSON（task_id/op 与动作细节如按钮、坐标、屏幕坐标、按键序列、
-        投递方式；带 path 时含 screenshot / screenshot_error）。
+        投递方式；以及 screenshot / screenshot_error），成功截图时另有图片块。
         """
         pid = rec.get("pid") if rec else None
         if pid is None and self.op != "release":
@@ -1608,36 +1650,40 @@ class BashOptFunc(Func):
                         f"窗口消息鼠标坐标；可先让目标窗口取得前台（点击其窗口区域）"
                         f"后用合成输入重试)")
             return f"(输入失败: {message})"
-        # ★ GUI 输入 op 的 path 语义：输入注入成功**之后**再截目标窗口
-        #   （同一 window 选择器），文件名由 path 指定；不传 path 则只注入。
-        #   截图失败只写 screenshot_error 字段，不回滚 / 不掩盖已完成的输入。
-        shot_requested = bool(self.path and str(self.path).strip())
-        hint = ("输入已注入；已尝试按 path 自动截图，结果见 screenshot / "
-                "screenshot_error，可用 read_image 读取该文件核对"
+        # ★ GUI 输入 op 的自动截图：输入注入成功**之后**截目标窗口（同一
+        #   window 选择器），图片随结果返回（不保存文件）。release 只释放
+        #   全局按键 / 按钮，不产生截图。
+        shot_requested = self.op != "release"
+        hint = ("输入已注入；已自动截图并把图片随本结果返回，可直接查看"
                 if shot_requested else
-                "输入已注入；需要核对界面变化可传 path 自动截图，或改用 "
-                "op=screenshot 截图后用 read_image 查看")
+                "输入已注入；release 不产生截图，需要查看界面请用 op=screenshot")
         payload = {
             "task_id": self.task_id,
             "op": self.op,
             "hint": (hint + "（坐标原点为窗口截图左上角，与 op=screenshot "
-                     "产物一致；window 选择器可用 'main' / '#N' / 'popup' / "
+                     "一致；window 选择器可用 'main' / '#N' / 'popup' / "
                      "'title:子串' / 'handle:0x…'）"),
         }
         if self.window:
             payload["window"] = str(self.window)
         payload.update(result.to_dict())
+        shot_ref = None
         if shot_requested:
-            payload.update(await self._capture_after_input(rec))
-        return json.dumps(payload, ensure_ascii=False)
+            shot_fields, shot_ref = await self._capture_after_input(rec)
+            payload.update(shot_fields)
+        text = json.dumps(payload, ensure_ascii=False)
+        if shot_ref is not None:
+            self.result_blocks = self._image_blocks(text, shot_ref)
+        return text
 
-    async def _capture_after_input(self, rec: dict) -> dict:
-        """GUI 输入完成后按 ``path`` 截图，返回并入输入结果 JSON 的字段。
+    async def _capture_after_input(self, rec: dict) -> tuple[dict, dict | None]:
+        """GUI 输入完成后自动截图，返回 ``(并入输入结果 JSON 的字段, 附件引用)``。
 
-        成功时给出 ``{"screenshot": {...}}``（字段与 op=screenshot 的结果
-        一致：path/width/height/window_* 等，crop 生效时附 crop）；失败时
-        给出 ``{"screenshot_error": "..."}``——输入已经生效，截图失败不得
-        让整个操作看起来没做，模型可据提示改用 op=screenshot 单独重截。
+        成功时字段为 ``{"screenshot": {...}}``（字段与 op=screenshot 的结果
+        一致：width/height/window_* 等，crop 生效时附 crop）并返回附件引用
+        （调用方据此设置 ``result_blocks`` 图片块）；失败时字段为
+        ``{"screenshot_error": "..."}``、引用为 None——输入已经生效，截图
+        失败不得让整个操作看起来没做，模型可据提示改用 op=screenshot 重截。
 
         固定截**目标窗口**（与输入时的 ``window`` 选择器一致）；整屏 /
         多显示器形态仍只由 op=screenshot 的 ``screen`` 参数触发，输入 op
@@ -1647,34 +1693,42 @@ class BashOptFunc(Func):
             return {"screenshot_error": (
                 "该操作没有可截图的窗口（release 可在无 task_id 时执行），"
                 "未自动截图；需要截图请用 op=screenshot 指定 task_id 或 "
-                "screen=true")}
+                "screen=true")}, None
+        capability_error = self._image_capability_error(
+            getattr(self, "agent", None))
+        if capability_error:
+            return {"screenshot_error": capability_error}, None
         shot_api = _screenshot_api()
         try:
             crop = self._resolve_crop()
         except shot_api.CropError as exc:
-            return {"screenshot_error": f"截图裁剪参数非法: {exc}"}
-        try:
-            target_path = self._prepare_screenshot_path(str(self.path))
-        except ValueError as exc:
-            return {"screenshot_error": f"截图路径非法: {exc}"}
+            return {"screenshot_error": f"截图裁剪参数非法: {exc}"}, None
         try:
             info = await self._screenshot_target(
-                rec, target_path=target_path, crop=crop,
-                window=self.window, screen=None)
+                rec, crop=crop, window=self.window, screen=None)
         except (shot_api.MonitorError, shot_api.SelectorError,
                 shot_api.ScreenshotError, shot_api.CropError, ValueError) as exc:
             scope = f"（window 选择器 {self.window!r}）" if self.window else ""
-            return {"screenshot_error": f"截图失败{scope}: {exc}"}
+            return {"screenshot_error": f"截图失败{scope}: {exc}"}, None
+        try:
+            stored = self._store_capture_image(info["data"])
+        except Exception as exc:  # noqa: BLE001 - 工具层转可读错误
+            logger.debug("输入后截图附件存储失败", exc_info=True)
+            return {"screenshot_error": f"截图已生成但图片附件存储失败: {exc}"}, None
         result = info["result"]
         shot: dict = result.to_dict()
         if info["region"] is not None:
             shot["crop"] = info["region"].to_dict()
-        shot["hint"] = (
-            "输入已生效并完成截图，可用 read_image 读取该文件查看变化；"
+        downscale_note = self._apply_stored_size(shot, stored)
+        hint = (
+            "输入已生效并已自动截图（图片随本结果返回，可直接查看）；"
             f"截图像素左上角对应屏幕坐标 ({result.window_x},{result.window_y})，"
             "输入 op 的坐标即以本产物左上角为原点"
         )
-        return {"screenshot": shot}
+        if downscale_note:
+            hint += f"；{downscale_note}"
+        shot["hint"] = hint
+        return {"screenshot": shot}, stored["ref"]
 
     def _build_input_action(self):
         """把工具参数打包为输入动作（type 的 newline 语义在此落地）。"""

@@ -66,11 +66,11 @@ def test_bash_opt_structured_fallback_has_no_json_braces() -> None:
     content = json.dumps({
         "task_id": "bg-1",
         "op": "screenshot",
-        "path": "/tmp/a.png",
         "width": 10,
+        "window_title": "demo",
     })
     text = format_tool_message_content("bash_opt", content)
-    assert "path: /tmp/a.png" in text
+    assert "window_title: demo" in text
     assert "width: 10" in text
     assert "{" not in text
 

@@ -24,7 +24,9 @@ class CaptureResult:
     """一次成功截图的结果。
 
     Attributes:
-        path: 图片落盘路径（PNG）。
+        path: 图片落盘路径（PNG）；内存返回形态（
+            :func:`~._screenshot.capture_process_window_bytes` /
+            :func:`~._screenshot.capture_screen_bytes`）为空串（不落盘文件）。
         width: 图片宽度（像素）。
         height: 图片高度（像素）。
         window_pid: 被截窗口所属的**系统窗口 PID**（Windows 下为 WINPID）。
@@ -65,8 +67,11 @@ class CaptureResult:
         return f"0x{self.window_handle:X}" if self.window_handle else "0x0"
 
     def to_dict(self) -> dict:
-        payload = {
-            "path": self.path,
+        payload = {}
+        # 内存返回形态没有落盘文件：不输出容易误导调用方的空 path 字段。
+        if self.path:
+            payload["path"] = self.path
+        payload.update({
             "width": self.width,
             "height": self.height,
             "window_pid": self.window_pid,
@@ -79,7 +84,7 @@ class CaptureResult:
             "window_summary": self.window_summary,
             "window_x": self.window_x,
             "window_y": self.window_y,
-        }
+        })
         if self.window_rect is not None:
             payload["window_rect"] = dict(self.window_rect)
         return payload

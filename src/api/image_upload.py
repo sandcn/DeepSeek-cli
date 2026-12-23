@@ -49,7 +49,7 @@ _CACHE_MAX = 48
 #: 被折叠图片的占位文本（替换 image block，保留位置语义）
 _FOLDED_PLACEHOLDER = (
     "[图片已省略以节省上传体积（历史图片仅保留最近若干张；"
-    "如需该图请重新调用 read_image）]"
+    "文件图片请重新调用 read_image，bash_opt 截图请重新截图）]"
 )
 
 #: LRU 缓存：key → 优化后的 data URI（或原 url 表示无需优化）
