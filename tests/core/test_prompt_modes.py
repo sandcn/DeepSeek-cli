@@ -1135,3 +1135,18 @@ def test_empty_prompt_forbids_bash_python_writing_project_code_files() -> None:
 
     # 示例反例同步覆盖 python 脚本写项目代码文件。
     assert "`python` 脚本写项目代码文件" in content
+
+
+def test_empty_prompt_forbids_cli_blender_use_internal_tool() -> None:
+    """空模式：Blender 操作用内部 `blender` 工具，禁止命令行 blender。"""
+    content = builder._load_prompt("prompts_export_main_empty")
+
+    # 规则本体：一律用内部 `blender` 工具，禁止 `bash` / `bash_opt` 调命令行 blender。
+    assert "**禁止命令行 `blender`（强制）**" in content
+    assert "所有 Blender / bpy 场景操作一律用内部 `blender` 工具" in content
+    assert "禁止**用 `bash` / `bash_opt` 执行 `blender --background --python ...` 等命令行 Blender 命令" in content
+    assert "也禁止通过脚本 / 其他命令间接调用 Blender 可执行文件" in content
+    # 红线第 3 条同步该禁令，避免只在工具条款一处成立。
+    assert "Blender / bpy 场景操作用 `blender` 工具，禁止用 `bash` 执行 `blender` 命令行" in content
+    # 内部工具报错时按报错如实报告，不得退回命令行。
+    assert "不得退回命令行" in content
