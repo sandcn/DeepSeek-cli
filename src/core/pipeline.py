@@ -53,6 +53,42 @@ async def _is_user_interrupt() -> bool:
         _logger.debug("读取中断标志失败，按外部取消处理", exc_info=True)
         return False
 
+
+def _inject_interjections(agent: Any) -> None:
+    """把用户生成中提交的「插话」消息注入当前轮上下文（当前步骤结束后）。
+
+    插话由 app_loop 经 ``agent.set_interjection_provider`` 注入的提供者提供
+    （render 线程 Ctrl+Enter 提交，见 ``InputDispatcher._handle_ctrl_enter``）；
+    此处每步（模型调用前）取出并逐条 ``agent.add_user_message`` 追加为 user
+    消息——本次模型调用即可看到。
+
+    时机（用户确认语义，2026-12）：插话**等当前思考 / 回答 / 工具调用结束后**
+    才执行——本函数在 step 边界（上一 step 的模型调用与工具执行均已结束、
+    下一 step 的模型调用尚未发起）调用，故不打断任何正在进行的步骤；
+    本轮若在此之后直接结束（无下一步），剩余插话由 ``_on_round_end`` 兜底
+    转排队消息作为新一轮发送。
+
+    无 provider（SubAgent / 单测）/ 非 str / 异常时静默跳过，不阻断主流程。
+    """
+    drain = getattr(agent, "drain_interjections", None)
+    if not callable(drain):
+        return
+    try:
+        items = drain() or []
+    except Exception:
+        _logger.debug("读取插话消息失败", exc_info=True)
+        return
+    if isinstance(items, str):
+        items = [items]
+    for text in items:
+        if not isinstance(text, str) or not text:
+            continue
+        try:
+            agent.add_user_message(text)
+        except Exception:
+            _logger.debug("插入插话用户消息失败", exc_info=True)
+
+
 # ═══════════════════════════════════════════════════════════════
 # PipelineContext
 # ═══════════════════════════════════════════════════════════════
@@ -243,6 +279,12 @@ class Pipeline:
         while not ctx.round_complete and not ctx.interrupted:
             step_index += 1
             await _event_facets.step_start(agent, step_index, messages=agent.messages)
+            # ── 插话注入（Ctrl+Enter 提交；等思考/回答/工具调用结束后才执行） ──
+            # 时机：每步开始（上一 step 的模型调用「思考+回答」与工具调用
+            # 均已结束、本次模型调用尚未发起）把用户插话追加为 user 消息——
+            # 本次模型调用即可看到；不打断任何正在进行的步骤（用户确认语义）。
+            # 放在自动压缩之前：压缩检查纳入新消息。
+            _inject_interjections(agent)
             # ── 每一步请求前的自动上下文压缩 ────────────────
             # dsh compaction-basic 在每次请求派生前检查压力（而非仅每轮一次），
             # 长工具循环中上下文随步骤增长，逐步检查可更早释放空间。

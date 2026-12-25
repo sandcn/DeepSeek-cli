@@ -56,6 +56,12 @@ _BUILTIN_SPECS: Tuple[KeyBinding, ...] = (
     KeyBinding("ctrl_p", "\x10", "history_prev", "Ctrl+P 历史上一条"),
     KeyBinding("ctrl_b", "\x02", "cycle_mode", "Ctrl+B 主 Agent 运行模式循环"),
     KeyBinding("ctrl_slash", "\x1f", "help_toggle", "Ctrl+/ 帮助速查视图开关"),
+    # ★ 2026-12（用户需求：Ctrl+Enter 生成中插话）：0x1e 是 mintty 2.9.6 等
+    #   不支持 kitty 键盘协议的终端对 Ctrl+Enter 的编码（与 Ctrl+^ 同码）。
+    #   开启 xterm modifyOtherKeys 的终端上 Ctrl+Enter 走 CSI u（\x1b[13;5u，
+    #   由 InputDispatcher._dispatch_key_event 直接处理），Ctrl+^ 也归一到
+    #   0x1e 走本绑定，语义一致（生成中插话；空闲/空缓冲回落普通 Enter）。
+    KeyBinding("ctrl_enter", "\x1e", "interject", "Ctrl+Enter 生成中插话"),
     KeyBinding("ctrl_z", "\x1a", "undo", "Ctrl+Z 撤销输入编辑"),
     KeyBinding("ctrl_y", "\x19", "redo", "Ctrl+Y 重做输入编辑"),
 )

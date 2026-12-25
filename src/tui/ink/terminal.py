@@ -53,6 +53,23 @@ _BRACKETED_PASTE_OFF = "\x1b[?2004l"
 _MOUSE_ON = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
 _MOUSE_OFF = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
 
+#: kitty 键盘协议（disambiguateEscapeCodes，flags=1，``CSI > 1 u`` / 弹出
+#: ``CSI < u``）——启用后带修饰键的按键以 CSI u 上报（Ctrl+Enter →
+#: ``\x1b[13;5u``），是区分 Ctrl+Enter 与普通 Enter（生成中「插话」）的
+#: 终端标准途径；仅当终端应答支持该标志时才启用（见 InkSession 探测）。
+_KITTY_KEYBOARD_ON = "\x1b[>1u"
+_KITTY_KEYBOARD_OFF = "\x1b[<u"
+
+#: xterm modifyOtherKeys（``CSI > 4 ; 2 m`` / 关闭 ``CSI > 4 ; 0 m``）——
+#: kitty 键盘协议的**通用回退**（mintty 2.9.6 等终端不支持 ``CSI ? u`` 查询
+#: 与 kitty 协议，但支持 xterm modifyOtherKeys）：开启后带修饰键的按键以
+#: CSI u 上报（mintty 实测 Ctrl+Enter → ``\x1b[13;5u``、Ctrl+字母 →
+#: ``\x1b[<ascii>;5u``、Ctrl+/ → ``\x1b[47;5u``；普通字母/Enter/Tab/Esc/
+#: 方向键/Home/Delete/Backspace/Shift+Tab/F1 编码不变），输入层据此区分
+#: Ctrl+Enter 与普通 Enter（生成中「插话」）。不支持该序列的终端忽略之。
+_MODIFY_OTHER_KEYS_ON = "\x1b[>4;2m"
+_MODIFY_OTHER_KEYS_OFF = "\x1b[>4;0m"
+
 #: 光标形状（DECSCUSR）——值遵循 xterm 约定。
 CURSOR_SHAPES = {
     "default": 0,
@@ -69,6 +86,8 @@ MODES: dict[str, tuple[str, str]] = {
     "alternateScreen": (_ALT_SCREEN_ON, _ALT_SCREEN_OFF),
     "bracketedPaste": (_BRACKETED_PASTE_ON, _BRACKETED_PASTE_OFF),
     "mouse": (_MOUSE_ON, _MOUSE_OFF),
+    "kittyKeyboard": (_KITTY_KEYBOARD_ON, _KITTY_KEYBOARD_OFF),
+    "modifyOtherKeys": (_MODIFY_OTHER_KEYS_ON, _MODIFY_OTHER_KEYS_OFF),
 }
 
 

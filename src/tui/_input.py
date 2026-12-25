@@ -553,6 +553,18 @@ class Input:
         """是否有排队输入等待处理。"""
         return self._buffer_editor.has_queued_input()
 
+    def take_interjections(self) -> list[str]:
+        """取出并清空插话消息（Ctrl+Enter 生成中提交，委托 InputBufferEditor）。
+
+        供 agent 的插话提供者（app_loop 注入）在 Pipeline 每个模型调用步骤前
+        调用：取到的文本追加为当前轮 user 消息。
+        """
+        return self._buffer_editor.take_interjections()
+
+    def has_interjection(self) -> bool:
+        """是否有待注入的插话消息（委托 InputBufferEditor）。"""
+        return self._buffer_editor.has_interjection()
+
     def get_current_text(self) -> str:
         """获取当前正在输入的文本（不消费）。"""
         return self._buffer_editor.get_current_text()
@@ -723,6 +735,14 @@ class Input:
         持编辑器锁调用，必须快速、非阻塞。
         """
         self._buffer_editor.set_direct_submit_callback(cb)
+
+    def set_interjection_callback(self, cb) -> None:
+        """设置插话提交回调（Ctrl+Enter 生成中提交后通知 UI，委托 Dispatcher）。
+
+        cb 签名: ``(text: str) -> None``；None 可清除注入。回调在 render
+        线程调用，只做轻量通知（如「已插话」提示），不得回写输入缓冲。
+        """
+        self._dispatcher.set_interjection_callback(cb)
 
     def set_special_key_callback(self, cb) -> None:
         """设置特殊按键回调（Ctrl+G/O/N/R/T/B 等组合键）。

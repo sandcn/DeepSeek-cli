@@ -616,22 +616,64 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
     # ── 终端能力（React Ink v7 对齐：alternateScreen/interactive + 扩展） ──
 
     def set_terminal_modes(self, *, alternate_screen: bool = False, mouse: bool = False,
-                           bracketed_paste: bool | None = None) -> None:
+                           bracketed_paste: bool | None = None,
+                           kitty_keyboard: bool = False) -> None:
         """配置并启用终端模式（render() 选项）。
 
         Args:
             alternate_screen: 启用备用屏缓冲（退出时还原）。
             mouse: 启用鼠标上报（SGR 扩展坐标）。
             bracketed_paste: 括号粘贴（None=按 interactive 自动决定）。
+            kitty_keyboard: 启用带修饰键按键的 CSI u 上报（Ctrl+Enter →
+                ``\\x1b[13;5u``，输入层据此区分 Ctrl+Enter 与普通 Enter 的
+                「插话」）。实现二选一：终端应答支持 kitty 键盘协议
+                （``CSI ? u`` 查询）→ 启用 kitty 协议（``CSI > 1 u``）；
+                应答不支持/无应答（如 mintty 2.9.6）→ 回退 xterm
+                modifyOtherKeys=2（``CSI > 4 ; 2 m``，mintty 实测同样以
+                CSI u 上报 Ctrl+Enter）。非 TTY 时 ``TerminalModeManager``
+                不写任何序列（行为与未启用一致）。
         """
         if bracketed_paste is None:
             bracketed_paste = self._interactive
+        kitty_enabled = bool(kitty_keyboard) and self._probe_kitty_keyboard()
+        # ★ 2026-12（Ctrl+Enter 插话 bug 修复）：kitty 协议探测失败（不支持/
+        #   无应答的终端，如 mintty）时回退 xterm modifyOtherKeys=2——实测
+        #   mintty 2.9.6 对 ``CSI ? u`` 无应答但支持 ``CSI > 4 ; 2 m``，
+        #   开启后 Ctrl+Enter 上报 ``\x1b[13;5u``（与 kitty 同形）。修复前
+        #   只启用 kitty 协议 → mintty 中 Ctrl+Enter 仍是 0x1e（与 Ctrl+^
+        #   同码）→ 输入层 unknown → no-op（「Ctrl+Enter 没有插话」根因）。
+        modify_other_keys = bool(kitty_keyboard) and not kitty_enabled
         self._requested_modes = {
             "alternateScreen": bool(alternate_screen),
             "mouse": bool(mouse),
             "bracketedPaste": bool(bracketed_paste),
+            "kittyKeyboard": kitty_enabled,
+            "modifyOtherKeys": modify_other_keys,
         }
         self._apply_requested_modes()
+
+    def _probe_kitty_keyboard(self) -> bool:
+        """查询终端是否支持 kitty 键盘协议（disambiguateEscapeCodes）。
+
+        经 ``query_kitty_support`` 写 ``CSI ? u`` 查询并解析应答；仅当应答
+        标志掩码含 ``disambiguateEscapeCodes``（位 1）时返回 True（启用后
+        带修饰键的按键以 CSI u 上报）。非 TTY / 无应答 / 异常返回 False
+        （不启用，行为与启用前一致）。
+        """
+        try:
+            from .kitty import query_kitty_support
+        except Exception:
+            return False
+        try:
+            fd = self._input_fd()
+            stream = getattr(getattr(self, "_ink_renderer", None), "stream", None)
+            reported = query_kitty_support(fd, stream)
+            if reported is None:
+                return False
+            return bool(int(reported) & 1)
+        except Exception:
+            _logger.debug("kitty 键盘协议探测失败（不启用）", exc_info=True)
+            return False
 
     def _apply_requested_modes(self) -> None:
         """按已记录请求启用终端模式（set_terminal_modes / resume 共用）。

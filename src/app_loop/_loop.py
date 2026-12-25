@@ -92,6 +92,12 @@ def _make_pending_input_probe(queue, input_instance=None):
         按 Enter 提交、尚未被 ``round_end`` 取走的文本，经
         ``has_queued_input()`` 检测）。
 
+    ★ 插话不参与抢占（2026-12 用户确认语义）：Ctrl+Enter 提交的插话消息
+    等**当前思考 / 回答 / 工具调用结束后**才执行——Pipeline 在下一模型调用
+    前注入（``pipeline._inject_interjections``），本轮结束仍未注入的由
+    ``_on_round_end`` 兜底转排队消息。插话**不**触发本探测（探测到即提前
+    结束后台任务等待属于「中途打断工具调用」，与「结束后再执行插话」冲突）。
+
     探测回调由 ``_wait_background_tasks`` 在事件循环线程中每 0.2s 调用，
     返回 True 即提前结束后台任务等待，让当前轮结束、由消息队列消费者取走
     并处理该条用户消息（后台任务继续运行，不杀不标记 managed_by_tool）。
@@ -124,9 +130,60 @@ def _make_pending_input_probe(queue, input_instance=None):
                     return True
             except Exception:
                 _logger.debug("输入框排队输入探测失败", exc_info=True)
+        # ★ 插话（Ctrl+Enter）不在此探测（2026-12 用户确认：等思考/回答/工具
+        #   调用结束后再执行插话）——若探测到插话即返回 True，`_wait_background_tasks`
+        #   会在后台任务（工具调用）尚未结束时提前结束等待，等于中途打断。
         return False
 
     return _probe
+
+
+def _make_interjection_provider(input_instance, chat_ui=None):
+    """构造「插话消息」提供者回调（agent 每个模型调用步骤前调用）。
+
+    从输入框取出生成中按 Ctrl+Enter 提交的插话文本（``take_interjections``，
+    取出即清空）；取到的每条先按用户消息上屏（``ChatUIConsumer.on_user_message``）。
+    消息只显示一次：被 Pipeline 注入本轮时由本回调上屏；本轮结束仍未注入的
+    由 ``_on_round_end`` 兜底转排队消息，走既有普通消息路径上屏。
+
+    回调在**事件循环线程**（Pipeline 每步）调用，须快速返回；Input 缺失 /
+    异常时返回空列表（不阻断主流程）。
+
+    Args:
+        input_instance: Input 实例（可为 None——无输入框的上层）。
+        chat_ui: ChatUIConsumer 实例（上屏用；可为 None）。
+
+    Returns:
+        无参提供函数，返回 ``list[str]``（插话文本，FIFO）。
+    """
+    def _take() -> list[str]:
+        if input_instance is None:
+            return []
+        take = getattr(input_instance, "take_interjections", None)
+        if not callable(take):
+            return []
+        try:
+            raw_items = take() or []
+        except Exception:
+            _logger.debug("插话消息提取失败", exc_info=True)
+            return []
+        try:
+            items = [str(item) for item in raw_items if item]
+        except TypeError:
+            return []
+        if not items:
+            return []
+        if chat_ui is not None:
+            on_user_message = getattr(chat_ui, "on_user_message", None)
+            if callable(on_user_message):
+                for text in items:
+                    try:
+                        on_user_message(text)
+                    except Exception:
+                        _logger.debug("插话用户消息回显失败", exc_info=True)
+        return items
+
+    return _take
 
 
 
@@ -1072,6 +1129,21 @@ class InteractiveLoop:
         input_instance.set_direct_submit_callback(
             self._make_direct_submit_callback(session, state)
         )
+        # ★ 插话提交提示（2026-12 用户需求：Ctrl+Enter 生成中插话）：render
+        #   线程提交插话后立即给一行提示（消息本体在 Pipeline 注入本轮时按
+        #   用户消息上屏：_make_interjection_provider；本轮未注入的由
+        #   _on_round_end 兜底转排队消息后走普通消息路径上屏——两者互斥，
+        #   不重复显示）。提示文案明确时机：等**当前思考 / 回答 / 工具调用
+        #   结束后**才生效（用户确认语义，不打断当前步骤）。
+        def _on_interjection(text: str) -> None:
+            if self._chat_ui is None:
+                return
+            try:
+                self._ui.on_notification("+ 已插话（当前步骤结束后生效）")
+            except Exception:
+                _logger.debug("插话提示写入失败", exc_info=True)
+
+        input_instance.set_interjection_callback(_on_interjection)
         if self._chat_ui is not None:
             self._ui.setup_completion(input_instance)
         self._monitor.start()
@@ -1239,6 +1311,20 @@ class InteractiveLoop:
                 set_probe(pending_probe)
         except Exception:
             _logger.debug("注入待处理用户输入探测失败（不影响主流程）", exc_info=True)
+
+        # ★ 插话消息（2026-12 用户需求：Ctrl+Enter 生成中插话）：注入「插话
+        #   消息」提供者——Pipeline 每个模型调用步骤前取出并注入本轮上下文
+        #   （不打断当前生成）。取到时按用户消息上屏；本轮结束仍未注入的由
+        #   _on_round_end 兜底转排队消息。注入失败不影响主流程。
+        try:
+            agent_obj = getattr(session, "agent", None)
+            set_provider = getattr(agent_obj, "set_interjection_provider", None)
+            if callable(set_provider):
+                set_provider(
+                    _make_interjection_provider(self._ui.input, self._chat_ui)
+                )
+        except Exception:
+            _logger.debug("注入插话消息提供者失败（不影响主流程）", exc_info=True)
 
         consume_task = asyncio.create_task(queue.async_consume(lambda msg: self._cli_msg_consumer(msg, session, state, msg_done)))
         consume_task.add_done_callback(self._check_consumer_exception)

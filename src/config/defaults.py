@@ -246,6 +246,13 @@ DEFAULTS = {
     # 终端原生文本选择在多数终端需按住 Shift（xterm 约定）。
     # False = 不协商（终端原生选择优先，失去滚轮/点击交互）。
     "tui_mouse": True,
+    # kitty 键盘协议（2026-12，用户需求：Ctrl+Enter 生成中插话）。
+    # True（默认）= TUI 启动时查询终端是否支持 kitty 键盘协议
+    # （disambiguateEscapeCodes），支持则启用（退出/挂起还原）：带修饰键的
+    # 按键以 CSI u 上报（Ctrl+Enter → ``\x1b[13;5u``），输入层据此区分
+    # Ctrl+Enter 与普通 Enter；不支持/非 TTY 时不写任何序列。
+    # False = 不查询不启用（Ctrl+Enter 在该终端与 Enter 等价）。
+    "tui_kitty_keyboard": True,
     # ── 上下文压缩（compaction，dsh 同款语义） ──
     # 设上下文窗口为 W、请求输出预留为 O、额外压力余量 B：
     #   触发阈值 thresholdTokens = floor(min(W * threshold_ratio, W - O - B))
@@ -565,6 +572,13 @@ CONFIG_KEYS = {
     # 鼠标上报开关（滚轮/点击交互；默认开启）
     "TUI_MOUSE": {
         "rc_path": ("tui_mouse",),
+        "type": bool,
+        "default": True,
+        "cacheable": True,
+    },
+    # kitty 键盘协议开关（Ctrl+Enter 生成中插话的终端识别前提；默认开启）
+    "TUI_KITTY_KEYBOARD": {
+        "rc_path": ("tui_kitty_keyboard",),
         "type": bool,
         "default": True,
         "cacheable": True,

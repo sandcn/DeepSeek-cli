@@ -449,6 +449,7 @@ python chat.py clawbot --re-login   # 强制重新扫码登录
 | 快捷键 | 功能 |
 |--------|------|
 | `Enter` | 发送消息 |
+| `Ctrl+Enter` | AI 生成中「插话」：把输入内容作为用户消息提交，**等当前思考 / 回答 / 工具调用结束后**才执行（不打断当前步骤，也不提前结束后台任务等待）——工具循环中在下一模型调用前注入本轮上下文（模型下一步即可看到）；纯文本回答进行中则在**本轮结束后**按排队消息（优先于此前排队的消息）发送。空闲时等同 `Enter` 提交。终端协议启动时自动探测：支持 kitty 键盘协议则启用它（`CSI > 1 u`，如 kitty / WezTerm / Windows Terminal），否则回退 xterm modifyOtherKeys=2（`CSI > 4 ; 2 m`，如 mintty 2.9.6）；两者都不可用（如纯管道/部分老终端）时无法区分 Ctrl+Enter 与 Enter（按键等同 `Enter`）。RC `tui_kitty_keyboard=false` 可关闭协议协商 |
 | `Esc` | 清空当前输入框内容（空闲时单次按下；AI 生成中为中断当前回复） |
 | `Ctrl+G` | 使用 vim 编辑器编辑当前输入内容（支持 $EDITOR 环境变量） |
 | `Ctrl+O` | 编辑当前会话中的已有消息（触发 `/editmsg` 命令） |

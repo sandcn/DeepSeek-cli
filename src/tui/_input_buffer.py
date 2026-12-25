@@ -94,6 +94,13 @@ class InputBufferEditor:
         #   Enter 被 ``_enter`` 早退丢弃）。``_input_ready`` 事件与队列非空
         #   同步，供 ``wait_until_ready`` 等既有读取方使用。
         self._queued: deque[str] = deque()
+        # ★ 2026-12（用户需求：Ctrl+Enter 生成中「插话」）：插话消息队列——
+        #   生成中按 Ctrl+Enter 提交的文本（不打断当前生成），由 Pipeline
+        #   在当前轮下一个模型调用前经 ``take_interjections`` 取出并注入本轮
+        #   上下文；不走 ``_queued``（排队输入，等本轮结束才处理），不置位
+        #   ``_input_ready``（插话不是 ``wait_for_user_input`` 的消费对象）。
+        #   本轮结束仍未注入的由 ``_on_round_end`` 兜底转为排队输入（优先）。
+        self._interjections: deque[str] = deque()
         self._input_ready = threading.Event()
         self._lock = threading.Lock()
         self._echo_callback = echo_callback
@@ -387,6 +394,23 @@ class InputBufferEditor:
         """是否有排队输入等待处理。"""
         return self._input_ready.is_set()
 
+    def take_interjections(self) -> list[str]:
+        """取出并清空全部插话消息（Ctrl+Enter 生成中提交，FIFO 顺序）。
+
+        供 Pipeline 每个模型调用步骤前调用（``agent.drain_interjections`` →
+        本方法）：取到的文本追加为当前轮 user 消息（模型下一次请求即可看到）。
+        无插话时返回空列表。
+        """
+        with self._lock:
+            items = list(self._interjections)
+            self._interjections.clear()
+        return items
+
+    def has_interjection(self) -> bool:
+        """是否有待注入的插话消息（未注入前仍可被 round_end 兜底转排队）。"""
+        with self._lock:
+            return bool(self._interjections)
+
     def get_current_text(self) -> str:
         """获取当前正在输入的文本（不消费）。"""
         with self._lock:
@@ -413,6 +437,11 @@ class InputBufferEditor:
                 self._cursor_pos = 0
             if clear_queue:
                 self._queued.clear()
+                # 插话消息与排队输入同属「已提交待处理」状态：clear_queue=True
+                # 时一并清空（clear_queue=False 保留——如特殊按键分发路径）。
+                # ESC 中断路径若存在未注入插话由 ``_do_interrupt`` 判定保留
+                # （见 InputDispatcher._do_interrupt）。
+                self._interjections.clear()
                 self._input_ready.clear()
             self._history_idx = -1
             self._saved_input_before_history = ""
@@ -655,13 +684,18 @@ class InputBufferEditor:
             text = self._buffer
         self._echo(text)
 
-    def _enter(self, append_history: Callable[[str], None] | None = None) -> None:
+    def _enter(self, append_history: Callable[[str], None] | None = None,
+               *, interject: bool = False) -> None:
         """Enter：保存提交文本、标记就绪、清空缓冲区。
 
         Args:
             append_history: 历史追加回调。None 时使用自身 ``_append_history``；
                 外观层注入其 ``_append_history`` 以保持测试对外观实例的
                 ``patch.object(inp, "_append_history", ...)`` 拦截路径。
+            interject: True 表示「插话」提交（Ctrl+Enter，生成中）——文本写入
+                插话队列（``_interjections``，由 Pipeline 在下一个模型调用前
+                注入本轮上下文），不写入排队输入、不置位 ``_input_ready``、
+                不走斜杠命令直连。空文本不入插话队列（仅清理编辑态）。
 
         方向D 步骤14：反向历史搜索激活时（Ctrl+R），Enter 应用当前匹配到缓冲
         并退出搜索（不提交——bash 语义：接受匹配项到命令行继续编辑）。
@@ -685,11 +719,12 @@ class InputBufferEditor:
                 #   期间可连续 Enter 多条，全部按 FIFO 排队、逐条处理。
                 text = self._buffer
                 applied_search = False
-                # ★ 命令直连（2026-10-22 用户需求）：斜杠命令经上层判定后
-                #   可直接调度执行，不写入排队输入（不进 MessageQueue）。
-                direct_submit = self._offer_direct_submit_locked(text)
-                if direct_submit:
-                    # 命令已被上层接管：仅清理编辑态（历史/回显在锁外统一处理）
+                if interject:
+                    # ★ 2026-12（用户需求：Ctrl+Enter 生成中插话）：入插话队列
+                    #   （不打断当前生成，由 Pipeline 在下一个模型调用前注入
+                    #   本轮上下文）；非空文本才入队（空提交不产生插话）。
+                    if text:
+                        self._interjections.append(text)
                     self._buffer = ""
                     self._cursor_pos = 0
                     if self._history_idx >= 0:
@@ -699,16 +734,30 @@ class InputBufferEditor:
                     self._redo_stack.clear()
                     self._undo_coalesce_key = None
                 else:
-                    self._queued.append(text)
-                    self._buffer = ""
-                    self._cursor_pos = 0
-                    self._input_ready.set()
-                    if self._history_idx >= 0:
-                        self._history_idx = -1
-                    # 提交后新输入从空开始：清空撤销/重做栈
-                    self._undo_stack.clear()
-                    self._redo_stack.clear()
-                    self._undo_coalesce_key = None
+                    # ★ 命令直连（2026-10-22 用户需求）：斜杠命令经上层判定后
+                    #   可直接调度执行，不写入排队输入（不进 MessageQueue）。
+                    direct_submit = self._offer_direct_submit_locked(text)
+                    if direct_submit:
+                        # 命令已被上层接管：仅清理编辑态（历史/回显在锁外统一处理）
+                        self._buffer = ""
+                        self._cursor_pos = 0
+                        if self._history_idx >= 0:
+                            self._history_idx = -1
+                        # 提交后新输入从空开始：清空撤销/重做栈
+                        self._undo_stack.clear()
+                        self._redo_stack.clear()
+                        self._undo_coalesce_key = None
+                    else:
+                        self._queued.append(text)
+                        self._buffer = ""
+                        self._cursor_pos = 0
+                        self._input_ready.set()
+                        if self._history_idx >= 0:
+                            self._history_idx = -1
+                        # 提交后新输入从空开始：清空撤销/重做栈
+                        self._undo_stack.clear()
+                        self._redo_stack.clear()
+                        self._undo_coalesce_key = None
         # P2（2026-08-07）：历史追加移出锁——``_append_history`` 内部
         # ``_HISTORY_DISK_WRITER.submit`` 获取 ``_submit_lock``；flush 并发
         # 持 ``_submit_lock`` 做同步文件 I/O 时，锁内 submit 阻塞 render 线程

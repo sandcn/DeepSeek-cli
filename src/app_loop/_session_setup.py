@@ -182,7 +182,21 @@ def _make_round_callbacks(
         #   （不再丢弃第 2 条）；buffer_text（未提交）→ 无论是否有排队都作为
         #   prefill 保留（修复前 queued 非空时 buffer_text 被静默丢弃）。
         queued, buffer_text = input_.drain_all()
-        queued_items = [item for item in queued if item]
+        # ★ 插话兜底（2026-12 用户需求：Ctrl+Enter 生成中插话）：本轮结束仍未
+        #   被 Pipeline 注入的插话消息（如纯文本回答直接结束，没有下一个模型
+        #   调用步骤）转排队输入并**排在最前**（插话优先于此前 Enter 排队的
+        #   消息），由主循环按普通消息发送——确保插话不丢失。已被注入的插话
+        #   在 Pipeline 取出时即清空，不会重复发送。
+        interjections: list[str] = []
+        take_interjections = getattr(input_, "take_interjections", None)
+        if callable(take_interjections):
+            try:
+                interjections = [
+                    item for item in (take_interjections() or []) if item
+                ]
+            except Exception:
+                _logger.debug("_on_round_end: 取出剩余插话失败", exc_info=True)
+        queued_items = interjections + [item for item in queued if item]
         if queued_items:
             loop_state["queued_input"] = queued_items
         if buffer_text:

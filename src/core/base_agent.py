@@ -192,6 +192,12 @@ class BaseAgent:
         # 结束、由消息队列消费者取走并处理该条用户消息。
         # SubAgent 不注入（用户消息只属于主 Agent），默认 None 行为不变。
         self._pending_input_probe: Callable[[], bool] | None = None
+        # 上层（app_loop）注入：返回并清空「插话消息」列表（生成中用户按
+        # Ctrl+Enter 提交、尚未注入本轮上下文的文本）。Pipeline 在每个模型
+        # 调用步骤前经 ``drain_interjections`` 取出并追加为 user 消息——
+        # 不打断当前模型请求、轮内注入（工具循环下一步模型即可看到）。
+        # SubAgent 不注入，默认 None（无插话来源）。
+        self._interjection_provider: Callable[[], list[str]] | None = None
         # 最近一次 _wait_background_tasks 是否因「有待处理用户输入」提前退出
         # （_process_background_tasks / _process_subagent_tasks 据此跳过超时
         #  降级分支，不把未完成任务误标记为 managed_by_tool）。
@@ -256,6 +262,45 @@ class BaseAgent:
         except Exception:
             _logger.debug("待处理用户输入探测失败", exc_info=True)
             return False
+
+    # ── 插话消息（Ctrl+Enter 生成中插话，轮内注入） ───────────────
+
+    def set_interjection_provider(self, provider: Callable[[], list[str]] | None) -> None:
+        """注入/清除「插话消息」提供者回调。
+
+        生成中用户按 Ctrl+Enter 提交的插话文本由本提供者在**事件循环线程**
+        中取出（取出即清空），须快速返回、不得阻塞；返回文本列表。
+        Pipeline 在每个模型调用步骤前经 ``drain_interjections`` 调用，取到的
+        文本追加为当前轮 user 消息（不打断当前模型请求）。
+        None 表示无插话来源（SubAgent / 单测默认）。
+
+        Args:
+            provider: 无参可调用对象，返回 ``list[str]``；None 表示清除。
+        """
+        self._interjection_provider = provider
+
+    def drain_interjections(self) -> list[str]:
+        """取出并清空待注入的插话消息（provider 缺失/异常返回空列表）。
+
+        Returns:
+            插话文本列表（FIFO 顺序；过滤非 str 与空串）。
+        """
+        provider = getattr(self, "_interjection_provider", None)
+        if provider is None:
+            return []
+        try:
+            items = provider()
+        except Exception:
+            _logger.debug("插话消息提供者异常", exc_info=True)
+            return []
+        if not items:
+            return []
+        if isinstance(items, str):
+            items = [items]
+        try:
+            return [item for item in items if isinstance(item, str) and item]
+        except TypeError:
+            return []
 
     # ── 沙盒索引同步 ──────────────────────────────────
 

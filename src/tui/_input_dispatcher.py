@@ -94,6 +94,10 @@ class InputDispatcher:
         #   由 _loop.py / clawbot.runner 注入（request_kill_background +
         #   跨线程调度杀任务）；None 缺省时跳过（测试兼容）。
         self._kill_background_callback = None
+        # ★ 插话提交回调（2026-12 用户需求：Ctrl+Enter 生成中插话）：插话提交
+        #   后通知 UI（如「已插话」提示），由 _loop.py _setup_monitor 注入；
+        #   None 缺省时静默（测试/无装配场景兼容）。
+        self._interjection_callback = None
 
         # ★ P2-8（review）：Enter 提交历史追加回调注入——``_handle_special_key``
         #   的 ``_enter`` 经此回调注入（与 ``Input._enter`` 的 append_history
@@ -248,12 +252,18 @@ class InputDispatcher:
         if self._buffer_editor.is_search_active():
             self._buffer_editor.search_exit(apply=False)
             self._sync_reverse_search()
-        if not self._buffer_editor.has_queued_input():
+        if not (
+            self._buffer_editor.has_queued_input()
+            or self._buffer_editor.has_interjection()
+        ):
             # ★ ESC（纯 Esc / 双 Esc / Ctrl+C 一律）保留用户正在编辑的输入：
             #   仅清提交态/搜索态并原样回显缓冲，不清空编辑内容——修复前
             #   无条件 reset_and_echo() 会丢弃用户「AI 生成期间提前敲入的
             #   下一条消息」（用户可见内容却丢失，需重打）。语义上 ESC 是
             #   「停止生成」，不应连带删除用户尚未提交的输入。
+            # ★ 2026-12：未注入的插话消息（Ctrl+Enter 生成中提交）同属已提交
+            #   的用户消息——存在插话时同样不 reset（避免 ESC 中断顺手清掉
+            #   刚提交的插话；插话由 round_end 兜底转排队消息发送）。
             self.reset_and_echo(clear_buffer=False)
         else:
             self._io._flush_stdin_residual()
@@ -335,6 +345,12 @@ class InputDispatcher:
         elif action == "help_toggle":
             # Ctrl+/ → 帮助速查视图开关（2026-10-07）。未注入回调时 no-op。
             self._handle_help_toggle()
+        elif action == "interject":
+            # Ctrl+Enter（2026-12「生成中插话」）：0x1e 编码（mintty 2.9.6 等
+            # 未启用 kitty 协议的终端；modifyOtherKeys 下 Ctrl+^ 亦归一到
+            # 0x1e）→ 归一为 enter modifier=5 事件走与 CSI u ``\x1b[13;5u``
+            # 完全相同的 enter 分发（生成中插话；空闲/空缓冲回落普通 Enter）。
+            self._interject_from_ctrl_key()
         elif action == "clear_screen":
             # Ctrl+L → 清屏（流式保护：生成中忽略）
             if not self._is_active_status():
@@ -970,6 +986,13 @@ class InputDispatcher:
             return  # 已消费，跳过旧回调路径
 
         if kind == "enter":
+            # ★ 2026-12（用户需求：Ctrl+Enter 生成中插话）：CSI u 修饰 Enter
+            #   中 modifier=5 为 Ctrl（1 + ctrl 位 4）；生成中按下且缓冲非空
+            #   → 插话提交（不打断当前生成，Pipeline 在下一个模型调用前把
+            #   消息注入本轮上下文）。空闲 / 空缓冲 / 搜索 / Enter 抑制时返回
+            #   False —— 回落普通 Enter 语义（空闲时 Ctrl+Enter 等同 Enter）。
+            if event.modifier == 5 and self._handle_ctrl_enter(event):
+                return
             if self._buffer_editor.is_search_active():
                 # 方向D 步骤14：搜索模式 Enter 应用匹配并退出搜索（不提交）
                 self._buffer_editor._enter()
@@ -1215,6 +1238,77 @@ class InputDispatcher:
     # Esc 取消输入（方向D 步骤16，配置门控）
     # ═══════════════════════════════════════════════════════
 
+    # ═══════════════════════════════════════════════════════
+    # Ctrl+Enter 插话（2026-12 用户需求：生成中插话）
+    # ═══════════════════════════════════════════════════════
+
+    def _handle_ctrl_enter(self, event: KeyEvent) -> bool:
+        """Ctrl+Enter：生成中「插话」——提交输入内容为插话消息（不打断生成）。
+
+        条件：活跃状态（AI 生成中，``_is_active_status``）、非搜索模式、非
+        Enter 抑制（editmsg 等弹窗确认期间）、缓冲非空。满足时以插话方式
+        提交（``_enter(interject=True)``：入插话队列、不置位排队输入事件、
+        不走斜杠命令直连），并通知 UI；返回 True 表示事件已消费。
+
+        空闲 / 空缓冲 / 搜索模式 / 抑制时返回 False —— 回落为普通 Enter
+        语义（空闲时 Ctrl+Enter 等同 Enter 提交）。
+
+        插话生效时机（用户确认语义，2026-12）：**等当前思考 / 回答 / 工具
+        调用结束后**才执行——消息由 Pipeline 在 step 边界（上一 step 的模型
+        调用与工具调用均已结束、下一 step 模型调用尚未发起）注入本轮上下文
+        （工具循环中模型下一步可见）；若本轮在此之前结束（如纯文本回答直接
+        结束），``_on_round_end`` 把剩余插话兜底转为排队消息（排在最前）由
+        主循环按普通消息发送。本函数只是把文本入队，不会打断当前模型请求，
+        也不抢占后台任务等待（见 ``_loop.py`` 的 ``_make_pending_input_probe``）。
+        """
+        if self.get_suppress_enter():
+            return False
+        if self._buffer_editor.is_search_active():
+            return False
+        if not self._is_active_status():
+            return False
+        text = self._buffer_editor.get_current_text()
+        if not text or not text.strip():
+            return False
+        self._dismiss_completion()
+        self._buffer_editor._enter(interject=True)
+        # CR+LF 终端 / 残留 LF 丢弃语义与普通 Enter 提交一致（见
+        # _mark_enter_residual）。
+        self._mark_enter_residual(event)
+        self._notify_interjection(text)
+        return True
+
+    def _interject_from_ctrl_key(self) -> None:
+        """Ctrl+Enter 的 0x1e 编码 → 归一为 ``enter modifier=5`` 事件并分发。
+
+        与 CSI u ``\\x1b[13;5u``（kitty / modifyOtherKeys 终端）走完全相同的
+        enter 分发逻辑：生成中 + 缓冲非空 → 插话提交；空闲 / 空缓冲 → 普通
+        Enter 提交；搜索模式 → 应用匹配退出搜索；Enter 抑制（弹窗确认期）→
+        抑制（窗口期捕获同普通 Enter）。raw 为 0x1e 不触发残留 LF 标记
+        （``_mark_enter_residual`` 仅对 CR 0x0d 置位）。
+        """
+        self._dispatch_key_event(
+            KeyEvent(kind="enter", modifier=5, keycode=13, raw=b"\x1e")
+        )
+
+    def _notify_interjection(self, text: str) -> None:
+        """通知 UI 已提交一条插话（回调注入；异常吞掉记 debug）。"""
+        cb = self._interjection_callback
+        if cb is None:
+            return
+        try:
+            cb(text)
+        except Exception:
+            _logger.debug("插话提交回调异常", exc_info=True)
+
+    def set_interjection_callback(self, cb) -> None:
+        """设置插话提交回调（Ctrl+Enter 生成中提交后通知 UI，装配注入）。
+
+        cb 签名: ``(text: str) -> None``；None 可清除注入（缺省静默）。
+        在 render 线程调用，只做轻量通知。
+        """
+        self.register_callback("interjection", cb)
+
     def _should_cancel_input(self) -> bool:
         """Esc 取消输入判定：启用 + 缓冲非空 + 空闲（无流式输出）。
 
@@ -1349,6 +1443,7 @@ class InputDispatcher:
         "auto_completion": "_auto_completion_callback",
         "interrupt": "_interrupt_callback",
         "kill_background": "_kill_background_callback",
+        "interjection": "_interjection_callback",
         "enter_append_history": "_enter_append_history",
         "input_hook_router": "_input_hook_router",
         "key_pressed": "_key_pressed_callback",

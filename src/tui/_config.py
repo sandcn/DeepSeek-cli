@@ -145,6 +145,15 @@ class TuiConfig(ConfigBase):
     # 点击交互）。可通过 RC 键 ``tui_mouse`` 关闭。
     mouse: bool = True
 
+    # ── kitty 键盘协议（2026-12，用户需求：Ctrl+Enter 生成中插话） ──────
+    # True（默认）：TUI 启动时查询终端是否支持 kitty 键盘协议
+    # （disambiguateEscapeCodes）——支持则启用（``CSI > 1 u``，退出/挂起还原），
+    # 带修饰键的按键以 CSI u 上报（Ctrl+Enter → ``\x1b[13;5u``），输入层据此
+    # 区分 Ctrl+Enter 与普通 Enter；不支持/非 TTY 时不写任何序列（行为与
+    # 启用前一致，Ctrl+Enter 与该终端下的 Enter 等价）。False：不查询不启用。
+    # 可通过 RC 键 ``tui_kitty_keyboard`` 关闭。
+    kitty_keyboard: bool = True
+
     # ── 底栏固定区（DECSTBM 局部滚动）────────────────────────────────
     # ★ 2026-12-01（用户报障「/load 后向上滚动历史中夹着状态栏/输入行」）：
     #   默认 True——增长/缩短时把滚动区域限制在内容区，状态栏/输入区固定

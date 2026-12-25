@@ -51,6 +51,7 @@ def create_shared():
         drop_path_normalize=_rc_drop_path_normalize(),
         bracketed_paste=_rc_bracketed_paste(),
         mouse=_rc_mouse(),
+        kitty_keyboard=_rc_kitty_keyboard(),
         fixed_bottom_rows=_rc_fixed_bottom_rows(),
         idle_rebuild_interval=_rc_idle_rebuild_interval(),
         ambiguous_width=_rc_ambiguous_width(),
@@ -113,6 +114,20 @@ def _rc_mouse() -> bool:
     except Exception:
         _logger.debug("读取 tui_mouse 失败，使用默认值", exc_info=True)
         return TuiConfig.defaults().mouse
+
+
+def _rc_kitty_keyboard() -> bool:
+    """读取 RC 配置 ``tui_kitty_keyboard``（kitty 键盘协议启用开关）。
+
+    配置读取失败（RC 不可用/键缺失）时回退 ``TuiConfig`` 默认值。
+    """
+    from src.tui._config import TuiConfig
+    try:
+        from src.config import TUI_KITTY_KEYBOARD
+        return bool(TUI_KITTY_KEYBOARD)
+    except Exception:
+        _logger.debug("读取 tui_kitty_keyboard 失败，使用默认值", exc_info=True)
+        return TuiConfig.defaults().kitty_keyboard
 
 
 def _rc_fixed_bottom_rows() -> bool:
@@ -428,6 +443,7 @@ def create_framework(model, tui_config, line_tracker, input_instance):
     session.set_terminal_modes(
         bracketed_paste=tui_config.bracketed_paste,
         mouse=tui_config.mouse,
+        kitty_keyboard=tui_config.kitty_keyboard,
     )
     # ★ 空闲帧复用（2026-10-07 性能优化）：注入「静态状态」预测——宿主静态
     #   时本拍复用上一帧（帧号照常推进，恒定 60Hz 节拍不变），省空转 CPU。
@@ -742,6 +758,7 @@ __all__ = [
     "_rc_drop_path_normalize",
     "_rc_bracketed_paste",
     "_rc_mouse",
+    "_rc_kitty_keyboard",
     "_make_reverse_search_cb",
     "_make_active_status_cb",
     "_make_trace_toggle_cb",

@@ -118,6 +118,23 @@ _KITTY_MODIFIER_BITS = {
 #: （``kitty_protocol`` 表），可按 Patch/Overlay 覆盖或禁用。
 _KITTY_EVENT_TYPES = {1: "press", 2: "repeat", 3: "release"}
 
+#: 「Ctrl+可打印键」keycode → ASCII 控制字符码（xterm 约定）——用于 CSI u /
+#: modifyOtherKeys 上报的 Ctrl+符号（字母区间在 ``_ctrl_keycode_to_control``
+#: 内按区间计算）。例：modifyOtherKeys=2 下 Ctrl+/ → ``\x1b[47;5u`` → 0x1f。
+_CTRL_KEYCODE_CONTROLS = {
+    47: 0x1F,   # '/'
+    63: 0x7F,   # '?'
+    91: 0x1B,   # '['
+    92: 0x1C,   # '\\'
+    93: 0x1D,   # ']'
+    94: 0x1E,   # '^'
+    95: 0x1F,   # '_'
+    123: 0x1B,  # '{'
+    124: 0x1C,  # '|'
+    125: 0x1D,  # '}'
+    126: 0x1E,  # '~'
+}
+
 #: 括号粘贴（bracketed paste）起止标记：``ESC[200~`` … ``ESC[201~``。
 _PASTE_START_MARK = b"\x1b[200~"
 _PASTE_END_MARK = b"\x1b[201~"
@@ -535,10 +552,64 @@ class InputParser:
         # readline 历史上一条——与 Ctrl+N 被 switch_model 占用的对称补充）。
         # Ctrl+B(0x02) → 主 agent 空模式切换（0x02 非打印控制，不与 Enter 冲突）
         if byte in (0x02, 0x04, 0x07, 0x0c, 0x0e, 0x0f, 0x10, 0x12, 0x14,
-                    0x19, 0x1a):  # Ctrl+B/D/G/L/N/O/P/R/T/Y/Z
+                    0x19, 0x1a,
+                    # ★ 2026-12（Ctrl+Enter 插话 bug 修复）：mintty 2.9.6 等不
+                    #   支持 kitty 键盘协议的终端把 Ctrl+Enter 编码为 0x1e
+                    #   （与 Ctrl+^ 同码）——修复前落入 unknown 被静默丢弃
+                    #   （「Ctrl+Enter 没有插话」的直接原因）。归入 ctrl_key
+                    #   交给键位绑定表 ``ctrl_enter``（生成中插话；空闲回落
+                    #   普通 Enter 提交）。开启 modifyOtherKeys 的终端 Ctrl+^
+                    #   也以 CSI u 上报后同样归一为本事件，语义一致。
+                    0x1e):
+            # Ctrl+B/D/G/L/N/O/P/R/T/Y/Z + Ctrl+^/Ctrl+Enter(0x1e)
             return KeyEvent(kind="ctrl_key", char=chr(byte), raw=raw)
         # 其他控制字符 → unknown
         return KeyEvent(kind="unknown", raw=raw)
+
+    # ═══════════════════════════════════════════════════════
+    # CSI u / modifyOtherKeys 的 Ctrl 组合映射（2026-12 Ctrl+Enter 插话）
+    # ═══════════════════════════════════════════════════════
+
+    @staticmethod
+    def _ctrl_keycode_to_control(keycode: int) -> int | None:
+        """「Ctrl+键」的 keycode → ASCII 控制字符码（xterm 约定；未收录 None）。
+
+        字母 ``a-z``（97-122）/``A-Z``（65-90）按区间计算（``Ctrl+X`` = 1-26）；
+        符号查 ``_CTRL_KEYCODE_CONTROLS``（``/`` → 0x1f、``?`` → 0x7f、
+        ``[``/``{`` → 0x1b、``\\``/``|`` → 0x1c、``]``/``}`` → 0x1d、
+        ``^``/``~`` → 0x1e、``_`` → 0x1f）。
+        """
+        if 97 <= keycode <= 122:
+            return keycode - 96
+        if 65 <= keycode <= 90:
+            return keycode - 64
+        return _CTRL_KEYCODE_CONTROLS.get(keycode)
+
+    @staticmethod
+    def _ctrl_event_from_keycode(keycode: int, modifier: int, raw: bytes) -> KeyEvent | None:
+        """CSI u / modifyOtherKeys「Ctrl+键」→ 与 ASCII 控制字节同语义的 KeyEvent。
+
+        经 ``_ctrl_keycode_to_control`` 取控制字符码后交给
+        ``_decode_control_char``（Ctrl+C → interrupt、Ctrl+A → home、
+        Ctrl+W → delete modifier=1、Ctrl+H → ctrl_key '\\x08' 等，与终端直接
+        发送控制字节完全一致）；0x1b（Ctrl+[）返回 ``escape``（与单字节 ESC
+        同语义）；``_decode_control_char`` 未显式映射的控制字符（0x1c / 0x1d /
+        0x1f 等）返回 ``ctrl_key`` 事件（交给 ``_keybindings`` 组合键绑定，
+        如 Ctrl+/ → ctrl_key '\\x1f' → help_toggle）。
+
+        未收录的 keycode 返回 None（调用方保持 ``csi_u``，不引入新语义）。
+        """
+        ctrl = InputParser._ctrl_keycode_to_control(keycode)
+        if ctrl is None:
+            return None
+        if ctrl == 0x1B:
+            return KeyEvent(kind="escape", modifier=modifier, keycode=keycode, raw=raw)
+        decoded = InputParser._decode_control_char(ctrl)
+        if decoded.kind == "unknown":
+            return KeyEvent(kind="ctrl_key", char=chr(ctrl),
+                            modifier=modifier, keycode=keycode, raw=raw)
+        return KeyEvent(kind=decoded.kind, char=decoded.char,
+                        modifier=decoded.modifier, keycode=keycode, raw=raw)
 
     def _read_csi_sequence(self, fd: int) -> KeyEvent:
         """读取 CSI 序列参数 + 终结符并解析为 KeyEvent。
@@ -872,6 +943,17 @@ class InputParser:
                 decoded = InputParser._decode_control_char(keycode)
                 return KeyEvent(kind=decoded.kind, char=decoded.char,
                                 modifier=decoded.modifier, keycode=keycode, raw=raw)
+            # ★ 2026-12（Ctrl+Enter 插话 bug 修复）：xterm modifyOtherKeys=2 的
+            #   回退终端（mintty 2.9.6 等）对 Ctrl+符号/数字键同样以 CSI u
+            #   上报（实测 Ctrl+/ → ``\x1b[47;5u``、Ctrl+? → ``\x1b[63;5u``）
+            #   ——修复前落入末尾 ``csi_u`` no-op → 开启回退后 Ctrl+/（帮助
+            #   速查）等符号类 Ctrl 快捷键失效。映射为对应控制字符事件，与
+            #   ASCII 控制字节同语义（Ctrl+/ → ctrl_key '\x1f' → help_toggle）；
+            #   未收录的 keycode 保持 csi_u（不产生新语义）。
+            if modifier == 5 and 32 <= keycode <= 126 and not (97 <= keycode <= 122):
+                ctrl_event = InputParser._ctrl_event_from_keycode(keycode, modifier, raw)
+                if ctrl_event is not None:
+                    return ctrl_event
             # ★ 修复（2026-10）：CSI u **Shift 组合可打印字符**（``?`` / ``:`` /
             #   ``@`` / ``{`` / 大写字母…）——增强键盘协议（kitty / WezTerm /
             #   iTerm2 / Windows Terminal 等 "report all keys as escape codes"）
@@ -901,12 +983,43 @@ class InputParser:
                         return KeyEvent(kind="char", char=_text,
                                         modifier=modifier,
                                         keycode=_base_code, raw=raw)
+            # ★ 2026-12（Ctrl+Enter 插话的终端前置）：启用 kitty 键盘协议
+            #   （disambiguateEscapeCodes）后，带 Alt 修饰的可打印字符以 CSI u
+            #   上报（``\x1b[98;3u`` = Alt+B）——修复前落入末尾 ``csi_u`` 被
+            #   no-op，Alt+B/F/D 词跳转等 Alt 组合键失效。映射为 ``alt_char``
+            #   （与 ESC+字母 路径同语义）；含 Ctrl/Super/Hyper/Meta 的组合不
+            #   生成字符（保持 ``csi_u``，交由 router/旧路径处理）。
+            if modifier == 3 and 32 <= keycode <= 126:
+                return KeyEvent(kind="alt_char", char=chr(keycode),
+                                modifier=modifier, keycode=keycode, raw=raw)
             return KeyEvent(kind="csi_u", modifier=modifier, keycode=keycode, raw=raw)
 
         raw = b"\x1b[" + InputParser._params_to_bytes(params) + terminator.encode()
 
         # ── 功能键序列: \x1b[N~（F5-F12；\x1b[11~..14~ 为部分终端的 F1-F4） ──
         if terminator == '~':
+            # ★ 2026-12（Ctrl+Enter 插话 bug 修复）：xterm modifyOtherKeys 的
+            #   标准编码 ``CSI 27 ; mod ; key ~``（xterm 等终端；mintty 走
+            #   CSI u 同形编码，见 terminal._MODIFY_OTHER_KEYS_ON）——
+            #   Ctrl+Enter → ``\x1b[27;5;13~``。映射与 CSI u 路径同语义
+            #   （mod：1+位掩码，5=Ctrl / 3=Alt / 2=Shift）。
+            if len(params) >= 3 and params[0] == 27:
+                mod = params[1]
+                code = params[2]
+                if code == 13 and mod in (2, 3, 5):
+                    return KeyEvent(kind="enter", modifier=mod, keycode=13, raw=raw)
+                if code == 9 and mod == 2:
+                    return KeyEvent(kind="tab", modifier=2, keycode=9, raw=raw)
+                if mod == 5:
+                    ctrl_event = InputParser._ctrl_event_from_keycode(code, mod, raw)
+                    if ctrl_event is not None:
+                        return ctrl_event
+                if mod == 3 and 32 <= code <= 126:
+                    return KeyEvent(kind="alt_char", char=chr(code),
+                                    modifier=mod, keycode=code, raw=raw)
+                if mod == 2 and 32 <= code <= 126:
+                    return KeyEvent(kind="char", char=chr(code),
+                                    modifier=mod, keycode=code, raw=raw)
             p = params[0] if params else 0
             _fkey = {
                 11: "f1", 12: "f2", 13: "f3", 14: "f4",
