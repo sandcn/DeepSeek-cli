@@ -329,6 +329,9 @@ DEFAULTS = {
         # 超时 / 网络错误 / JSON 非法时是否重试一次（仍失败由编排结束循环）
         "retry_once": True,
     },
+    # ── blender 工具（无头 bpy 执行）：Blender 可执行文件路径 ──
+    # 空串 = 自动探测（环境变量 BLENDER_BIN > PATH > 常见安装目录）
+    "blender_bin": "",
 }
 
 # ============================================================
@@ -554,6 +557,14 @@ CONFIG_KEYS = {
         "rc_path": ("mcp_servers",),
         "type": list,
         "default": [],
+        "cacheable": True,
+    },
+    # ---- blender 工具（无头 bpy 执行）：Blender 可执行文件路径 ----
+    # 空串 = 自动探测（环境变量 BLENDER_BIN > PATH > 常见安装目录）
+    "BLENDER_BIN": {
+        "rc_path": ("blender_bin",),
+        "type": str,
+        "default": "",
         "cacheable": True,
     },
     # ---- TUI 交互行为 ----

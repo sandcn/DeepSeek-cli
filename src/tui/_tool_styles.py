@@ -73,6 +73,7 @@ def _agent(agent_type: str, abbrev: str, fg: int) -> PresentationSpec:
 _BUILTIN_SPECS: Tuple[PresentationSpec, ...] = (
     # ── 工具 → 类别 / 图标 ──
     _tool("bash", "shell", "\u26a1"),
+    _tool("blender", "shell", "\U0001f9ca"),
     _tool("execute_command", "shell", "\u26a1"),
     _tool("read", "file_read", "\U0001f4d6"),
     _tool("write", "file_write", "\u270e"),

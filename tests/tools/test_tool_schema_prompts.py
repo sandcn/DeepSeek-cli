@@ -20,7 +20,7 @@ from src.tools._bash_opt_schema import OP_GUIDE, build_bash_opt_schema
 from src.tools.registry import discover_builtin_tools
 
 #: 当前内置工具数量（新增/删除内置工具时同步更新）
-_EXPECTED_TOOL_COUNT = 19
+_EXPECTED_TOOL_COUNT = 20
 
 #: 单工具 function.description 字符上限（含 1-2 条调用示例）
 _DESC_LIMIT = 550
@@ -32,14 +32,20 @@ _DESC_LIMIT = 550
 #: ``bash`` 需声明「后台任务一定要用 bash_opt 清理」及其跨工具示例（bash 启动
 #: → bash_opt wait/kill 收尾），比原「转后台后可用 bash_opt 操作」多约 220
 #: 字符；这条规则缺失时后台进程会被弃置或用 `kill <pid>` 清理不净。
-_DESC_LIMITS = {"bash": 820, "bash_opt": 2200}
+#: ``blender`` 需逐 op 给出「用法例 + 反例」（4 个 op）并说明 op 语义、
+#: 引擎/分辨率/超时与「渲染直接回传图片块」契约；这是模型最容易用错 op
+#: （把 bpy 代码丢给 bash、render 后不取图）的工具，提词收益高于同等长度的
+#: 其它描述。
+_DESC_LIMITS = {"bash": 820, "bash_opt": 2200, "blender": 900}
 
 #: 全部工具 function.description 总字符上限（示例化后留余量）。
 #: 2026-10-24（用户需求）：文件 / 目录类工具统一补「不得用 bash 替代」正反例，
 #: 每处约 +40~55 字符，预算相应上调（仍作为防回涨硬上限）。
 #: 2026-10-25（用户需求）：``bash`` 补「后台任务一定要用 bash_opt 清理」契约
 #: 与示例（+226 字符），总预算同步上调。
-_TOTAL_DESC_LIMIT = 7500
+#: 2026-12-25（用户需求）：新增 ``blender`` 工具（op 指南 + 示例，约 +761 字符），
+#: 总预算同步上调（7309 + 761 = 8070，留余量取 8200）。
+_TOTAL_DESC_LIMIT = 8200
 
 #: 参数 description 字符上限（功能短语 + 默认值/边界/示例值）
 _PARAM_DESC_LIMIT = 80

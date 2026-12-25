@@ -245,6 +245,7 @@ TOOL_DISPLAY_NAME_MAP: dict[str, str] = {
     "str_replace_editor": "StrReplaceEditor",
     "file_editor": "FileEditor",
     "bash": "Bash",
+    "blender": "Blender",
     "execute_command": "ExecuteCommand",
     "bash_opt": "BashOpt",
     "subagent": "Subagent",

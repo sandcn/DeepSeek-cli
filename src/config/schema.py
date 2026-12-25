@@ -267,6 +267,11 @@ def _validate_rc(rc):
         else:
             rc["multimodal_models"] = [str(m) for m in rc["multimodal_models"]]
 
+    # blender 工具：Blender 可执行文件路径（非字符串 / 空白 → 空串 = 自动探测）
+    if "blender_bin" in rc:
+        value = rc.get("blender_bin")
+        rc["blender_bin"] = value.strip() if isinstance(value, str) else ""
+
     # MCP 外部工具服务器：非列表回退空列表；有配置时才导入 mcp 包做结构清洗
     # （默认空列表路径零导入开销，避免无 MCP 场景拖慢配置加载）
     if "mcp_servers" in rc:

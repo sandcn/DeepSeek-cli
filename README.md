@@ -548,7 +548,7 @@ python chat.py clawbot --re-login   # 强制重新扫码登录
 
 ## 工具系统（Tool System）
 
-AI 代理在对话中可调用以下工具完成各类操作。共 **19 个内置工具**，涵盖文件操作、代码搜索、网络请求、用户交互等能力。
+AI 代理在对话中可调用以下工具完成各类操作。共 **20 个内置工具**，涵盖文件操作、代码搜索、网络请求、用户交互等能力。
 
 > 除内置工具外，还可通过 **MCP（Model Context Protocol）** 接入外部服务器提供的工具，
 > 注册后与内置工具同构调用（详见下方 [MCP 外部工具接入](#mcp-外部工具接入model-context-protocol)）。
@@ -565,6 +565,7 @@ AI 代理在对话中可调用以下工具完成各类操作。共 **19 个内�
 | `ls` | ls | IO | ✅ | 列出目录内容，支持详细格式和隐藏文件显示 |
 | `bash` | bs | 执行 | ❌ | 执行 shell 命令（安全沙盒保护，禁止替代专用工具） |
 | `bash_opt` | bo | 执行 | ❌ | 按 task_id 操作后台 bash 任务：read（增量读取当前输出并清空缓冲，立即返回；只读观察、不接管任务）/ wait（等待完成取输出；超时返回结构化 JSON，任务继续运行）/ kill（杀死整个进程树并校验，未死自动补杀）/ stdin（发送文本输入；编码缺省 UTF-8；newline 控制换行）/ close_stdin（发送 EOF/EOT）/ keys（发送光标键盘消息：有 GUI 窗口时注入窗口，否则写入终端 PTY/stdin；支持 ctrl+c、esc/pageup、f1-f20）/ screenshot（窗口或整屏截图直接作为图片随结果返回，不保存文件；可选 crop、window、screen=true/primary/序号）/ move（移动到窗口内 x/y）/ hover（移动到目标点停留）/ click（左右中键、双击：button/count）/ drag（拖动：from_x/from_y → to_x/to_y）/ scroll（滚轮 direction/amount）/ key（窗口级按键，如 ctrl+s）/ type（向窗口逐字符输入 Unicode 文本）/ release（释放全部按下的键与鼠标按钮）；GUI 输入 op 操作完成后自动截图并返回图片；坐标以窗口截图左上角为原点，支持 center/50%/center+20 等语义坐标 |
+| `blender` | — | 执行 | ❌ | 无头 Blender（`blender --background --python`）执行 bpy 场景操作：`op=exec` 执行 `code_file` 指向的 bpy 脚本文件（**只接受文件路径**，不接受内联代码；返回 stdout/stderr/returncode；给 `output` 则执行后保存 .blend）；`op=render` 渲染 PNG 并把渲染图作为图片块回传（模型支持多模态时）；`op=info` 返回场景摘要 JSON；`op=save` 保存 `.blend`；每次调用是独立 Blender 进程（改动不跨调用保留）；可指定 `blend` 输入、`engine`（BLENDER_EEVEE/CYCLES/BLENDER_WORKBENCH）、`resolution`（WxH）、`frame`、`camera`、`timeout`（默认 120 秒、上限 600 秒）；Blender 路径优先取配置 `blender_bin` / 环境变量 `BLENDER_BIN`，否则自动探测 PATH 与常见安装目录 |
 | `cp` | cp | IO | ✅ | 复制文件或目录，保留元数据，支持沙盒撤回 |
 | `mv` | mv | IO | ✅ | 移动文件或目录，支持跨文件系统 |
 | `rm` | rm | IO | ❌ | 删除文件或目录（删除前自动备份到沙盒） |
@@ -583,7 +584,7 @@ AI 代理在对话中可调用以下工具完成各类操作。共 **19 个内�
 |------|------|------|
 | **文件 IO** | read, write, edit, ls, cp, mv, rm, mkdir, read_image | 读写文件、目录操作、文件管理、图像读取 |
 | **代码搜索** | grep, glob | 正则搜索源码、通配符查找文件 |
-| **命令执行** | bash, bash_opt | 安全沙盒中执行 shell 命令；按 task_id 操作后台 bash 任务（bash 后台任务注册在 bash 专用表 `_background_tasks`），含读取/等待/终止/终端输入、窗口截图（screenshot，含整屏与多显示器截取；截图直接作为图片返回、不保存文件）与 GUI 鼠标键盘输入注入（move/hover/click/drag/scroll/key/type/release，支持语义坐标，操作后自动截图返回图片） |
+| **命令执行** | bash, bash_opt, blender | 安全沙盒中执行 shell 命令；按 task_id 操作后台 bash 任务（bash 后台任务注册在 bash 专用表 `_background_tasks`），含读取/等待/终止/终端输入、窗口截图（screenshot，含整屏与多显示器截取；截图直接作为图片返回、不保存文件）与 GUI 鼠标键盘输入注入（move/hover/click/drag/scroll/key/type/release，支持语义坐标，操作后自动截图返回图片） |
 | **网络访问** | web_search, web_fetch | 网页搜索（DeepSeek 官方原生搜索）与网页全文获取 |
 | **用户交互** | user_select | 交互式选择弹窗（单选/多选/1 分钟无操作超时回退；`options[].description` 说明并入选项、选中项多行展开其余折叠单行；支持并发提问，多问题 tab 一起显示；Claude 风格 tab 栏 `← [x] 标题 ... √ 提交 →` + `> ` 指针选项 + 选项下方说明/标题元信息/序号数字键快选/Home-End-PgUp-PgDn 导航/两行提示/长列表上下指示/多选 `[√]`+a 全选 c 清空/自定义输入多行编辑（Shift+Enter/Ctrl+O 换行、光标常显、空输入提示、输入中暂停超时、长内容按光标滚动）/输入 Ctrl+U Ctrl+W 与 ←→↑↓ 光标移动/Submit `检查你的答案` 分页与 1-9 跳题、多行答案逐行显示） |
 | **Agent 调度** | subagent, subagent_opt | 并发派发原子 Agent 执行独立任务；按 task_id 操作后台 subagent 任务（subagent 后台任务注册在独立表 `_subagent_tasks`，与 bash 后台任务分表隔离） |
@@ -615,7 +616,7 @@ def can_use(cls, tool_name: str, agent_type: str = "execute", path: str | None =
 
 ## MCP 外部工具接入（Model Context Protocol）
 
-除 19 个内置工具外，本 CLI 还支持接入**外部 MCP 服务器**（[Model Context Protocol](https://modelcontextprotocol.io/) 2025-06-18），
+除 20 个内置工具外，本 CLI 还支持接入**外部 MCP 服务器**（[Model Context Protocol](https://modelcontextprotocol.io/) 2025-06-18），
 把第三方工具（文件系统、数据库、浏览器、自定义服务……）无缝变成模型可调用的工具。
 
 ### 配置
@@ -788,10 +789,10 @@ ChatUIConsumer
 |---|---|---|
 | **plan** | 只读分析 + write/edit/mkdir（仅限 `~/.chat/plan/` 目录） | 任务拆解、依赖分析、生成计划文件到 `~/.chat/plan/` |
 | **map** | 只读（read/grep/glob/ls 等只读工具） | 项目探底、模块地图、调用链追踪、引用关系分析 |
-| **review** | 只读 + web_search（无 bash/bash_opt 等任何 shell 执行工具） | Code Review、P0-P3 分级审查、跨文件一致性验证 |
+| **review** | 只读 + web_search（无 bash/bash_opt/blender 等任何 shell 执行工具） | Code Review、P0-P3 分级审查、跨文件一致性验证 |
 | **execute** | 全工具（不含 user_select/subagent/subagent_opt/web_search） | 读/写/改代码、执行测试、通用任务 |
 
-> **工具排除策略**（与 `src/core/subagent.py` 的 `_TOOL_EXCLUSION_MAP` 一致）：execute 排除 `subagent/subagent_opt/user_select/web_search`；map 排除 `bash/bash_opt/write/edit/rm/mv/cp/mkdir/web_search/subagent/subagent_opt/user_select`；review 排除 `bash/bash_opt/write/edit/rm/mv/cp/mkdir/subagent/subagent_opt/user_select`（纯只读审查：仅 read/grep/glob/ls/web_search，无任何 shell 执行能力）；plan 排除 `bash/bash_opt/rm/mv/cp/subagent/subagent_opt/user_select`，write/edit/mkdir 仅限 `~/.chat/plan/` 目录。`subagent_opt` 与后台 subagent 均仅主 Agent 独有：SubAgent 工具白名单全类型排除 + 工具运行时 `isinstance(agent, SubAgent)` 双保险。SubAgent 在 `_handle_tool_calls()` 中注入 `agent_type` 到 Func 实例，`Func.can_use()` 进行统一检查。`FileToolBase._validate_path_and_size()` 额外实施 plan Agent 路径白名单校验。
+> **工具排除策略**（与 `src/core/subagent.py` 的 `_TOOL_EXCLUSION_MAP` 一致）：execute 排除 `subagent/subagent_opt/user_select/web_search`；map 排除 `bash/bash_opt/blender/write/edit/rm/mv/cp/mkdir/web_search/subagent/subagent_opt/user_select`；review 排除 `bash/bash_opt/blender/write/edit/rm/mv/cp/mkdir/subagent/subagent_opt/user_select`（纯只读审查：仅 read/grep/glob/ls/web_search，无任何 shell 执行能力）；plan 排除 `bash/bash_opt/blender/rm/mv/cp/subagent/subagent_opt/user_select`，write/edit/mkdir 仅限 `~/.chat/plan/` 目录。`subagent_opt` 与后台 subagent 均仅主 Agent 独有：SubAgent 工具白名单全类型排除 + 工具运行时 `isinstance(agent, SubAgent)` 双保险。SubAgent 在 `_handle_tool_calls()` 中注入 `agent_type` 到 Func 实例，`Func.can_use()` 进行统一检查。`FileToolBase._validate_path_and_size()` 额外实施 plan Agent 路径白名单校验。
 
 ### 并发调度策略
 
@@ -1041,13 +1042,13 @@ chat_ui.clear_floating_windows()                            # 关闭全部
 │   │   ├── _rendering/        # 内部渲染辅助
 │   │   └── _utils/            # 内部工具函数
 │   │
-│   ├── tools/              # 工具调用系统（19 个内置工具）
+│   ├── tools/              # 工具调用系统（20 个内置工具）
 │   │   ├── base.py            # Func 基类 + 元数据系统（含 can_use 工具可用性检查 / agent_type）
 │   │   ├── file_base.py       # FileToolBase 文件操作基类（含 plan agent 路径白名单）
 │   │   ├── registry.py        # 工具注册表（自动发现 + 调度 + 元数据索引）
 │   │   ├── read.py / write.py / edit.py / read_image.py
 │   │   ├── grep.py / glob.py / ls.py
-│   │   ├── bash.py / cp.py / mv.py / rm.py / mkdir.py / skill_tool.py
+│   │   ├── bash.py / bash_opt.py / blender.py / cp.py / mv.py / rm.py / mkdir.py / skill_tool.py
 │   │   ├── web_search.py / web_fetch.py / user_select.py / subagent.py / subagent_opt.py
 │   │   ├── file_ops.py        # 文件操作原子工具（原子写入、路径安全校验、沙盒记录）
 │   │   ├── _constants.py      # 共享常量（排除目录、安全路径、编码等）
@@ -1215,7 +1216,7 @@ Pipeline 将 Agent 对话循环编排为可插拔中间件链。中间件按注�
 | Agent | Pipeline 中间件链、上下文自动压缩（dsh 同款）、工具调用 DAG 并行调度（显式引用 / 路径重叠 / user_select 独占 / 类别约束四层依赖 + Kahn 分层）、SubAgent 并发派发（plan / map / review / execute）、会话日志与投影、断点与恢复 |
 | 内核 | 无特权插件内核（Fiber 生命周期 / 服务容器 / 五模式事件分发 / 作用域与拦截）、Profile / Bundle / Patch 三层组装、热重载与依赖诊断、运行时不变量自检 |
 | 能力接缝 | 六边形端口-适配器（配置 / 模型 / 持久化 / 事件 / 中断 / 可观测性 / 工具注册表）、三段式 seam（`ctx.fs` / `shell` / `subprocess` / `terminals` / `jobs` / `sandbox`，Provider 可整体替换） |
-| 工具 | bash / bash_opt（后台任务与 GUI 操作：截图、鼠标键盘输入）、文件读写与检索、Web 搜索与抓取、MCP 外部工具、技能、SubAgent 调度 |
+| 工具 | bash / bash_opt（后台任务与 GUI 操作：截图、鼠标键盘输入）、blender（无头 bpy 场景操作：执行代码 / 渲染回图 / 场景摘要 / 保存）、文件读写与检索、Web 搜索与抓取、MCP 外部工具、技能、SubAgent 调度 |
 | 工程 | 全量测试 + 覆盖率门槛（`pyproject.toml`）、ruff（F/E9 阻塞，`src` 与 `tests` 零缺陷）/ mypy 基线、CI（3.9 与 3.13 双版本）、pre-commit、依赖锁定与打包元数据守卫、架构分层与无环守卫测试、静态检查卫生守卫（`tests/test_lint_hygiene.py`，ruff 缺失时回退 pyflakes） |
 
 ### 尚未实现的方向

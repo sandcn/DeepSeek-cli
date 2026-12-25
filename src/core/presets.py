@@ -61,7 +61,7 @@ _BUILTIN_PRESET_SPECS: Dict[str, Preset] = {
         "minimal",
         "最小模式：只读 + 基础交互工具（含委派工具）",
         tool_excludes=(
-            "bash", "bash_opt", "user_select",
+            "bash", "bash_opt", "blender", "user_select",
             "web_search", "write", "edit", "rm", "mv", "cp", "mkdir",
         ),
     ),

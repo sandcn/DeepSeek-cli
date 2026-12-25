@@ -10,6 +10,8 @@
 
 - ``bash``：``stdout`` 在前、``stderr`` 在后；两者都为空时返回空串
   （工具卡只保留标题行）；后台任务启动 JSON 显示为启动提示。
+- ``blender``：有 ``stdout`` / ``stderr`` 时同 bash（``op=exec`` 等）；其余
+  结构化结果（``info`` / ``render`` / ``save`` / 错误）转为缩进键值文本。
 - ``bash_opt``：有 ``stdout`` / ``stderr`` 时同 bash；有 ``output`` 时显示
   ``output``（``op=read`` / ``op=wait``）；其余结构化结果转为缩进键值文本。
 - ``subagent``：启动 JSON 显示为后台任务启动提示。
@@ -32,6 +34,7 @@ from typing import Any
 _STRUCTURED_JSON_TOOLS = frozenset({
     "bash",
     "bash_opt",
+    "blender",
     "subagent",
     "subagent_opt",
     "user_select",
@@ -226,6 +229,11 @@ def format_tool_message_content(
             return _format_stdio_payload(data)
         if "output" in data:
             return _format_output_payload(data)
+        return "\n".join(_format_structured(data))
+
+    if name == "blender":
+        if _has_stdio(data):
+            return _format_stdio_payload(data)
         return "\n".join(_format_structured(data))
 
     if name == "subagent":

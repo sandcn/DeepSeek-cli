@@ -35,6 +35,8 @@ TOOL_PLUGIN_ENTRIES = [
      "config": {"tool": "src.tools.bash.BashFunc", "name": "bash"}},
     {"id": "tool_bash_opt", "plugin": "src.plugins.tool_plugin",
      "config": {"tool": "src.tools.bash_opt.BashOptFunc", "name": "bash_opt"}},
+    {"id": "tool_blender", "plugin": "src.plugins.tool_plugin",
+     "config": {"tool": "src.tools.blender.BlenderFunc", "name": "blender"}},
     {"id": "tool_cp", "plugin": "src.plugins.tool_plugin",
      "config": {"tool": "src.tools.cp.CpFunc", "name": "cp"}},
     {"id": "tool_glob", "plugin": "src.plugins.tool_plugin",
@@ -74,7 +76,7 @@ TOOL_PLUGIN_ENTRIES = [
 # ── 工具元数据条目（每个内置工具一条独立元数据条目） ────────
 
 _TOOL_METADATA_NAMES = (
-    "bash", "bash_opt", "cp", "glob", "ls", "mkdir", "mv", "read",
+    "bash", "bash_opt", "blender", "cp", "glob", "ls", "mkdir", "mv", "read",
     "read_image", "rm", "grep", "skill", "subagent", "subagent_opt",
     "edit", "user_select", "web_fetch", "web_search", "write",
 )
@@ -556,7 +558,7 @@ SPECIAL_KEY_ENTRIES = [
 # ── 工具表现条目（每个工具 / 类别 / Agent 类型一个独立插件条目） ──
 
 _TOOL_STYLE_IDS = (
-    "tool_bash", "tool_execute_command", "tool_read", "tool_write",
+    "tool_bash", "tool_blender", "tool_execute_command", "tool_read", "tool_write",
     "tool_edit", "tool_str_replace_editor", "tool_file_editor",
     "tool_subagent", "tool_subagent_opt", "tool_user_select",
     "tool_web_search", "tool_web_fetch", "tool_rm", "tool_grep", "tool_glob",

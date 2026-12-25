@@ -6,6 +6,7 @@
 from .base import Func
 from .bash import BashFunc as Bash
 from .bash_opt import BashOptFunc as BashOpt
+from .blender import BlenderFunc as Blender
 from .read import ReadFunc as Read
 from .read_image import ReadImageFunc as ReadImage
 from .rm import RmFunc as Rm
@@ -29,6 +30,6 @@ from .registry import get_tools, register_tool
 # 漏加 __all__ 不影响 registry 自动发现，但影响 ``from src.tools import *``）
 __all__ = [
     'Func',
-    'Bash', 'BashOpt', 'Read', 'ReadImage', 'Rm', 'Write', 'Edit', 'UserSelect', 'Grep', 'Glob', 'Ls', 'Mv', 'Cp', 'Mk', 'WebSearch', 'WebFetch', 'Subagent', 'SubagentOpt', 'Skill',
+    'Bash', 'BashOpt', 'Blender', 'Read', 'ReadImage', 'Rm', 'Write', 'Edit', 'UserSelect', 'Grep', 'Glob', 'Ls', 'Mv', 'Cp', 'Mk', 'WebSearch', 'WebFetch', 'Subagent', 'SubagentOpt', 'Skill',
     'get_tools', 'register_tool'
 ]

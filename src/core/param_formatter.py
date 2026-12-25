@@ -32,6 +32,7 @@ _KEY_PARAMS: dict[str, list[str]] = {
     "grep": ["query", "path"],
     "glob": ["pattern", "path"],
     "bash": ["command"],
+    "blender": ["op", "blend"],
     "execute_command": ["command"],
     "ls": ["path"],
     "mkdir": ["path"],
