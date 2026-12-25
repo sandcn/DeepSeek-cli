@@ -68,7 +68,7 @@ def build_blender_schema() -> dict[str, Any]:
             "description": (
                 "无头运行 Blender（每次调用是独立进程，改动不跨调用保留）执行 bpy 场景操作。"
                 "op：exec=执行 code_file 指向的 bpy 脚本文件（只收文件路径；给 output 则存 .blend）；"
-                "render=渲染 PNG 并回传图片（需 output）；"
+                "render=渲染 PNG 并回传图片（需 output；渲染线程限制为 CPU 核心数-2，Cycles 自动启用可用 GPU、无则 CPU）；"
                 "info=场景摘要 JSON；save=保存 .blend（需 output）。"
                 "blend=输入 .blend（缺省新建）；engine=BLENDER_EEVEE/CYCLES/"
                 "BLENDER_WORKBENCH；resolution=WxH；frame/camera 可选；timeout 默认 120。"

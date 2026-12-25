@@ -21,6 +21,17 @@ bpy 场景操作，op 分派（schema 见 ``_blender_schema.py``）：
   映射）——否则 Blender 把 ``/tmp/x`` 当成 ``C:\\tmp\\x`` 写偏；
 - **引导脚本**：``_blender_runner.py`` 的源码写进临时目录，payload 以 JSON
   文件传入（避免把任意代码拼进命令行 / 引号转义问题）；
+- **渲染线程**：``render`` / ``exec`` 执行前把场景渲染线程限制为
+  ``CPU 核心数 - 2``（``threads_mode="FIXED"``、至少 1；场景原有更小的 FIXED
+  线程数保持）——Blender 默认占满全部核心，渲染期间会把 TUI 渲染线程
+  （60Hz 帧 + 帧内输入处理）的 CPU 抢走导致输入卡顿；``exec`` 结束后线程设置
+  未被用户脚本改动则恢复原值（不把机器绑定的线程数写进保存的 .blend）；
+- **GPU 加速**：``render`` / ``exec`` 前在 Blender 进程内探测并启用可用的
+  Cycles GPU 设备（后端优先级 OptiX > CUDA > HIP > OneAPI > Metal），Cycles 设
+  ``scene.cycles.device="GPU"``，无 GPU 时回退 CPU；EEVEE / WORKBENCH 本身即
+  GPU 渲染（无头模式走 Vulkan / OpenGL），无需设置。偏好改动只在当前进程
+  （``--factory-startup`` 不读用户偏好、也不写回）；``render`` 结果带
+  ``device`` 字段（``GPU:OPTIX`` / ``CPU``，非 Cycles 时缺省）；
 - **超时 / 取消**：``asyncio.wait_for`` 超时后杀子进程；取消向上传播前同样
   先杀子进程；临时目录在 ``finally`` 清理；
 - **输出**：结果文本是 JSON 字符串（``returncode`` / ``stdout`` / ``stderr`` /
@@ -451,7 +462,10 @@ class BlenderFunc(Func):
                 data["output"] = self.output
             return self._result_json(data)
         if op == "render":
-            return self._render_result(output_abs, clean_stdout, clean_stderr)
+            return self._render_result(
+                output_abs, clean_stdout, clean_stderr,
+                str(result.get("device") or ""),
+            )
         # op == "save"
         return self._result_json(
             {
@@ -545,8 +559,15 @@ class BlenderFunc(Func):
         except Exception:
             logger.debug("终止 Blender 子进程失败", exc_info=True)
 
-    def _render_result(self, output_abs: str, stdout_text: str, stderr_text: str) -> str:
-        """render 成功：构造文本结果，并在模型支持图片时附渲染图片块。"""
+    def _render_result(
+        self, output_abs: str, stdout_text: str, stderr_text: str,
+        device: str = "",
+    ) -> str:
+        """render 成功：构造文本结果，并在模型支持图片时附渲染图片块。
+
+        ``device`` 为引导脚本回传的渲染设备标签（``GPU:OPTIX`` / ``CPU``；
+        EEVEE / WORKBENCH 等本身即 GPU 渲染的引擎为空串，不写入结果）。
+        """
         data = {
             "op": "render",
             "returncode": 0,
@@ -554,6 +575,8 @@ class BlenderFunc(Func):
             "stdout": stdout_text,
             "stderr": stderr_text,
         }
+        if device:
+            data["device"] = device
         text = self._result_json(data)
         try:
             with open(output_abs, "rb") as fh:

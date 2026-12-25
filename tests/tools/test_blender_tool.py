@@ -12,6 +12,13 @@
   文件 / 非 UTF-8 时返回可读错误；
 - 端到端执行（用假 ``blender`` 脚本模拟）：exec / render（图片块回传）/
   失败 / 超时 / 未找到可执行文件；
+- 引导脚本渲染线程限制：render / exec 前把 ``scene.render`` 限制为
+  ``CPU 核心数 - 2``（下限 1、原有更小 FIXED 保持）；exec 结束恢复原值、
+  用户脚本显式改过线程设置则保留；info 不触碰线程设置；
+- 引导脚本 GPU 加速：Cycles render 按 OPTIX > CUDA > HIP > ONEAPI > METAL 探测
+  并启用可用 GPU（只启用所选后端设备）、``scene.cycles.device="GPU"``；无 GPU
+  回退 CPU；EEVEE 不探测；exec 启用 GPU 并在结束后恢复 device（用户改过则保留）；
+  render 结果带 ``device`` 字段并进入工具结果 JSON；
 - 参数校验错误分支（未知 op、缺 code_file、缺 output、非法 engine / resolution / frame）。
 """
 
@@ -89,6 +96,10 @@ def test_op_guide_rendered_in_description() -> None:
         assert f"{op}：✓ {guide['usage']}；✗ {guide['counter']}" in description, op
     # 渲染直接回传图片块的契约必须对模型可见
     assert "回传图片" in description
+    # 渲染线程限制（CPU 核心数-2）对模型可见
+    assert "渲染线程限制为 CPU 核心数-2" in description
+    # GPU 自动启用对模型可见
+    assert "Cycles 自动启用可用 GPU" in description
     assert description.count("；✗ ") == len(OP_GUIDE)
 
 
@@ -151,6 +162,312 @@ def test_runner_source_is_self_contained() -> None:
     assert "from src" not in RUNNER_SOURCE
     assert "import src" not in RUNNER_SOURCE
     assert BLENDER_RESULT_MARKER == "<<<BLENDER_TOOL_RESULT>>>"
+
+
+# ═══════════════════════════════════════════════════════════════
+# 引导脚本：渲染线程限制（直接 exec RUNNER_SOURCE，用假 bpy 模块）
+# ═══════════════════════════════════════════════════════════════
+
+
+class _FakeObjects(list):
+    """假 ``bpy.data.objects``：可迭代（info）且带 get（camera 查找）。"""
+
+    def get(self, name, default=None):
+        return default
+
+
+class _FakeCyclesDevice:
+    """假 Cycles 设备（type: OPTIX / CUDA / HIP / ONEAPI / METAL / CPU）。"""
+
+    def __init__(self, name: str, type_: str, use: bool = False):
+        self.name = name
+        self.type = type_
+        self.use = use
+
+
+class _FakeCyclesPrefs:
+    """假 cycles preferences：``refresh_devices`` 后列出所有后端设备 + CPU（同真实 Blender）。"""
+
+    def __init__(self, gpu_backends=()):
+        self._gpu_backends = tuple(gpu_backends)
+        self.compute_device_type = "NONE"
+        self.devices: list = []
+
+    def refresh_devices(self):
+        backend = self.compute_device_type
+        self.devices = [
+            _FakeCyclesDevice(f"GPU ({name})", name, use=(name == backend))
+            for name in self._gpu_backends
+        ]
+        self.devices.append(_FakeCyclesDevice("CPU", "CPU", use=True))
+        return self.devices
+
+
+def _install_fake_bpy(
+    monkeypatch, *, threads_mode: str = "AUTO", threads: int = 16,
+    engine: str = "BLENDER_EEVEE", gpu_backends=(),
+    cycles_device: str = "CPU",
+):
+    """注入最小假 ``bpy`` 模块（不依赖 Blender）；返回 (scene, render_calls)。"""
+    import types as _types
+
+    render_calls: list = []
+    render = _types.SimpleNamespace(
+        threads_mode=threads_mode,
+        threads=threads,
+        engine=engine,
+        resolution_x=1920,
+        resolution_y=1080,
+        image_settings=_types.SimpleNamespace(file_format=""),
+        filepath="",
+    )
+    scene = _types.SimpleNamespace(
+        render=render,
+        camera=None,
+        name="Scene",
+        frame_current=1,
+        frame_start=1,
+        frame_end=250,
+        frame_set=lambda frame: None,
+        cycles=_types.SimpleNamespace(device=cycles_device),
+    )
+
+    def _render(write_still=False, **_kwargs):
+        render_calls.append(bool(write_still))
+        if render.filepath:
+            with open(render.filepath, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\n")
+        return {"FINISHED"}
+
+    bpy = _types.ModuleType("bpy")
+    bpy.context = _types.SimpleNamespace(
+        scene=scene,
+        preferences=_types.SimpleNamespace(
+            addons={"cycles": _types.SimpleNamespace(
+                preferences=_FakeCyclesPrefs(gpu_backends),
+            )},
+        ),
+    )
+    bpy.ops = _types.SimpleNamespace(render=_types.SimpleNamespace(render=_render))
+    bpy.data = _types.SimpleNamespace(
+        objects=_FakeObjects(),
+        collections=[],
+        materials=[],
+        filepath="",
+    )
+    bpy.app = _types.SimpleNamespace(version_string="5.3.0")
+    monkeypatch.setitem(sys.modules, "bpy", bpy)
+    return scene, render_calls
+
+
+def _run_runner(
+    monkeypatch, tmp_path, payload: dict, *,
+    cpu_count: int = 8, threads_mode: str = "AUTO", threads: int = 16,
+    engine: str = "BLENDER_EEVEE", gpu_backends=(), cycles_device: str = "CPU",
+):
+    """在测试进程内直接 exec ``RUNNER_SOURCE``（假 bpy）；返回 (scene, calls)。"""
+    payload_path = tmp_path / "payload.json"
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["blender", "--", str(payload_path)])
+    monkeypatch.setattr(os, "cpu_count", lambda: cpu_count)
+    scene, render_calls = _install_fake_bpy(
+        monkeypatch, threads_mode=threads_mode, threads=threads,
+        engine=engine, gpu_backends=gpu_backends, cycles_device=cycles_device,
+    )
+    exec(compile(RUNNER_SOURCE, "<blender-runner>", "exec"), {"__name__": "__main__"})
+    return scene, render_calls
+
+
+def test_runner_render_limits_threads_to_cpu_minus_two(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    out = tmp_path / "out.png"
+    scene, render_calls = _run_runner(
+        monkeypatch, tmp_path, {"op": "render", "output": str(out)}, cpu_count=8,
+    )
+    assert scene.render.threads_mode == "FIXED"
+    assert scene.render.threads == 6
+    assert render_calls == [True]
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed is not None and parsed["ok"] is True
+
+
+def test_runner_render_threads_floor_at_one(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    for cpus in (1, 2, 3):
+        scene, _ = _run_runner(
+            monkeypatch, tmp_path,
+            {"op": "render", "output": str(tmp_path / "o.png")},
+            cpu_count=cpus,
+        )
+        assert scene.render.threads == max(1, cpus - 2), cpus
+
+
+def test_runner_render_keeps_smaller_fixed_threads(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path,
+        {"op": "render", "output": str(tmp_path / "o.png")},
+        cpu_count=8, threads_mode="FIXED", threads=2,
+    )
+    assert scene.render.threads_mode == "FIXED"
+    assert scene.render.threads == 2
+
+
+def test_runner_exec_limits_threads_and_restores_after(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    script = (
+        "import bpy\n"
+        "r = bpy.context.scene.render\n"
+        "bpy.context.scene.seen = (r.threads_mode, r.threads)\n"
+    )
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path, {"op": "exec", "code": script}, cpu_count=8,
+    )
+    assert scene.seen == ("FIXED", 6)
+    # 脚本未改线程设置 → 恢复原值（AUTO / 16），不把限制写进保存的 .blend
+    assert scene.render.threads_mode == "AUTO"
+    assert scene.render.threads == 16
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed is not None and parsed["ok"] is True
+
+
+def test_runner_exec_keeps_user_changed_threads(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    script = (
+        "import bpy\n"
+        "r = bpy.context.scene.render\n"
+        "r.threads_mode = 'FIXED'\n"
+        "r.threads = 3\n"
+    )
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path, {"op": "exec", "code": script}, cpu_count=8,
+    )
+    assert scene.render.threads_mode == "FIXED"
+    assert scene.render.threads == 3
+
+
+def test_runner_info_does_not_touch_threads(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path, {"op": "info"}, cpu_count=8,
+    )
+    assert scene.render.threads_mode == "AUTO"
+    assert scene.render.threads == 16
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed is not None and parsed["ok"] is True
+
+
+# ═══════════════════════════════════════════════════════════════
+# 引导脚本：GPU 加速（假 bpy 的 cycles preferences / scene.cycles）
+# ═══════════════════════════════════════════════════════════════
+
+
+def _cycles_prefs(monkeypatch):
+    """取假 bpy 的 cycles preferences（``_run_runner`` 执行后断言用）。"""
+    return sys.modules["bpy"].context.preferences.addons["cycles"].preferences
+
+
+def test_runner_render_cycles_prefers_optix_gpu(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path,
+        {"op": "render", "output": str(tmp_path / "o.png"), "engine": "CYCLES"},
+        gpu_backends=("CUDA", "OPTIX"),
+    )
+    prefs = _cycles_prefs(monkeypatch)
+    assert prefs.compute_device_type == "OPTIX"
+    assert scene.cycles.device == "GPU"
+    # 只启用所选后端的设备（其它后端与 CPU 设备都不启用）
+    by_type = {d.type: d for d in prefs.devices}
+    assert by_type["OPTIX"].use is True
+    assert by_type["CUDA"].use is False
+    assert by_type["CPU"].use is False
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed is not None and parsed["ok"] is True
+    assert parsed["result"]["device"] == "GPU:OPTIX"
+
+
+def test_runner_render_cycles_uses_cuda_when_no_optix(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path,
+        {"op": "render", "output": str(tmp_path / "o.png"), "engine": "CYCLES"},
+        gpu_backends=("HIP", "CUDA"),
+    )
+    assert _cycles_prefs(monkeypatch).compute_device_type == "CUDA"
+    assert scene.cycles.device == "GPU"
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed["result"]["device"] == "GPU:CUDA"
+
+
+def test_runner_render_cycles_falls_back_to_cpu_without_gpu(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path,
+        {"op": "render", "output": str(tmp_path / "o.png"), "engine": "CYCLES"},
+        gpu_backends=(),
+        cycles_device="GPU",  # 场景原为 GPU 但本机无 GPU → 必须回退 CPU
+    )
+    assert scene.cycles.device == "CPU"
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed["result"]["device"] == "CPU"
+
+
+def test_runner_render_eevee_skips_gpu_probe(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    """EEVEE 本身即 GPU 渲染：不探测 cycles 设备、不改 scene.cycles.device。"""
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path,
+        {"op": "render", "output": str(tmp_path / "o.png")},
+        gpu_backends=("OPTIX",), cycles_device="CPU",
+    )
+    assert _cycles_prefs(monkeypatch).compute_device_type == "NONE"
+    assert scene.cycles.device == "CPU"
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed is not None and parsed["ok"] is True
+    assert "device" not in parsed["result"]
+
+
+def test_runner_exec_enables_gpu_and_restores_device(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    script = (
+        "import bpy\n"
+        "bpy.context.scene.seen = bpy.context.scene.cycles.device\n"
+    )
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path, {"op": "exec", "code": script},
+        engine="CYCLES", gpu_backends=("OPTIX",), cycles_device="CPU",
+    )
+    assert scene.seen == "GPU"
+    # 脚本未改 device → exec 结束恢复原值（不把 GPU 写进保存的 .blend）
+    assert scene.cycles.device == "CPU"
+    parsed = _extract_runner_result(capsys.readouterr().out)
+    assert parsed is not None and parsed["ok"] is True
+
+
+def test_runner_exec_keeps_user_changed_cycles_device(
+    monkeypatch, tmp_path, capsys,
+) -> None:
+    script = (
+        "import bpy\n"
+        "bpy.context.scene.cycles.device = 'CPU'\n"
+    )
+    scene, _ = _run_runner(
+        monkeypatch, tmp_path, {"op": "exec", "code": script},
+        engine="CYCLES", gpu_backends=("OPTIX",), cycles_device="CPU",
+    )
+    assert scene.cycles.device == "CPU"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -282,7 +599,7 @@ if op == "info":
 if op == "render":
     with open(payload["output"], "wb") as fh:
         fh.write(bytes.fromhex("{png_hex}"))
-    print(MARKER + json.dumps({{"ok": True, "result": {{"output": payload["output"]}}}}))
+    print(MARKER + json.dumps({{"ok": True, "result": {{"output": payload["output"], "device": "GPU:OPTIX"}}}}))
     sys.exit(0)
 if op == "save":
     with open(payload["output"], "wb") as fh:
@@ -385,6 +702,8 @@ async def test_execute_render_returns_image_block(
     data = _parse_result(text)
     assert data["op"] == "render"
     assert data["returncode"] == 0
+    # 引导脚本回传的渲染设备标签进入工具结果
+    assert data["device"] == "GPU:OPTIX"
     assert out.is_file()
     assert func.result_blocks is not None
     assert func.result_blocks[0] == {"type": "text", "text": text}
