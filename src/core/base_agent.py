@@ -708,16 +708,21 @@ class BaseAgent:
         return rec
 
     def _count_running_bash_tasks(self) -> int:
-        """返回当前运行中（未完成）的后台 bash 任务总数。
+        """返回当前仍活跃的后台 bash 任务总数。
 
         TUI 模式行行首显示用（bash · N）：仅统计 bash 任务表
         （_background_tasks，task_id 恒为 "bg-xxx"，主 Agent 与 SubAgent
         各自独立持有）。
+
+        「活跃」判据见 ``_bash_task_alive``：未完成，**或** 已完成但原生
+        Windows 进程仍存活（后台 bash 启动的 GUI 程序：根进程退出后 GUI
+        仍在运行、bash_opt 仍可操作它）——与 bash_opt 的「任务已结束」
+        判定同一口径，这类 GUI 后台任务同样显示在 ``bash · N`` 中。
         """
         table = getattr(self, "_background_tasks", None)
         if not table:
             return 0
-        return sum(1 for r in table.values() if not r.get("done"))
+        return sum(1 for r in table.values() if _bash_task_alive(r))
 
     def _count_running_subagent_tasks(self) -> int:
         """返回当前运行中（未完成）的后台 subagent 任务总数。
@@ -743,12 +748,14 @@ class BaseAgent:
             kind 为 ``"bash"``（_background_tasks，task_id 恒为 ``bg-xxx``）或
             ``"subagent"``（_subagent_tasks，task_id 恒为 ``sa-xxx``，仅主
             Agent 独有）；detail 为可得描述（bash 记录无描述时为空串，
-            subagent 为任务描述）。已结束（``done``）任务不列入。
+            subagent 为任务描述）。已结束（``done``）任务不列入——但「done
+            但原生进程仍存活」的 GUI 后台任务（``_bash_task_alive``）仍
+            列入（它仍是运行中的任务，压缩后要能按 task_id 继续管理）。
         """
         jobs: list = []
         bash_table = getattr(self, "_background_tasks", None) or {}
         for task_id, record in list(bash_table.items()):
-            if not isinstance(record, dict) or record.get("done"):
+            if not isinstance(record, dict) or not _bash_task_alive(record):
                 continue
             jobs.append({
                 "task_id": str(task_id),
@@ -804,6 +811,12 @@ class BaseAgent:
         其结果已由大模型通过 bash_opt wait 主动获取（或由 stdin/keys 交互管理），
         不再重复插入用户消息。
 
+        ★ 「已完成但原生 Windows 进程仍存活」（后台 bash 启动的 GUI 程序：
+        根进程退出后 GUI 仍在跑，bash_opt 仍可操作它）**不收集、不移除**——
+        与 `_bash_task_alive` / bash_opt 的「任务已结束」判定同一口径：进程
+        还活着就不算结束。记录留在表里 → 模式行继续显示 ``bash · N``、
+        bash_opt 可继续操作；进程真正退出后的下一轮再正常收集 / 移除。
+
         仅操作 self._background_tasks（bash 表）；subagent 表由
         _collect_done_subagent_messages 独立处理。
         """
@@ -812,7 +825,7 @@ class BaseAgent:
         messages: list[str] = []
         done_ids: list[str] = []
         for task_id, record in self._background_tasks.items():
-            if record.get("done"):
+            if record.get("done") and not _bash_task_alive(record):
                 if not record.get("managed_by_tool"):
                     if "stdout" in record or "returncode" in record:
                         stdout = record.get("stdout", "")
@@ -1118,7 +1131,14 @@ class BaseAgent:
                     if rec.get("managed_by_tool"):
                         continue
                     task = rec.get("task")
-                    if task is None or (task.done() and rec.get("done")):
+                    # ★ GUI 后台任务（根进程退出但原生进程仍存活）仍算运行中
+                    #   （``_bash_task_alive``）——不得当 stale 残留删除：删了
+                    #   模式行就不再显示 ``bash · N``、bash_opt 也找不到任务。
+                    if task is None or (
+                        task.done()
+                        and rec.get("done")
+                        and not _bash_task_alive(rec)
+                    ):
                         stale_ids.append(tid)
                 for tid in stale_ids:
                     del self._background_tasks[tid]
@@ -1355,6 +1375,36 @@ class BaseAgent:
 
 
 # ── 后台任务杀公共助手（ESC kill 与 SubAgent 清理共用） ──
+
+def _bash_task_alive(record) -> bool:
+    """后台 bash 任务是否仍算「运行中」（任务计数与结果收集共用口径）。
+
+    - 未完成（``done`` 为假）→ 运行中；
+    - 已完成但原生 Windows 进程仍存活 → **仍算运行中**：后台 bash 启动
+      GUI 程序时根进程（shell）很快退出（如 notepad / 启动器 / Store 应用），
+      但 GUI 进程仍在运行、``bash_opt`` 仍可操作它——与
+      ``bash_opt.BashOptFunc._ended_task_note`` 的「任务已结束」判定同一
+      判据（真源 ``src.tools._bash_support.task_windows_alive``）；否则这类
+      任务会被当成「已完成」而不显示在模式行 ``bash · N`` 中。
+
+    Args:
+        record: 后台 bash 任务记录（dict）。
+
+    Returns:
+        True 表示该任务仍应计入运行中任务数。
+    """
+    if not isinstance(record, dict):
+        return False
+    if not record.get("done"):
+        return True
+    try:
+        from ..tools._bash_support import task_windows_alive
+
+        return bool(task_windows_alive(record))
+    except Exception:
+        _logger.debug("后台任务进程存活判定失败", exc_info=True)
+        return False
+
 
 def _close_background_job(rec) -> None:
     """关闭后台任务记录持有的 Windows Job 句柄（幂等，关闭后置空）。

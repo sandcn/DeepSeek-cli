@@ -3815,6 +3815,22 @@ class BashFunc(Func):
             logger.warning("后台任务 %s 完成但 agent 已不可用，结果丢弃", task_id)
             return
 
+        # ★ GUI 程序后台任务：根进程（shell）退出但原生 GUI 进程仍存活——
+        #   这类任务仍算「运行中」（``BaseAgent._bash_task_alive``：模式行
+        #   显示 ``bash · N``、bash_opt 仍可操作它）。GUI 进程退出时没有
+        #   其它事件会触发计数重算 → 起一个低频守望协程轮询到进程退出，
+        #   重发一次后台任务计数事件使 ``bash · N`` 自动归零。
+        try:
+            from ._bash_support import task_windows_alive
+
+            table = getattr(agent, "_background_tasks", None)
+            rec = table.get(task_id) if isinstance(table, dict) else None
+            if rec is not None and task_windows_alive(rec):
+                asyncio.ensure_future(
+                    self._watch_background_process_exit(agent, task_id))
+        except Exception:
+            logger.debug("启动后台任务退出守望失败", exc_info=True)
+
         # ★ 完成提示发布为**普通输出**（OutputEvent），而非工具输出
         #   （ToolOutputChunkEvent）：此时工具上下文已退出（contextvar 中
         #   tool_id 已清除），走工具输出路径会以 label="assistant" 触发
@@ -3827,6 +3843,44 @@ class BashFunc(Func):
                 publisher(f"[后台任务 {task_id} 已完成]", level="info", source="agent")
         except Exception:
             logger.debug("后台任务完成提示发布失败", exc_info=True)
+
+    #: 后台任务「根进程已退出、原生进程仍存活」收尾守望的轮询间隔（秒）。
+    #: 低频（2s）即可：只用于 GUI 进程退出后把模式行的 ``bash · N`` 计数归零。
+    _BACKGROUND_EXIT_WATCH_INTERVAL = 2.0
+
+    async def _watch_background_process_exit(self, agent, task_id: str) -> None:
+        """根进程已退出但原生进程（GUI）仍存活：轮询到进程退出后重发计数事件。
+
+        后台 bash 启动 GUI 程序（notepad / 启动器等）时，根进程（shell）很快
+        退出 → 任务 done；但 GUI 进程仍在运行（``bash_opt`` 仍可操作它），
+        仍计入「运行中」后台任务（``BaseAgent._bash_task_alive``）——模式行
+        显示 ``bash · N``。GUI 退出后没有其它事件触发计数重算，本协程低频
+        轮询到进程退出时发布一次后台任务计数事件，使计数自动归零。
+
+        记录被移除（bash_opt wait / kill、对话轮次收集）时直接退出——移除方
+        已发布计数事件。
+        """
+        from ._bash_support import task_windows_alive
+
+        while True:
+            table = getattr(agent, "_background_tasks", None)
+            rec = table.get(task_id) if isinstance(table, dict) else None
+            if rec is None:
+                return
+            try:
+                alive = task_windows_alive(rec)
+            except Exception:
+                logger.debug("后台任务退出守望探测失败", exc_info=True)
+                break
+            if not alive:
+                break
+            await asyncio.sleep(self._BACKGROUND_EXIT_WATCH_INTERVAL)
+        publish = getattr(agent, "_publish_background_task_event", None)
+        if callable(publish):
+            try:
+                publish()
+            except Exception:
+                logger.debug("后台任务退出守望发布计数事件失败", exc_info=True)
 
     #: 后台任务进程树采样间隔（秒）：30ms 兼顾覆盖率与 CPU 开销
     #: （Toolhelp32 全表快照约 2ms）。间隔太长会错过存活时间很短的中间层

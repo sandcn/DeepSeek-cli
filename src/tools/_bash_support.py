@@ -1496,6 +1496,72 @@ def _win_pids_for_hint(hint, start_time: int | None) -> list[int]:
     return result
 
 
+def task_windows_alive(rec: dict) -> bool:
+    """后台任务登记的原生 Windows 进程是否仍存活。
+
+    App Execution Alias（notepad / mspaint 等 Store 应用）或经 explorer
+    启动的 GUI：任务根进程（Cygwin bash）启动完就退出，任务因此被标记
+    completed，但真实 GUI 进程仍在运行。此时 screenshot / 输入 op 仍应
+    可用（``bash_opt``），模式行的后台任务计数也仍应计入它——本函数是
+    「任务进程是否还活着」的唯一判据（``bash_opt._ended_task_note`` 与
+    ``BaseAgent._bash_task_alive`` 共用）。
+
+    线索：任务记录里的 Windows PID（``winpid`` / ``_task_winpid`` 登记）、
+    Job 成员、以及「命令行可执行名 + 任务启动时间窗」按名兜底（覆盖
+    daemon 化的 GUI 与 Store 应用）。
+
+    无候选进程 / 非 Windows / 查询失败 → ``False``（按「已退出」处理：
+    保守，不把已结束任务误算成运行中）。
+
+    Args:
+        rec: 后台任务记录（dict）。
+
+    Returns:
+        True 表示仍有该任务登记的原生存活进程。
+    """
+    if not isinstance(rec, dict):
+        return False
+    try:
+        from . import _task_winpid, _win_proc
+    except Exception:  # pragma: no cover - 依赖导入链
+        return False
+    pid = rec.get("pid")
+    candidates: set[int] = set()
+    for value in (rec.get("winpid"), _task_winpid.winpid_for(pid) if pid else None):
+        if not value:
+            continue
+        try:
+            candidates.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    job = rec.get("job_handle")
+    if job:
+        try:
+            candidates.update(_task_winpid.job_processes(job))
+        except Exception:  # pragma: no cover - 依赖系统调用
+            logger.debug("查询任务 Job 内进程失败: job=%s", job, exc_info=True)
+    hint = rec.get("win_hint")
+    hints = rec.get("win_hints")
+    start_time = rec.get("win_start_time")
+    if hint or hints:
+        # 与 op=kill 共用同一套「按名 + 启动时间窗」兜底：覆盖 daemon 化的
+        # GUI（mintty）与 Store 应用；时间上界避免把用户中途打开的同名
+        # 程序算进本任务。
+        try:
+            for candidate in _win_pids_for_hint(
+                    _merge_hints(hint, hints), start_time):
+                candidates.add(int(candidate))
+        except Exception:  # pragma: no cover - 依赖系统调用
+            logger.debug("按名兜底查找 Windows 进程失败", exc_info=True)
+    for candidate in candidates:
+        try:
+            if _win_proc.is_process_alive(candidate):
+                return True
+        except Exception:  # pragma: no cover - 依赖系统调用
+            continue
+    return False
+
+
 def kill_process_tree(pid: int, *, attempts: int = KILL_MAX_ATTEMPTS,
                       verify: bool = True,
                       create_time: int | None = None,

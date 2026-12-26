@@ -1228,49 +1228,16 @@ class BashOptFunc(Func):
 
     @staticmethod
     def _task_windows_alive(rec: dict) -> bool:
-        """任务记录登记的原生 Windows 进程是否仍存活。
+        """任务记录登记的原生 Windows 进程是否仍存活（委托公共判据）。
 
-        App Execution Alias（notepad / mspaint 等 Store 应用）或经 explorer
-        启动的 GUI：任务根进程（Cygwin bash）启动完就退出，任务因此被标记
-        completed，但真实 GUI 进程仍在运行。此时 screenshot / 输入 op 仍
-        应可用——先看登记表里的 Windows PID / Job 成员 / exe 名提示。
+        判据真源在 ``_bash_support.task_windows_alive``——「后台任务是否
+        仍算运行中」的计数（``BaseAgent._count_running_bash_tasks``）与本
+        工具的「任务已结束」判定必须同一口径（同一 GUI 进程存活的判断）。
+        保留本静态方法作为调用面 / 测试 patch 点。
         """
-        try:
-            from . import _task_winpid, _win_proc
-        except Exception:  # pragma: no cover - 依赖导入链
-            return False
-        pid = rec.get("pid")
-        candidates: set[int] = set()
-        for value in (rec.get("winpid"), _task_winpid.winpid_for(pid) if pid else None):
-            if value:
-                candidates.add(int(value))
-        job = rec.get("job_handle")
-        if job:
-            try:
-                candidates.update(_task_winpid.job_processes(job))
-            except Exception:  # pragma: no cover - 依赖系统调用
-                logger.debug("查询任务 Job 内进程失败: job=%s", job, exc_info=True)
-        hint = rec.get("win_hint")
-        hints = rec.get("win_hints")
-        start_time = rec.get("win_start_time")
-        if hint or hints:
-            # 与 op=kill 共用同一套「按名 + 启动时间窗」兜底：覆盖 daemon 化的
-            # GUI（mintty）与 Store 应用；时间上界避免把用户中途打开的同名
-            # 程序算进本任务。
-            from ._bash_support import _merge_hints, _win_pids_for_hint
-            try:
-                for candidate in _win_pids_for_hint(
-                        _merge_hints(hint, hints), start_time):
-                    candidates.add(int(candidate))
-            except Exception:  # pragma: no cover - 依赖系统调用
-                logger.debug("按名兜底查找 Windows 进程失败", exc_info=True)
-        for candidate in candidates:
-            try:
-                if _win_proc.is_process_alive(candidate):
-                    return True
-            except Exception:  # pragma: no cover - 依赖系统调用
-                continue
-        return False
+        from ._bash_support import task_windows_alive
+
+        return task_windows_alive(rec)
 
     @classmethod
     def _ended_task_note(cls, rec: dict) -> str | None:
