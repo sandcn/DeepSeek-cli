@@ -62,6 +62,37 @@ def test_bash_opt_prefers_stdio_and_falls_back_to_output() -> None:
     )
 
 
+def test_bash_opt_wait_all_aggregate_renders_structured() -> None:
+    """wait_all 的多任务汇总按缩进键值显示（不出现原始 JSON 花括号）。"""
+    content = json.dumps({
+        "count": 2,
+        "completed": 1,
+        "running": 1,
+        "timed_out": False,
+        "tasks": [
+            {
+                "task_id": "bg-1",
+                "status": "completed",
+                "stdout": "out\n",
+                "stderr": "",
+                "returncode": 0,
+            },
+            {
+                "task_id": "bg-2",
+                "status": "running",
+                "stdout": "",
+                "stderr": "",
+                "returncode": None,
+            },
+        ],
+    })
+    text = format_tool_message_content("bash_opt", content)
+    assert "tasks:" in text
+    assert "task_id: bg-1" in text
+    assert "status: running" in text
+    assert "{" not in text
+
+
 def test_bash_opt_structured_fallback_has_no_json_braces() -> None:
     content = json.dumps({
         "task_id": "bg-1",

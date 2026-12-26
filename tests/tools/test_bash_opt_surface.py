@@ -35,7 +35,7 @@ def _schema_props() -> dict:
 def test_schema_only_exposes_retained_ops() -> None:
     enum = set(_schema_props()["op"]["enum"])
     assert enum == {
-        "read", "wait", "kill", "stdin", "close_stdin", "keys", "screenshot",
+        "read", "wait_all", "kill", "stdin", "close_stdin", "keys", "screenshot",
         "click", "move", "hover", "drag", "scroll", "key", "type", "release",
     }
 

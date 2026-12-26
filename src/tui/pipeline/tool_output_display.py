@@ -13,7 +13,8 @@
 - ``blender``：有 ``stdout`` / ``stderr`` 时同 bash（``op=exec`` 等）；其余
   结构化结果（``info`` / ``render`` / ``save`` / 错误）转为缩进键值文本。
 - ``bash_opt``：有 ``stdout`` / ``stderr`` 时同 bash；有 ``output`` 时显示
-  ``output``（``op=read`` / ``op=wait``）；其余结构化结果转为缩进键值文本。
+  ``output``（``op=read``）；其余结构化结果（``op=wait_all`` 的多任务汇总、
+  截图 / 窗口操作）转为缩进键值文本。
 - ``subagent``：启动 JSON 显示为后台任务启动提示。
 - ``subagent_opt``：有 ``output`` 时显示 ``output``；其余结构化结果转为
   缩进键值文本。
@@ -80,8 +81,8 @@ def _format_structured(value: Any, indent: int = 0) -> list[str]:
     """把 JSON 结构转为缩进键值文本（不使用 JSON 花括号 / 引号）。
 
     仅在已知工具没有 stdout / stderr / output 时兜底使用（如 bash_opt 的
-    截图 / 窗口操作结果、subagent_opt 的 wait_all 汇总），避免工具卡再次
-    出现原始 JSON。
+    截图 / 窗口操作结果与 wait_all 汇总、subagent_opt 的 wait_all 汇总），
+    避免工具卡再次出现原始 JSON。
     """
     prefix = "  " * indent
     lines: list[str] = []

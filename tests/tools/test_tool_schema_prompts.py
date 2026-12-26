@@ -30,7 +30,7 @@ _DESC_LIMIT = 550
 #: op 的用法例统一演示「操作完成后自动返回截图图片」，正文自然更长；这是
 #: 模型最容易用错 op 的工具，提词收益高于同等长度的其它描述。
 #: ``bash`` 需声明「后台任务一定要用 bash_opt 清理」及其跨工具示例（bash 启动
-#: → bash_opt wait/kill 收尾），比原「转后台后可用 bash_opt 操作」多约 220
+#: → bash_opt wait_all/kill 收尾），比原「转后台后可用 bash_opt 操作」多约 220
 #: 字符；这条规则缺失时后台进程会被弃置或用 `kill <pid>` 清理不净。
 #: ``blender`` 需逐 op 给出「用法例 + 反例」（4 个 op）并说明 op 语义、
 #: 引擎/分辨率/超时与「渲染直接回传图片块」契约；这是模型最容易用错 op
@@ -102,7 +102,7 @@ def test_every_tool_description_has_example() -> None:
             allowed |= {"command"}
         if name == "bash":
             # 后台任务清理示例跨工具：bash 启动取得 task_id，再用 bash_opt
-            # 的 op=wait / op=kill 收尾（见「一定要用 bash_opt 清理」契约）。
+            # 的 op=wait_all / op=kill 收尾（见「一定要用 bash_opt 清理」契约）。
             allowed |= {"task_id", "op"}
         keys = set(re.findall(r'"([a-z_]+)"\s*:', description))
         assert keys <= allowed, f"{name} 示例含未知参数: {sorted(keys - allowed)}"
@@ -166,7 +166,7 @@ def test_bash_opt_schema_keeps_ops_and_op_list() -> None:
 
     enum = props["op"]["enum"]
     for op in (
-        "read", "wait", "kill", "stdin", "close_stdin", "keys", "screenshot",
+        "read", "wait_all", "kill", "stdin", "close_stdin", "keys", "screenshot",
         "release", "click", "move", "hover", "drag", "scroll", "key", "type",
     ):
         assert op in enum
@@ -179,7 +179,7 @@ def test_bash_opt_schema_keeps_ops_and_op_list() -> None:
     assert props["op"]["description"].startswith("要执行的操作")
     assert "见功能描述" in props["op"]["description"]
     description = function["description"]
-    for op in ("read", "wait", "kill", "release", "click", "type"):
+    for op in ("read", "wait_all", "kill", "release", "click", "type"):
         assert op in description
 
     json.dumps(schema, ensure_ascii=False)
@@ -255,22 +255,23 @@ def test_tool_selection_guidance_present() -> None:
     for name in ("cp", "mv", "rm", "mkdir", "write"):
         assert "沙盒" in schemas[name]["function"]["description"], name
 
-    # 后台任务：read 为增量读取、wait 超时任务继续
+    # 后台任务：read 为增量读取、wait_all 任一完成即返回所有且任务继续运行
     bash_opt_desc = schemas["bash_opt"]["function"]["description"]
     assert "增量读取" in bash_opt_desc
     assert "任务继续运行" in bash_opt_desc
+    assert "wait_all" in bash_opt_desc
     # 2026-10-25（用户需求）：bash 提词必须要求「后台任务一定要用 bash_opt
-    # 清理」（wait 收尾 / kill 终止），并明确不得用 bash 跑 kill/taskkill。
+    # 清理」（wait_all 收尾 / kill 终止），并明确不得用 bash 跑 kill/taskkill。
     bash_desc = schemas["bash"]["function"]["description"]
     assert "一定要用" in bash_desc and "bash_opt 清理" in bash_desc
-    assert "op=wait" in bash_desc and "op=kill" in bash_desc
+    assert "op=wait_all" in bash_desc and "op=kill" in bash_desc
     assert "kill/taskkill" in bash_desc
     assert "弃之不管" in bash_desc
-    # GUI 流程示例：bash 后台启动程序 → bash_opt 截图 / 键鼠操作 → wait 或 kill
+    # GUI 流程示例：bash 后台启动程序 → bash_opt 截图 / 键鼠操作 → wait_all 或 kill
     assert "GUI 流程例" in bash_opt_desc
     assert '"timeout": -1' in bash_opt_desc
     assert "click/type" in bash_opt_desc
-    assert "wait 或 kill" in bash_opt_desc
+    assert "wait_all 或 kill" in bash_opt_desc
 
     # 子代理：prompt 自包含、kill 级联取消
     assert "自包含" in schemas["subagent"]["function"]["description"]

@@ -46,7 +46,7 @@ _finished_agents_lock = threading.Lock()
 # Agent/SubAgent 无限阻塞——用户侧现象：多个 SubAgent 并发执行时，
 # 只要一个 SubAgent 的 bash 命令长时间不退出，整个并行执行永久卡死。
 # 超时后未完成任务被标记为 bash_opt 管理（模型已拿到 task_id），
-# 由模型经 bash_opt 工具主动 wait/kill 管理，不再自动阻塞对话。
+# 由模型经 bash_opt 工具主动 wait_all/kill 管理，不再自动阻塞对话。
 _BACKGROUND_WAIT_TIMEOUT: float = 120.0
 
 
@@ -56,7 +56,7 @@ def _parse_bash_result_fields(result: str) -> tuple[str, str, "int | None"]:
     bash 工具返回给大模型的结构为 ``{"stdout", "stderr", "returncode"}``；
     后台任务完成时该 JSON 字符串存入任务记录 ``result`` 字段。本函数供
     ``_complete_background_task``（写入时展开为独立字段）与消费侧
-    （bash_opt wait / _collect_done_background_messages）解析复用。
+    （bash_opt wait_all / _collect_done_background_messages）解析复用。
 
     回退语义：result 不是合法三元 JSON（旧格式纯文本、空串、异常路径
     文本）时返回 ``(result, "", None)``——原文进 stdout、无退出码。
@@ -581,7 +581,7 @@ class BaseAgent:
 
         result 为 bash 工具的三元 JSON 字符串（{"stdout", "stderr",
         "returncode"}）；写入时同步解析展开为任务记录的独立字段
-        stdout / stderr / returncode，供 bash_opt wait 与
+        stdout / stderr / returncode，供 bash_opt wait_all 与
         _collect_done_background_messages 直接读取（无需二次解析）。
         解析失败（旧格式纯文本）时 stdout 取原文、returncode 为 None。
 
@@ -627,7 +627,7 @@ class BaseAgent:
 
         ★ 被 bash_opt 工具管理的任务（managed_by_tool=True）不在此列：
         其生命周期由大模型通过 bash_opt 工具主动控制
-        （read/wait/kill/stdin/keys/screenshot 与窗口输入
+        （read/wait_all/kill/stdin/keys/screenshot 与窗口输入
         move/click/drag/scroll/key/type），
         不需要对话轮次自动等待其完成（交互式任务可能长期运行）。
         """
@@ -667,7 +667,7 @@ class BaseAgent:
     def _remove_background_task(self, task_id: str) -> dict | None:
         """移除并返回指定 bash 后台任务记录（bash_opt 工具使用）。
 
-        任务被 bash_opt 工具主动消费（wait 拿到输出 / kill 终止）时，
+        任务被 bash_opt 工具主动消费（wait_all 拿到输出 / kill 终止）时，
         从 bash 任务表移除，避免 _process_background_tasks 再次把结果
         作为用户消息重复插入对话。记录持有的 Windows Job 句柄同时关闭
         （仅关句柄、不杀成员；kill 已在移除前完成 TerminateJobObject）。
@@ -808,7 +808,7 @@ class BaseAgent:
         记录缺失字段（异常路径）时回退解析 result 原文。
 
         ★ 被 bash_opt 工具管理的任务（managed_by_tool=True）只清理、不生成消息：
-        其结果已由大模型通过 bash_opt wait 主动获取（或由 stdin/keys 交互管理），
+        其结果已由大模型通过 bash_opt wait_all 主动获取（或由 stdin/keys 交互管理），
         不再重复插入用户消息。
 
         ★ 「已完成但原生 Windows 进程仍存活」（后台 bash 启动的 GUI 程序：
@@ -1024,7 +1024,7 @@ class BaseAgent:
         防卡死：等待运行中后台任务完成带 _BACKGROUND_WAIT_TIMEOUT 超时。
         超时后仍在运行的任务被标记为 ``managed_by_tool=True``（不再自动等待），
         并返回「仍在运行」结果消息——模型已在前台 bash 工具返回中拿到
-        task_id，可经 bash_opt 工具继续 wait/kill 管理。
+        task_id，可经 bash_opt 工具继续 wait_all/kill 管理。
 
         ★ 用户输入优先：等待期间消息队列一有用户消息即停止等待并返回空列表
         （不标记 managed_by_tool、不生成「仍在运行」消息、不清表），让当前轮
@@ -1088,7 +1088,7 @@ class BaseAgent:
                             if not rec.get("managed_by_tool"):
                                 rec["managed_by_tool"] = True
                             # 任务仍在运行：result 尚无最终输出（空串），
-                            # 三元字段占位，完整结果由 bash_opt wait 获取
+                            # 三元字段占位，完整结果由 bash_opt wait_all 获取
                             running_msgs.append(json.dumps({
                                 "task_id": task_id,
                                 "status": "running",

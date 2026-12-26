@@ -62,7 +62,7 @@ def test_schema_and_dispatch_still_expose_all_ops() -> None:
     """延迟导入后 schema 与操作分派仍完整（不可因引入常量而漏 op）。"""
     props = build_bash_opt_schema()["function"]["parameters"]["properties"]
     assert "op" in props
-    supported = ("read", "wait", "kill", "stdin", "close_stdin",
+    supported = ("read", "wait_all", "kill", "stdin", "close_stdin",
                  "keys", "screenshot", *_INPUT_OPS_LITERAL)
     for op in supported:
         assert op in props["op"]["enum"], f"schema 缺少 op={op}"

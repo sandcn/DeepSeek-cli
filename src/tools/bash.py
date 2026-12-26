@@ -2232,7 +2232,7 @@ def _remember_pre_background_line(line_cb: dict, text: str) -> None:
 
     背景：前台命令超过 ``timeout`` 秒（缺省 ``_AUTO_BG_TIMEOUT`` 秒）转后台时，转后台之前的输出
     只存在于 ``_read_loop`` 的局部 ``lines`` 列表里，转后台后 read_buffer 为空
-    ——``op=read`` 看不到启动阶段输出（实测 ``read`` 为空、``wait`` 才有
+    ——``op=read`` 看不到启动阶段输出（实测 ``read`` 为空、``wait_all`` 才有
     ``start\\nend``），模型会误判命令卡住。
 
     这里在行回调代理里顺手把转后台前的行记进 ``line_cb["pre"]``，转后台时
@@ -2417,13 +2417,13 @@ class BashFunc(Func):
                     f"前台超过 timeout 秒未完成自动转后台（不终止进程，timeout 默认 {cls._AUTO_BG_TIMEOUT} 秒），"
                     "返回 task_id（bg-xxx）；timeout 给负数（如 -1）立即后台执行（任务无限运行）。"
                     "★ 后台任务（timeout 为负数或自动转后台的 bg-xxx）一定要用 "
-                    "bash_opt 清理：结束用 op=wait 取走结果并移除记录，需要终止用 "
+                    "bash_opt 清理：结束用 op=wait_all 取走结果并移除记录（无需 task_id），需要终止用 "
                     "op=kill 杀整棵进程树并校验；不要用 bash 跑 kill/taskkill 清理"
                     "（只杀单个 PID，孤儿后代残留，PID 复用还会误杀），也不要弃之不管。"
                     "bash_opt 也可操作命令行（read/stdin/keys，如 TUI 程序）与 GUI 窗口"
                     "（screenshot 截图、click/type 等键鼠输入）。"
                     "例：bash({\"command\": \"pytest -q\", \"timeout\": -1}) 取 task_id 后 "
-                    "bash_opt({\"task_id\": \"bg-1\", \"op\": \"wait\"}) 取结果并清理；"
+                    "bash_opt({\"op\": \"wait_all\"}) 取结果并清理；"
                     "中途终止用 op=kill"
                 ),
                 "parameters": {
@@ -3325,7 +3325,7 @@ class BashFunc(Func):
           命令继续运行，注册到 agent._background_tasks，返回
           {"task_id": ..., "status": "running"} JSON，
           大模型可用 bash_opt 工具按 task_id 继续管理
-          （read/wait/kill/stdin/keys/screenshot 与窗口输入
+          （read/wait_all/kill/stdin/keys/screenshot 与窗口输入
           move/click/drag/scroll/key/type）。
 
         ★ 所有平台统一在 PTY 中执行（Windows → ConPTY，POSIX → pty.openpty）：
@@ -3343,7 +3343,7 @@ class BashFunc(Func):
             超时转后台时返回 task_id JSON 字符串
         """
         # ★ 子进程句柄记录：自动转后台时写入任务记录，供 bash_opt 工具操作
-        #   （wait 等待 / kill 杀进程树 / stdin、keys 交互）。
+        #   （wait_all 等待 / kill 杀进程树 / stdin、keys 交互）。
         holder: dict = {}
 
         def _on_ready(process, mode, master_fd=None, stdin_writer=None,
@@ -3374,7 +3374,7 @@ class BashFunc(Func):
 
         # ★ 行回调代理（可变引用）：自动转后台后把 fn 置 None，断开实时输出，
         #   避免转后台后命令输出继续污染已闭合的工具卡片（工具已返回
-        #   task_id JSON，后续输出由 bash_opt wait 获取完整结果）。
+        #   task_id JSON，后续输出由 bash_opt wait_all 获取完整结果）。
         #   fn 置 None 后，后续输出行写入任务记录 read_buffer（bash_opt
         #   read 操作实时消费，见 _promote_to_background 填充 line_cb）。
         line_cb: dict = {"fn": publish_line_fn, "pre": [], "pre_len": 0}
@@ -3387,7 +3387,7 @@ class BashFunc(Func):
                 await _append_read_buffer(rec, text)
                 return
             # 转后台前也留一份给 read：否则 read 只能看到转后台之后的输出
-            # （启动阶段的日志会「消失」，wait 才拿得到）。
+            # （启动阶段的日志会「消失」，wait_all 才拿得到）。
             _remember_pre_background_line(line_cb, text)
             fn = line_cb["fn"]
             if fn is not None:
@@ -3460,7 +3460,7 @@ class BashFunc(Func):
         时调用（由 _run_async 触发）：
           - **不终止进程**（asyncio.wait 观察而非 wait_for 干预）；
           - 生成 task_id，把执行中的任务注册到 agent._background_tasks；
-          - 任务完成后结果写入任务记录（bash_opt wait / 对话轮次自动
+          - 任务完成后结果写入任务记录（bash_opt wait_all / 对话轮次自动
             插入用户消息消费）；
           - 返回 {"task_id": ..., "status": "running"} JSON，
             大模型可用 bash_opt 工具继续管理。
@@ -3557,7 +3557,7 @@ class BashFunc(Func):
             "read_buffer_dropped": 0,  # 因缓冲上限被丢弃的字符数（read 回报）
         }
         # ★ 转后台前的输出也并入 read_buffer：否则 op=read 看不到启动阶段
-        #   输出（wait 才有完整 stdout），模型会误判「命令没输出 / 卡住」。
+        #   输出（wait_all 才有完整 stdout），模型会误判「命令没输出 / 卡住」。
         pre_output = _take_pre_background_output(line_cb)
         if pre_output:
             overflow = max(0, len(pre_output) - _READ_BUFFER_MAX_CHARS)
@@ -3897,7 +3897,7 @@ class BashFunc(Func):
         显示 ``bash · N``。GUI 退出后没有其它事件触发计数重算，本协程低频
         轮询到进程退出时发布一次后台任务计数事件，使计数自动归零。
 
-        记录被移除（bash_opt wait / kill、对话轮次收集）时直接退出——移除方
+        记录被移除（bash_opt wait_all / kill、对话轮次收集）时直接退出——移除方
         已发布计数事件。
         """
         from ._bash_support import task_windows_alive

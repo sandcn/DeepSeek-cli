@@ -6,9 +6,10 @@ bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
 按 task_id 操作：
 
 - op=read   读取后台命令**当前已产生**的全部输出并清空缓冲，立即返回（不等待完成）
-- op=wait   等待任务执行完成并获取结果（JSON：task_id/status/stdout/stderr/
-            returncode；超时同样返回 JSON：timeout=true / done=false / waited /
-            hint，任务继续运行）
+- op=wait_all  等待任意一个后台 bash 任务完成即返回**所有**后台 bash 任务
+            （无需 task_id；JSON：count/completed/running/timed_out/tasks，
+            tasks 每项含 task_id/status/stdout/stderr/returncode；超时同样
+            返回所有任务并带 timed_out=true，任务继续运行）
 - op=kill   杀死后台命令的所有进程树（进程组 + 全部递归后代），杀完后
             **校验**进程是否真正退出（僵尸视为已终止）；仍有存活则**自动
             补杀**（最多 3 轮尝试），返回信息报告校验结论与残留 PID
@@ -37,8 +38,8 @@ bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
 3. ``bash_opt({"task_id": "bg-xxx", "op": "click", "x": 120, "y": 80})`` /
    ``bash_opt({"task_id": "bg-xxx", "op": "type", "text": "hello"})``
    逐步操作；每次输入注入完成后自动截图并随结果返回图片，可直接复核；
-4. 结束：``bash_opt({"task_id": "bg-xxx", "op": "wait"})`` 取最终输出，
-   或 ``bash_opt({"task_id": "bg-xxx", "op": "kill"})`` 终止程序。
+4. 结束：``bash_opt({"task_id": "bg-xxx", "op": "kill"})`` 终止程序，
+   或 ``bash_opt({"op": "wait_all"})`` 取所有后台任务结果。
 
 GUI 能力只保留三类：**鼠标 / 光标操作、截图、键盘输入**。
 
@@ -63,7 +64,7 @@ GUI 能力只保留三类：**鼠标 / 光标操作、截图、键盘输入**。
 
 read 为**增量读取**：后台任务运行期间的每一行输出都会累积到内部缓冲，
 每次 read 取走当前全部累积内容并清空，适合实时观察长时任务（编译/下载/
-日志流）的进度；任务最终完整结果仍由 op=wait 获取。
+日志流）的进度；任务最终完整结果由 op=wait_all 获取。
 
 read 属**只读观察**：不接管任务生命周期——任务完成后的结果仍由对话轮次正常
 回灌，不会因为「read 看一眼进度」而丢失。缓冲有内存上限（超限丢弃最旧
@@ -72,8 +73,9 @@ read 属**只读观察**：不接管任务生命周期——任务完成后的�
 撑爆上下文。
 
 需要**接管任务**（不再由对话轮次自动等待 / 回灌结果）的 op 只有：
-stdin / close_stdin / keys / kill 与窗口输入（click 等）——它们要么与任务
-交互、要么显式终止、要么向 GUI 注入输入，此后须由模型主动 wait 取最终输出。
+stdin / close_stdin / keys / kill / wait_all 与窗口输入（click 等）——它们
+要么与任务交互、要么显式终止 / 批量取结果、要么向 GUI 注入输入，此后须由
+模型主动 wait_all 取最终输出。
 
 多窗口选择（window 参数，截图 / 输入 op 通用）：一个 GUI 程序往往同时存在
 多个顶层窗口（主窗口、弹出菜单、下拉浮层、文件对话框），因此 screenshot /
@@ -118,7 +120,7 @@ logger = logging.getLogger(__name__)
 
 #: 窗口输入 op 名（与 ``_window_input.INPUT_OPS`` 必须一致，测试断言同步）。
 #: ★ 用字面量而非顶层导入：``INPUT_OPS`` 来自 GUI 模块，导入它会拖慢
-#: ``bash_opt`` 的工具加载；而 op 分派（read / wait 等纯文本 op）每次调用
+#: ``bash_opt`` 的工具加载；而 op 分派（read / wait_all 等纯文本 op）每次调用
 #: 都要判断是否属于输入类。GUI 能力在真正执行 screenshot / 输入 op 时才导入。
 _INPUT_OPS_LITERAL: tuple[str, ...] = (
     "click", "move", "hover", "drag", "scroll", "key", "type", "release",
@@ -144,10 +146,10 @@ def _terminal_keys_api():
 
 
 def _parse_bash_fields(text: str):
-    """惰性导入 bash 三元结果解析（仅 ``op=wait`` 的回退路径使用）。
+    """惰性导入 bash 三元结果解析（仅 ``op=wait_all`` 的回退路径使用）。
 
     顶层导入 ``..core.base_agent`` 会给工具加载多付约 46ms（独立导入时）；
-    该模块只在 wait 回退解析时需要。
+    该模块只在 wait_all 回退解析时需要。
     """
     from ..core.base_agent import _parse_bash_result_fields
     return _parse_bash_result_fields(text)
@@ -318,11 +320,12 @@ class BashOptFunc(Func):
         *(_op for _op in _INPUT_OPS_LITERAL if _op != "release"),
     )
     #: 与具体进程 / 窗口无关、**无需 task_id** 即可执行的 op（其余 op 仍需要
-    #: 后台任务的进程句柄 / 窗口）。screenshot 的整屏形态见
+    #: 后台任务的进程句柄 / 窗口）。wait_all 批量操作所有后台 bash 任务，
+    #: 不按单个 task_id 定位；screenshot 的整屏形态见
     #: :meth:`_can_run_without_task`。
-    _TASKLESS_OPS: tuple[str, ...] = ("release",)
+    _TASKLESS_OPS: tuple[str, ...] = ("release", "wait_all")
     #: 已结束后台任务的记忆条数（FIFO）——供再次操作同一 task_id 时给出
-    #: 「已被 wait 取走结果 / 已被 kill 终止」这类精确提示，而不是误导性的
+    #: 「已被 wait_all 取走结果 / 已被 kill 终止」这类精确提示，而不是误导性的
     #: 「任务不存在（请先用 bash 启动）」。
     _FINISHED_MEMORY: int = 50
     #: 存放「已结束任务」记忆的 agent 属性名（由本工具在运行时惰性创建）
@@ -336,8 +339,11 @@ class BashOptFunc(Func):
 
     @classmethod
     def display_params(cls, arguments: dict, max_len: int = 80) -> str:
-        task_id = arguments.get("task_id") or ""  # 防御 None（模型传 null）
         op = arguments.get("op", "")
+        if op == "wait_all":
+            # wait_all 批量操作所有后台任务，不使用 task_id（不展示它）
+            return "'wait_all'"
+        task_id = arguments.get("task_id") or ""  # 防御 None（模型传 null）
         extra = ""
         if op == "stdin":
             extra = str(arguments.get("text", ""))
@@ -414,7 +420,7 @@ class BashOptFunc(Func):
         # from_args 把 None 传入（默认值不生效），后续 startswith 崩溃。
         self.task_id = task_id or ""
         self.op = op
-        # timeout 仅对 wait 生效：省略/None → 按 op 取默认；<=0 → 无限等待。
+        # timeout 仅对 wait_all 生效：省略/None → 按 op 取默认；<=0 → 无限等待。
         # 使用 float 保留小数（如 0.5 秒短超时）。
         self.timeout_given = timeout is not None
         if timeout is None:
@@ -511,9 +517,10 @@ class BashOptFunc(Func):
         """按 task_id 和 op 操作后台 bash 任务，返回结果字符串。
 
         ★ 并非所有 op 都依赖后台任务：release 与具体进程 / 窗口无关；
-        screenshot 在 screen=… 时截整屏 / 多显示器。这些 op 允许省略 task_id
-        （或传一个已结束的 task_id），不再被任务生命周期绑死；其余 op 仍要求
-        有效的 ``bg-xxx`` 记录，并给出与「任务不存在 / 已结束」相符的提示。
+        wait_all 批量操作所有后台 bash 任务（不使用 task_id）；screenshot 在
+        screen=… 时截整屏 / 多显示器。这些 op 允许省略 task_id（或传一个已
+        结束的 task_id），不再被任务生命周期绑死；其余 op 仍要求有效的
+        ``bg-xxx`` 记录，并给出与「任务不存在 / 已结束」相符的提示。
         """
         # 每次执行前重置多模态结果（同一 Func 实例可能被多次调用，避免旧
         # 图片块残留被执行链路误包装为本次结果——与 read_image 同一约定）。
@@ -523,13 +530,13 @@ class BashOptFunc(Func):
             return "(后台任务操作需要关联 Agent 上下文，当前未关联)"
         background_tasks = getattr(agent, "_background_tasks", None)
         if background_tasks is None:
-            # 无需任务的 op（release / screen 截图）不依赖该表；
+            # 无需任务的 op（release / wait_all / screen 截图）不依赖该表；
             # 其余 op 仍要求已关联 Agent 的后台任务上下文。
             if not self._can_run_without_task():
                 return "(后台任务操作需要关联 Agent 上下文，当前未关联)"
             background_tasks = {}
 
-        supported_ops = ("read", "wait", "kill", "stdin", "close_stdin",
+        supported_ops = ("read", "wait_all", "kill", "stdin", "close_stdin",
                          "keys", "screenshot", *_INPUT_OPS_LITERAL)
         if self.op not in supported_ops:
             return f"(未知操作: {self.op}。支持: {'/'.join(supported_ops)})"
@@ -552,8 +559,8 @@ class BashOptFunc(Func):
             if not self.task_id:
                 return (f"(错误：op={self.op} 需要 task_id（bash timeout=-1 "
                         f"返回的 'bg-xxx' 格式 ID）。subagent 后台任务请用 "
-                        f"subagent_opt 操作。无需任务的 op 只有 release 与 "
-                        f"screen=… 的 screenshot)")
+                        f"subagent_opt 操作。无需任务的 op 只有 wait_all、"
+                        f"release 与 screen=… 的 screenshot)")
             reason = self._finished_reason(agent, self.task_id)
             if reason:
                 return (f"(后台任务 {self.task_id} 已结束：{reason}。"
@@ -563,10 +570,10 @@ class BashOptFunc(Func):
                     f"请先用 bash timeout=-1 启动后台任务获取 task_id)")
 
         # ★ 只有**接管型** op 才标记 managed_by_tool（见 _MANAGED_OPS 说明）：
-        #   该任务的结果由大模型通过本工具主动获取（wait 拿到输出 / kill 终止
-        #   / stdin / keys 交互），后续 _process_background_tasks 不再把结果
-        #   作为用户消息自动插入，也不自动等待其完成（避免交互任务阻塞对话
-        #   轮次）。只读观察型 op（read / screenshot）**不标记**，
+        #   该任务的结果由大模型通过本工具主动获取（wait_all 拿到全部输出 /
+        #   kill 终止 / stdin / keys 交互），后续 _process_background_tasks 不再
+        #   把结果作为用户消息自动插入，也不自动等待其完成（避免交互任务阻塞
+        #   对话轮次）。只读观察型 op（read / screenshot）**不标记**，
         #   否则模型「read 看一眼进度」就会让任务完成结果再也回灌不到对话
         #   （被 _collect_done_background_messages 静默清理而模型毫不知情）。
         if rec is not None and self.op in self._MANAGED_OPS:
@@ -574,8 +581,10 @@ class BashOptFunc(Func):
 
         if self.op == "read":
             return await self._op_read(rec)
-        if self.op == "wait":
-            return await self._op_wait(agent, rec)
+        if self.op == "wait_all":
+            # wait_all 是批量操作：不使用 task_id（传了也忽略），按所有后台
+            # bash 任务汇总；在 _op_wait_all 内部把全部任务标为 managed_by_tool
+            return await self._op_wait_all(agent, background_tasks)
         if self.op == "kill":
             return await self._op_kill(agent, rec)
         if self.op == "stdin":
@@ -593,9 +602,9 @@ class BashOptFunc(Func):
     def _can_run_without_task(self) -> bool:
         """当前 op 是否可在没有后台任务记录时执行。
 
-        与具体进程 / 窗口无关的 op 不依赖 task_id；screenshot 只有走整屏
-        形态时才与任务无关。其余 op（read / wait / kill / stdin / keys /
-        窗口输入）都需要任务记录里的进程句柄或窗口。
+        与具体进程 / 窗口无关的 op（release / wait_all）不依赖 task_id；
+        screenshot 只有走整屏形态时才与任务无关。其余 op（read / kill /
+        stdin / keys / 窗口输入）都需要任务记录里的进程句柄或窗口。
         """
         if self.op in self._TASKLESS_OPS:
             return True
@@ -637,21 +646,39 @@ class BashOptFunc(Func):
     # ── op=read ──────────────────────────────────────────
 
     @staticmethod
-    def _take_read_buffer(rec: dict) -> tuple[str, int]:
-        """取走并清空 read_buffer，返回 ``(文本, 因上限丢弃的字符数)``。
+    def _read_buffer_text(rec: dict) -> str:
+        """读取 read_buffer 的当前内容（**不清空**缓冲）。
 
         缓冲是**块队列**（``collections.deque[str]``，见
         ``bash.READ_BUFFER_LEN_KEY``）：后台任务每行输出只 append 一块，
-        read 时一次性 join，避免「每行拼接字符串」在满缓冲时反复复制整个
+        读取时一次性 join，避免「每行拼接字符串」在满缓冲时反复复制整个
         200KB。兼容旧记录里的字符串 / list 形态。
         """
         chunks = rec.get("read_buffer")
         if isinstance(chunks, str):
-            output = chunks
-        elif chunks:
-            output = "".join(chunks)  # list / deque[str]
-        else:
-            output = ""
+            return chunks
+        if chunks:
+            return "".join(chunks)  # list / deque[str]
+        return ""
+
+    @staticmethod
+    def _limit_tail_lines(output: str, max_lines: int) -> tuple[str, int, int]:
+        """按行数上限保留尾部最新内容，返回 ``(输出, 总行数, 丢弃行数)``。
+
+        ``max_lines`` 为 0 表示不按行截断（只统计总行数）。
+        """
+        lines = output.splitlines(keepends=True)
+        total_lines = len(lines)
+        dropped_lines = 0
+        if max_lines and total_lines > max_lines:
+            dropped_lines = total_lines - max_lines
+            output = "".join(lines[-max_lines:])
+        return output, total_lines, dropped_lines
+
+    @classmethod
+    def _take_read_buffer(cls, rec: dict) -> tuple[str, int]:
+        """取走并清空 read_buffer，返回 ``(文本, 因上限丢弃的字符数)``。"""
+        output = cls._read_buffer_text(rec)
         rec["read_buffer"] = deque()
         rec[READ_BUFFER_LEN_KEY] = 0
         dropped = int(rec.pop(READ_BUFFER_DROPPED_KEY, 0) or 0)
@@ -662,7 +689,7 @@ class BashOptFunc(Func):
 
         read 为增量读取：任务运行期间的每一行输出累积到 read_buffer，
         本次读走全部内容并清空；任务继续运行，后续 read 只返回新输出，
-        最终完整结果由 op=wait 获取。
+        所有后台任务的最终结果由 op=wait_all 获取。
 
         返回 JSON（task_id/status/output/total_lines/returned_lines/max_lines）：
           - status: 任务当前状态（running / completed）
@@ -692,12 +719,8 @@ class BashOptFunc(Func):
         #   ★ 只切一次 splitlines(keepends=True)：行数与尾部内容一次拿到，
         #   不再先 splitlines() 统计行数、再 splitlines(True) 取尾部（两遍）。
         max_lines = self.max_lines if self.max_lines > 0 else 0
-        lines = output.splitlines(keepends=True)
-        total_lines = len(lines)
-        dropped_lines = 0
-        if max_lines and total_lines > max_lines:
-            dropped_lines = total_lines - max_lines
-            output = "".join(lines[-max_lines:])
+        output, total_lines, dropped_lines = self._limit_tail_lines(
+            output, max_lines)
         payload = {
             "task_id": self.task_id,
             "status": status,
@@ -721,79 +744,164 @@ class BashOptFunc(Func):
                 "输出过大，仅返回尾部最新内容；更早的内容已被丢弃"
                 f"（默认最多返回最后 {self._READ_MAX_LINES_DEFAULT} 行，"
                 "可用 max_lines 调整、max_lines=0 不按行截断；"
-                "op=wait 返回任务最终结果，但 stdout/stderr 同样按 bash 工具的"
+                "op=wait_all 返回所有任务结果，但 stdout/stderr 同样按 bash 工具的"
                 " 1000 行上限截断；需要完整输出请让命令把输出重定向到文件后"
                 "再按需读取）"
             )
         return json.dumps(payload, ensure_ascii=False)
 
-    # ── op=wait ──────────────────────────────────────────
+    # ── op=wait_all ──────────────────────────────────────
 
-    async def _op_wait(self, agent, rec: dict) -> str:
-        """等待任务完成并返回结果（JSON：task_id/status/stdout/stderr/returncode）。
+    @classmethod
+    def _completed_result_fields(cls, rec: dict) -> tuple[str, str, "int | None"]:
+        """读取已完成任务的 ``(stdout, stderr, returncode)``。
 
-        命令输出按 bash 三元 JSON 结构展开（stdout/stderr/returncode 分离）：
-        优先读取任务记录中 _complete_background_task 写入的独立字段，
-        缺失时回退解析 result 原文。
-
-        完成（或已完成后）把任务记录从 tasklist 移除——大模型已通过本工具
-        拿到输出，避免 _process_background_tasks 再以用户消息重复插入。
-
-        ★ 使用 asyncio.wait 而非 wait_for：wait_for 超时会 cancel 后台任务
-        本身（任务被误杀），wait 只观察不干预，超时后任务继续运行——
-        超时返回**结构化 JSON**（task_id / status / timeout=True / done=False /
-        waited / hint），不是散文错误：调用方可据此决定「再等 / op=read 看
-        实时输出 / op=kill 终止」。
+        命令输出按 bash 三元 JSON 结构展开：优先读取任务记录中
+        _complete_background_task 写入的独立字段，缺失时回退解析 result
+        原文（与对话轮次自动收集同一口径）。
         """
-        task = rec.get("task")
-        if not rec.get("done") and task is not None:
+        if "stdout" in rec or "returncode" in rec:
+            return rec.get("stdout", ""), rec.get("stderr", ""), rec.get("returncode")
+        return _parse_bash_fields(rec.get("result", ""))
+
+    def _running_task_output(self, rec: dict) -> str:
+        """运行中任务已产生但尚未被 op=read 消费的实时输出（只读、不消费缓冲）。
+
+        按与 op=read 相同的上限（``max_lines`` 行 / 字符上限）保留尾部最新
+        内容，避免 wait_all 一次把全部任务的大量输出灌进模型上下文。
+        """
+        output = self._read_buffer_text(rec)
+        max_lines = self.max_lines if self.max_lines > 0 else 0
+        output, _total, _dropped = self._limit_tail_lines(output, max_lines)
+        if len(output) > self._READ_OUTPUT_MAX_CHARS:
+            output = output[-self._READ_OUTPUT_MAX_CHARS:]
+        return output
+
+    async def _op_wait_all(self, agent, background_tasks: dict) -> str:
+        """等待任一后台 bash 任务完成，返回**所有**后台 bash 任务的状态与结果。
+
+        无需 task_id（传了也忽略）：等待**任意一个**后台 bash 任务完成即
+        返回所有后台 bash 任务——有任务完成就立即返回（模型可先处理已完成
+        的，再继续 op=wait_all 等其余），不是等全部任务完成。
+
+        返回 JSON：{"count": N, "completed": M, "running": K,
+        "timed_out": bool, "tasks": [{task_id, status, stdout, stderr,
+        returncode}, ...]}：
+          - 已完成任务（``done``，与已删除的 op=wait 同一完成判据）：stdout/
+            stderr/returncode 为最终结果，返回后从后台任务表**移除**（避免对话
+            轮次重复插入用户消息），并记入「已结束任务」记忆（后续同 task_id
+            操作给出精确提示）；
+          - 运行中任务：status=running，stdout 为已产生但尚未被 op=read 消费的
+            实时输出（只读、不消费缓冲），stderr 为空、returncode 为 None；
+            记录保留在表中、任务继续运行；
+          - 进入时已有完成任务 → 不等待，立即返回所有；没有完成任务 →
+            等到任意一个完成，或等到 timeout（默认 300 秒 / 0 表示无限）；
+          - 等待超时（仍无任务完成）：timed_out=true，所有任务继续运行，可
+            再次 op=wait_all / op=read / op=kill。
+
+        ★ 所有任务标记 managed_by_tool：结果由本工具主动获取，对话轮次
+        不再自动等待 / 回灌这些任务（与 subagent_opt op=wait_all 同一语义）。
+        ★ 使用 asyncio.wait(..., return_when=FIRST_COMPLETED) 而非 wait_for：
+        只观察不干预——超时 / 返回都不会取消后台任务（任务继续运行）。
+        """
+        records = list(background_tasks.items())
+        if not records:
+            return json.dumps({
+                "count": 0, "completed": 0, "running": 0, "timed_out": False,
+                "tasks": [],
+            }, ensure_ascii=False)
+
+        # 所有任务标记为工具管理（wait_all 语义与 subagent_opt wait_all 一致：
+        # 结果由本工具主动获取，对话轮次不再自动等待 / 回灌其结果）。
+        for _task_id, rec in records:
+            rec["managed_by_tool"] = True
+
+        def _completed(rec: dict) -> bool:
+            # 完成判据与已删除的 op=wait 同一口径：任务记录 done=True（由
+            # _complete_background_task 写入）。这里不用 _task_windows_alive：
+            # 其「按可执行名 + 启动时间窗」兜底会把并发的同名后台任务进程
+            # 误算到本任务上，导致已完成任务仍显示 running。
+            return bool(rec.get("done"))
+
+        has_completed = any(_completed(rec) for _tid, rec in records)
+        # 待等待的任务：未完成且持 asyncio 任务句柄（不筛 task.done()——完成
+        # 回调可能尚未写入 rec，交给 asyncio.wait 立即返回后再汇总）。
+        pending_tasks = [
+            rec.get("task") for _tid, rec in records
+            if not rec.get("done") and rec.get("task") is not None
+        ]
+        timed_out = False
+        if pending_tasks and not has_completed:
             try:
                 if self.timeout:
-                    done, _pending = await asyncio.wait({task}, timeout=self.timeout)
-                    if not done:
-                        # 超时不是失败：任务仍在运行（wait 只观察不干预）。
-                        # 返回结构化 JSON，与完成分支同一契约（task_id/status），
-                        # 另带 timeout / done / waited / hint，调用方可直接判断
-                        # 「再等 / 去看实时输出 / 杀掉」，不必解析散文。
-                        return json.dumps({
-                            "task_id": self.task_id,
-                            "status": rec.get("status", "running"),
-                            "timeout": True,
-                            "done": False,
-                            "waited": self.timeout,
-                            "hint": ("等待超时，任务仍在运行：可再次 op=wait 继续等，"
-                                     "或用 op=read 查看实时输出、op=kill 终止"),
-                        }, ensure_ascii=False)
+                    done, _pending = await asyncio.wait(
+                        set(pending_tasks), timeout=self.timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    timed_out = not done
                 else:
-                    await task
+                    await asyncio.wait(
+                        set(pending_tasks),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
             except asyncio.CancelledError:
-                return f"(等待后台任务 {self.task_id} 被取消)"
+                return "(等待后台任务被取消)"
             except Exception as e:
-                logger.debug("后台任务 wait 异常: %s", e)
+                logger.debug("后台任务 wait_all 异常: %s", e)
+            # 让出一轮事件循环：_promote_to_background 的完成回调（call_soon）
+            # 在此把 done / stdout / stderr / returncode 写入任务记录，汇总时
+            # 才能读到刚完成任务的最终结果。
+            await asyncio.sleep(0)
 
-        # 读取最终结果（任务完成后由 _run_background_task 写入 rec），
-        # 三元 JSON 展开为 stdout / stderr / returncode 独立字段
-        if "stdout" in rec or "returncode" in rec:
-            stdout = rec.get("stdout", "")
-            stderr = rec.get("stderr", "")
-            returncode = rec.get("returncode")
-        else:
-            stdout, stderr, returncode = _parse_bash_fields(
-                rec.get("result", ""))
-        status = rec.get("status", "completed")
+        # 汇总每个任务的最新状态（等待期间完成回调可能已更新 rec）
+        tasks_payload: list[dict] = []
+        completed_ids: list[str] = []
+        for task_id, snapshot in records:
+            rec = background_tasks.get(task_id, snapshot)
+            if _completed(rec):
+                stdout, stderr, returncode = self._completed_result_fields(rec)
+                status = rec.get("status") or "completed"
+                completed_ids.append(task_id)
+            else:
+                status = "running"
+                stdout = self._running_task_output(rec)
+                stderr = ""
+                returncode = None
+            tasks_payload.append({
+                "task_id": task_id,
+                "status": status,
+                "stdout": stdout,
+                "stderr": stderr,
+                "returncode": returncode,
+            })
+
+        # 已完成任务：结果已由本工具返回，移除记录（避免对话轮次重复插入）
+        for task_id in completed_ids:
+            if hasattr(agent, "_remove_background_task"):
+                agent._remove_background_task(task_id)
+            else:
+                background_tasks.pop(task_id, None)
+            self._remember_finished(agent, task_id, "输出已被 op=wait_all 取走")
+
+        running = len(tasks_payload) - len(completed_ids)
         payload = {
-            "task_id": self.task_id,
-            "status": status,
-            "stdout": stdout,
-            "stderr": stderr,
-            "returncode": returncode,
+            "count": len(tasks_payload),
+            "completed": len(completed_ids),
+            "running": running,
+            "timed_out": bool(timed_out),
+            "tasks": tasks_payload,
         }
-        # 移除任务记录（避免 _process_background_tasks 重复插入用户消息）
-        if hasattr(agent, "_remove_background_task"):
-            agent._remove_background_task(self.task_id)
-        else:
-            agent._background_tasks.pop(self.task_id, None)
-        self._remember_finished(agent, self.task_id, "输出已被 op=wait 取走")
+        if timed_out:
+            payload["hint"] = (
+                "等待超时：仍无任务完成，所有任务继续运行；"
+                "可再次 op=wait_all 继续等，或用 op=read 查看实时输出、op=kill 终止"
+            )
+        elif completed_ids and running:
+            payload["hint"] = (
+                "已完成任务的结果已返回并从后台任务表移除；运行中任务仍在运行——"
+                "可再次 op=wait_all 继续等（任一完成即返回所有），"
+                "或用 op=read 查看实时输出、op=kill 终止"
+            )
         return json.dumps(payload, ensure_ascii=False)
 
     # ── op=kill ──────────────────────────────────────────
@@ -1053,14 +1161,14 @@ class BashOptFunc(Func):
             rec["stdin_writer"] = None
             return (f"(已关闭后台任务 {self.task_id} 的 stdin 写端，但等待关闭"
                     f"完成超时（{self._STDIN_CLOSE_TIMEOUT} 秒）；子进程通常已"
-                    f"读到 EOF，可用 op=wait 确认状态)")
+                    f"读到 EOF，可用 op=wait_all 确认状态)")
         except (OSError, RuntimeError, ValueError) as exc:
             return (f"(关闭后台任务 {self.task_id} 的 stdin 失败: {exc})")
         rec["stdin_closed"] = True
         rec["stdin_writer"] = None
         return (f"(已关闭后台任务 {self.task_id} 的 stdin（写端已关闭，子进程将"
                 f"读到 EOF）；依赖输入结束才输出 / 退出的命令现在可以正常完成，"
-                f"用 op=wait 取最终结果)")
+                f"用 op=wait_all 取最终结果)")
 
     # ── op=keys ──────────────────────────────────────────
 
@@ -1105,7 +1213,7 @@ class BashOptFunc(Func):
         return (f"(按键发送失败：目标进程既没有可接收键盘输入的 GUI 窗口，"
                 f"也没有可写入的终端句柄 —— {self._plain(message)}。"
                 f"若为 GUI 程序请等窗口出现后用 op=key 注入（可用 op=screenshot "
-                f"确认窗口状态）；纯命令行进程请确认已启动（可用 op=wait 查看状态）)")
+                f"确认窗口状态）；纯命令行进程请确认已启动（可用 op=wait_all 查看状态）)")
 
     async def _probe_window_async(self, pid: int) -> bool:
         """探测目标进程是否有可接收键盘输入的 GUI 窗口（不阻塞事件循环）。
@@ -1266,7 +1374,7 @@ class BashOptFunc(Func):
         if note is None:
             return None
         return (f"(后台任务 {self.task_id} {note}，无法{action}；"
-                f"可用 op=wait 查看最终输出，需要{action}请用 bash "
+                f"可用 op=wait_all 查看最终输出，需要{action}请用 bash "
                 f"timeout=-1 重新启动程序并保持运行)")
 
     @staticmethod
@@ -1602,7 +1710,7 @@ class BashOptFunc(Func):
                         f"只有 release 可以在没有任务时执行（全局释放按下的键 / "
                         f"鼠标按钮）)")
             return (f"(后台任务 {self.task_id} 尚无进程句柄（命令未就绪或已退出），"
-                    f"无法注入输入。可用 op=wait 查看任务状态)")
+                    f"无法注入输入。可用 op=wait_all 查看任务状态)")
         winput = _window_input_api()
         try:
             action = self._build_input_action()

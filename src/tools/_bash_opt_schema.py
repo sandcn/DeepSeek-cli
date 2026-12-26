@@ -43,11 +43,11 @@ def _input_ops() -> tuple:
 OP_GUIDE: dict[str, dict[str, str]] = {
     "read": {
         "usage": '{"task_id":"bg-1","op":"read"} 读增量、立即返回',
-        "counter": "用 read 轮询等命令结束（等完成应 wait）",
+        "counter": "用 read 轮询等命令结束（等完成应 wait_all）",
     },
-    "wait": {
-        "usage": '{"task_id":"bg-1","op":"wait","timeout":60} 取最终输出',
-        "counter": "交互中 wait（先 stdin/keys，看进度用 read）",
+    "wait_all": {
+        "usage": '{"op":"wait_all"} 任一后台 bash 完成即返回所有（无需 task_id）',
+        "counter": "传 task_id 等单个任务（wait 已删除）",
     },
     "kill": {
         "usage": '{"task_id":"bg-1","op":"kill"} 杀进程树并校验',
@@ -135,8 +135,10 @@ def build_bash_opt_schema() -> dict[str, Any]:
             "description": (
                 "按 task_id 操作后台 bash 任务或 GUI。read 为增量读取：读后清空、"
                 "立即返回、不接管任务生命周期（默认最后 1000 行，max_lines=0 "
-                "不限）；wait 等待完成并取 stdout/stderr/returncode，超时返回 "
-                "timeout=true 且任务继续运行；kill 杀进程树并校验残留。GUI 只有"
+                "不限）；wait_all（无需 task_id）任一后台 bash 完成即返回所有"
+                "任务（已完成给 stdout/stderr/returncode 并移除，未完成给 "
+                "status=running 与实时输出，任务继续运行；timeout 默认 300、"
+                "0 不限）；kill 杀进程树并校验残留。GUI 只有"
                 "光标、截图、键盘：window 选目标窗口（缺省 main，可 #N/title:"
                 "子串），坐标以窗口截图左上角为原点，支持 center/50%/center+20 "
                 "等语义值；截图不保存文件、直接作为图片随结果返回（可 "
@@ -146,7 +148,7 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "bash({\"command\": \"notepad.exe\", \"timeout\": -1}) 启动取得 "
                 "task_id → bash_opt({\"task_id\": \"bg-1\", \"op\": \"screenshot\"}) "
                 "截图并直接看到图片 → click/type 操作（每次操作后自动返回截图）→ "
-                "wait 或 kill 结束。反例：bash 不带 timeout=-1（负数）启动 GUI（start "
+                "wait_all 或 kill 结束。反例：bash 不带 timeout=-1（负数）启动 GUI（start "
                 "立即返回、进程脱离任务，bash_opt 找不到窗口）。"
                 + _render_op_guide()
             ),
@@ -155,18 +157,18 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "后台任务 ID（bg-xxx）；release 与 screen 截图可省略",
+                        "description": "后台任务 ID（bg-xxx）；wait_all / release 与 screen 截图可省略",
                     },
                     "op": {
                         "type": "string",
-                        "enum": ["read", "wait", "kill", "stdin",
+                        "enum": ["read", "wait_all", "kill", "stdin",
                                  "close_stdin", "keys", "screenshot",
                                  *INPUT_OPS],
                         "description": "要执行的操作（见功能描述）",
                     },
                     "timeout": {
                         "type": "number",
-                        "description": "超时秒数（wait 默认 300，0 不限）",
+                        "description": "超时秒数（wait_all 默认 300，0 不限）",
                     },
                     "text": {
                         "type": "string",
