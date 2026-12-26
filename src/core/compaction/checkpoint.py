@@ -46,7 +46,7 @@ COMPACTION_INSTRUCTION = "\n".join([
     "- [explicitly requested work not yet completed]",
     "- [every background job STILL RUNNING at this checkpoint, one bullet each; copy its "
     "exact task id verbatim — background bash tasks are `bg-<hex>` (started with bash "
-    "background=true and managed via bash_opt) and background subagents are `sa-<hex>` "
+    "timeout<0 and managed via bash_opt) and background subagents are `sa-<hex>` "
     "(started with subagent and managed via subagent_opt) — together with what it runs "
     "and its last known status]",
     "",
@@ -64,7 +64,7 @@ COMPACTION_INSTRUCTION = "\n".join([
     "identifiers, numeric values, function signatures, and syntax fragments.",
     "- Capture user feedback and explicit instructions faithfully, especially corrections.",
     "- ALWAYS carry over the exact task ids of background jobs that have NOT finished yet: "
-    "background bash tasks (`bg-<hex>`, started via bash background=true, resumed with "
+    "background bash tasks (`bg-<hex>`, started via bash timeout<0, resumed with "
     "bash_opt) and background subagents (`sa-<hex>`, started via subagent, resumed with "
     "subagent_opt). List each live id verbatim with its purpose and last known status so "
     "the next model can keep managing it; never paraphrase, shorten, or drop these ids, "

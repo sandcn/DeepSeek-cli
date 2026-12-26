@@ -173,8 +173,8 @@ class BaseAgent:
         self._agent_finished: bool = False
         # ── 后台任务列表（task_id → 任务记录） ──
         # ★ 两类后台任务使用**独立**列表（2026-08-18）：
-        #   - _background_tasks：bash 后台任务（bash background=True /
-        #     自动转后台），task_id 恒为 "bg-xxx"，主 Agent 与 SubAgent
+        #   - _background_tasks：bash 后台任务（bash timeout 为负数 / 自动转后台），
+        #     task_id 恒为 "bg-xxx"，主 Agent 与 SubAgent
         #     都持有（SubAgent 内可跑 bash 后台任务）
         #   - _subagent_tasks：subagent 后台任务（subagent 直接后台执行），
         #     task_id 恒为 "sa-xxx"，**仅主 Agent（Agent 类）独有**——

@@ -326,7 +326,7 @@ class Agent(BaseAgent):
     async def run(self):
         """纯异步执行对话（用于已有事件循环的上下文）
 
-        循环处理后台任务：一轮对话完成后，若存在后台任务（bash background=True），
+        循环处理后台任务：一轮对话完成后，若存在后台任务（bash timeout 为负数 / 自动转后台），
         - 有已完成的后台任务 → 把结果（JSON：task_id + 命令输出按
           stdout/stderr/returncode 三元展开）合并为**一条**用户消息插入，
           继续一轮对话让模型处理；

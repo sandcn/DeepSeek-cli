@@ -143,10 +143,10 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "crop/screen）；GUI 窗口输入 op（click/move/hover/drag/scroll/"
                 "key/type）操作完成后自动截图并返回图片（固定截目标窗口），"
                 "release 除外。GUI 流程例："
-                "bash({\"command\": \"notepad.exe\", \"background\": true}) 启动取得 "
+                "bash({\"command\": \"notepad.exe\", \"timeout\": -1}) 启动取得 "
                 "task_id → bash_opt({\"task_id\": \"bg-1\", \"op\": \"screenshot\"}) "
                 "截图并直接看到图片 → click/type 操作（每次操作后自动返回截图）→ "
-                "wait 或 kill 结束。反例：bash 不带 background 启动 GUI（start "
+                "wait 或 kill 结束。反例：bash 不带 timeout=-1（负数）启动 GUI（start "
                 "立即返回、进程脱离任务，bash_opt 找不到窗口）。"
                 + _render_op_guide()
             ),

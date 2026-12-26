@@ -98,8 +98,8 @@ def test_every_tool_description_has_example() -> None:
         # 示例内嵌对象（如 user_select.options[]）允许出现被嵌套对象的键
         allowed = props | {"label", "description"}
         if name == "bash_opt":
-            # GUI 流程示例跨工具：先用 bash(background=true) 启动程序，再操作 GUI。
-            allowed |= {"command", "background"}
+            # GUI 流程示例跨工具：先用 bash(timeout=-1) 启动程序，再操作 GUI。
+            allowed |= {"command"}
         if name == "bash":
             # 后台任务清理示例跨工具：bash 启动取得 task_id，再用 bash_opt
             # 的 op=wait / op=kill 收尾（见「一定要用 bash_opt 清理」契约）。
@@ -268,7 +268,7 @@ def test_tool_selection_guidance_present() -> None:
     assert "弃之不管" in bash_desc
     # GUI 流程示例：bash 后台启动程序 → bash_opt 截图 / 键鼠操作 → wait 或 kill
     assert "GUI 流程例" in bash_opt_desc
-    assert '"background": true' in bash_opt_desc
+    assert '"timeout": -1' in bash_opt_desc
     assert "click/type" in bash_opt_desc
     assert "wait 或 kill" in bash_opt_desc
 

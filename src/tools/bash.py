@@ -2415,14 +2415,14 @@ class BashFunc(Func):
                     "returncode 为命令退出码（信号终止为 128+信号号，-1 表示未真正执行）。"
                     "stdout 最多保留 1000 行（超出保留尾部并标注截断）；"
                     f"前台超过 timeout 秒未完成自动转后台（不终止进程，timeout 默认 {cls._AUTO_BG_TIMEOUT} 秒），"
-                    "返回 task_id（bg-xxx）；background=true 立即后台执行（任务无限运行）。"
-                    "★ 后台任务（background=true 或自动转后台的 bg-xxx）一定要用 "
+                    "返回 task_id（bg-xxx）；timeout 给负数（如 -1）立即后台执行（任务无限运行）。"
+                    "★ 后台任务（timeout 为负数或自动转后台的 bg-xxx）一定要用 "
                     "bash_opt 清理：结束用 op=wait 取走结果并移除记录，需要终止用 "
                     "op=kill 杀整棵进程树并校验；不要用 bash 跑 kill/taskkill 清理"
                     "（只杀单个 PID，孤儿后代残留，PID 复用还会误杀），也不要弃之不管。"
                     "bash_opt 也可操作命令行（read/stdin/keys，如 TUI 程序）与 GUI 窗口"
                     "（screenshot 截图、click/type 等键鼠输入）。"
-                    "例：bash({\"command\": \"pytest -q\", \"background\": true}) 取 task_id 后 "
+                    "例：bash({\"command\": \"pytest -q\", \"timeout\": -1}) 取 task_id 后 "
                     "bash_opt({\"task_id\": \"bg-1\", \"op\": \"wait\"}) 取结果并清理；"
                     "中途终止用 op=kill"
                 ),
@@ -2435,19 +2435,12 @@ class BashFunc(Func):
                                 "要执行的 shell 命令（如 pytest -q）"
                             )
                         },
-                        "background": {
-                            "type": "boolean",
-                            "description": (
-                                "true 立即后台执行并返回 task_id；转后台后可用 "
-                                "bash_opt 操作命令行与 GUI（截图/键鼠），默认 false"
-                            ),
-                            "default": False
-                        },
                         "timeout": {
                             "type": "number",
                             "description": (
                                 "前台等待秒数，到时未完成自动转后台（不终止进程）；"
-                                f"默认 {cls._AUTO_BG_TIMEOUT} 秒，非正数/非法取默认"
+                                "负数（如 -1）立即后台执行；"
+                                f"默认 {cls._AUTO_BG_TIMEOUT} 秒，0/非法取默认"
                             ),
                             "default": cls._AUTO_BG_TIMEOUT
                         }
@@ -2519,33 +2512,45 @@ class BashFunc(Func):
         return _HAS_PTY
 
     @classmethod
-    def _normalize_timeout(cls, value) -> float:
-        """规范化前台等待秒数（``timeout`` 参数）：缺省 / 非法 / 非正数取默认值。
+    def _parse_timeout(cls, value) -> "tuple[bool, float]":
+        """解析 ``timeout`` 参数，返回 ``(立即后台, 前台等待秒数)``。
+
+        - 负的有限值（如 -1）：立即后台执行（不等待命令结束，任务无限运行）；
+        - 正的有限值：前台等待秒数，超过后自动转后台；
+        - 缺省 / 0 / 非法 / 非有限（NaN / ±inf）：取默认 ``_AUTO_BG_TIMEOUT`` 秒。
 
         Args:
             value: 模型传入的 ``timeout``（None / int / float / 字符串等）。
 
         Returns:
-            前台等待秒数（float，> 0）；后台任务（``background=True``）不使用它。
+            ``(background, timeout)``：``background`` 表示立即后台执行；
+            ``timeout`` 为前台等待秒数（float，> 0）。
         """
         default = float(cls._AUTO_BG_TIMEOUT)
         if value is None or isinstance(value, bool):
-            return default
+            return False, default
         try:
             timeout = float(value)
         except (TypeError, ValueError):
-            return default
-        if timeout != timeout or timeout <= 0 or timeout == float("inf"):  # NaN / 非正 / 无限
-            return default
-        return timeout
+            return False, default
+        if timeout != timeout or timeout in (float("inf"), float("-inf")):
+            return False, default
+        if timeout < 0:
+            return True, default
+        if timeout <= 0:
+            return False, default
+        return False, timeout
 
-    def __init__(self, command, background=False, timeout=None):
+    def __init__(self, command, timeout=None):
         super().__init__()
         self.command = command
-        self.background = bool(background)
+        #: 是否立即后台执行：由 ``timeout`` 为负数（如 -1）推出——不等待命令
+        #: 完成，立即返回 task_id JSON（任务无限运行，bash_opt 按 task_id 管理）。
+        background, timeout_value = self._parse_timeout(timeout)
+        self.background: bool = background
         #: 前台等待秒数：超过后自动转后台（不终止进程，返回 task_id JSON）。
-        #: 缺省 / 非正数 / 非法值取 ``_AUTO_BG_TIMEOUT``（60 秒）。
-        self.timeout: float = self._normalize_timeout(timeout)
+        #: 缺省 / 0 / 非法值取 ``_AUTO_BG_TIMEOUT``（60 秒）。
+        self.timeout: float = timeout_value
         #: PTY 输入回显去重队列（``{"lines": [...]}``）：``bash_opt op=stdin``
         #: 写入的每一行登记到这里，``_read_loop`` 在输出里命中时丢弃一次
         #: （终端驱动的本地回显 / 程序自身回显都会把输入重复输出）。
@@ -2557,6 +2562,7 @@ class BashFunc(Func):
         self._danger_decision: "bool | None" = None
         # 无 cwd 参数：命令始终在当前工作目录执行。
         # 无 pty 参数：所有命令统一在伪终端（PTY）中执行。
+        # 无 background 参数：timeout 给负数（如 -1）即立即后台执行。
         # timeout 参数：前台等待秒数（默认 _AUTO_BG_TIMEOUT=60 秒），超过自动
         # 转后台（不终止进程，返回 task_id JSON）；后台任务无限运行。
 
@@ -3576,7 +3582,7 @@ class BashFunc(Func):
             except Exception:  # pragma: no cover - 依赖导入链
                 logger.debug("登记任务 Windows PID 失败", exc_info=True)
 
-        # ★ Windows：转后台后启动进程树采样（与 background=True 路径一致），
+        # ★ Windows：转后台后启动进程树采样（与 timeout 负数的后台路径一致），
         #   供 op=kill 覆盖 PPID 链断裂的孤儿后代。任务完成（done）后采样
         #   协程自行退出，记录移除时 Job 句柄关闭。
         if _WINDOWS_LIKE:
@@ -3619,7 +3625,7 @@ class BashFunc(Func):
         """交互模式异步执行：启用 stdin（PTY slave），供后台任务操作。
 
         与 _run_async 的区别：
-          - **后台任务执行体（background=True）专用**：无限运行，不设超时、
+          - **后台任务执行体（timeout 为负数启动的后台任务）专用**：无限运行、不设超时、
             不自动转后台（本身已是后台任务）；
           - 子进程 stdin 恒连接 PTY slave（全平台统一 PTY，不存在非交互形态），
             外部可通过任务记录中的 master_fd / stdin_writer 写入输入；
@@ -3652,7 +3658,7 @@ class BashFunc(Func):
             return self._error_result(f"(执行出错: {e})")
 
     # ── 后台执行模式 ────────────────────────────────────────
-    # background=True 时：命令在 asyncio 后台任务中运行，工具立即返回
+    # timeout 为负数（立即后台）时：命令在 asyncio 后台任务中运行，工具立即返回
     # {"task_id": ..., "status": "running"} JSON；任务记录注册到当前
     # Agent 的 _background_tasks 成员（bash 专用表，task_id 恒为 "bg-xxx"；
     # subagent 后台任务独立注册在 _subagent_tasks）。一轮对话完成后，

@@ -217,7 +217,7 @@ class SubAgent(BaseAgent):
             except Exception:
                 _logger.debug("登记已完成 agent 快照失败", exc_info=True)
             # ★ SubAgent 结束时清理未完成的后台 bash 任务（防资源泄漏）：
-            #   SubAgent 内部自动转后台 / background=True 的 bash 任务若未完成，
+            #   SubAgent 内部自动转后台 / timeout 为负数的 bash 任务若未完成，
             #   父 Agent 无法访问其任务记录（挂在 SubAgent 的 _background_tasks
             #   ——bash 专用表；SubAgent 无 subagent 后台任务，_subagent_tasks 恒空），
             #   必须在此取消 asyncio task 并终止子进程，防止 task + 子进程长期
@@ -396,7 +396,7 @@ class SubAgent(BaseAgent):
 
             if not tool_calls:
                 # ── 后台任务处理：模型完成对话但后台任务可能有结果 ──
-                # bash 后台任务（background=True）注册在本 SubAgent 的
+                # bash 后台任务（timeout 为负数 / 自动转后台）注册在本 SubAgent 的
                 # _background_tasks 成员中；有完成/等待完成的后台任务时，
                 # 把结果 JSON 作为用户消息插入，继续让模型处理一轮。
                 if await self._process_background_tasks():

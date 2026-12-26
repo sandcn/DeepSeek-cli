@@ -598,13 +598,13 @@ def test_empty_prompt_has_positive_and_negative_examples() -> None:
     assert "例 16｜条款冲突" in content
     assert "例 17｜用户明确覆盖" in content
 
-    # TUI / GUI 例子必须体现「background 启动 → 截图 → 操作 → kill」这条真实路径，
+    # TUI / GUI 例子必须体现「timeout 负数启动 → 截图 → 操作 → kill」这条真实路径，
     # 并说明 mintty daemon 化后窗口仍在（否则示例会诱导模型不后台启动）。
-    assert 'mintty -t demo-tui -e less README.md", "background": true' in content
+    assert 'mintty -t demo-tui -e less README.md", "timeout": -1' in content
     assert '"op": "type"' in content
     assert "`op=key`" in content and "ctrl+c" in content
     assert "daemon 化不等于窗口消失" in content
-    assert "不带 `background` —— start 立即返回" in content
+    assert "不带 `timeout=-1`（负数）—— start 立即返回" in content
 
     # 反例必须给出具体的错误动作与依据，而不是空泛措辞。
     assert "回「请确认是否要我修改该文件」" in content

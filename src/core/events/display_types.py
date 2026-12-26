@@ -360,7 +360,7 @@ class ToolSummaryEvent(DisplayEvent):
     failed_tools: tuple[tuple[str, str], ...] = ()
 
 
-# ── 后台任务（bash background=True）状态 ──────────────
+# ── 后台任务（bash timeout 为负数 / 自动转后台）状态 ──────────────
 
 @dataclass(frozen=True)
 class BackgroundTaskChangedEvent(DisplayEvent):

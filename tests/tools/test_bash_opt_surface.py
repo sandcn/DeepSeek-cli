@@ -99,7 +99,7 @@ async def test_read_without_task_explains_requirement() -> None:
     func.set_agent(_FakeAgent())
     text = await func.execute()
     assert "后台任务不存在" in text
-    assert "background=True" in text
+    assert "timeout=-1" in text
 
 
 # ── 截图：直接返回图片（不保存文件） ───────────────────────

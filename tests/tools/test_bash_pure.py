@@ -894,28 +894,44 @@ async def test_read_error_terminates_process(monkeypatch) -> None:
 # ═══════════════════════════════════════════════════════════════
 
 def test_timeout_param_defaults_and_normalization() -> None:
-    """timeout 缺省 / 非法 / 非正数取默认 60 秒；正数按 float 生效。"""
+    """timeout 缺省 / 0 / 非法取默认 60 秒；正数前台等待；负数立即后台。"""
     assert BashFunc("echo").timeout == 60
+    assert BashFunc("echo").background is False
     assert BashFunc("echo", timeout=5).timeout == 5
     assert BashFunc("echo", timeout=0.5).timeout == 0.5
-    for bad in (0, -1, "abc", None, True, float("nan"), float("inf")):
-        assert BashFunc("echo", timeout=bad).timeout == 60
+    for bad in (0, "abc", None, True, float("nan"), float("inf"), float("-inf")):
+        func = BashFunc("echo", timeout=bad)
+        assert func.timeout == 60
+        assert func.background is False
+    # timeout 小于 0 → 立即后台执行（不等待）
+    for negative in (-1, -0.5, "-3"):
+        func = BashFunc("echo", timeout=negative)
+        assert func.background is True
+        assert func.timeout == 60
     # 模型参数经 from_args 进入 __init__
     assert BashFunc.from_args({"command": "echo", "timeout": 12}).timeout == 12
+    assert BashFunc.from_args({"command": "echo", "timeout": -1}).background is True
+    # 已删除的 background 参数被 from_args 忽略（不再有 background 形参）
+    legacy = BashFunc.from_args({"command": "echo", "background": True})
+    assert legacy.background is False
 
 
 def test_schema_exposes_timeout_param() -> None:
-    """bash schema 暴露 timeout 参数（默认 60 秒），description 同步说明。"""
+    """bash schema 暴露 timeout 参数（默认 60 秒，负数立即后台），无 background 参数。"""
     schema = BashFunc.to_tool_schema()
     params = schema["function"]["parameters"]
     assert params["required"] == ["command"]
+    assert "background" not in params["properties"]
     prop = params["properties"]["timeout"]
     assert prop["type"] == "number"
     assert prop["default"] == 60
     assert "60 秒" in prop["description"]
+    assert "负数" in prop["description"]
     description = schema["function"]["description"]
     assert "timeout" in description
     assert "60 秒" in description
+    assert "立即后台" in description
+    assert '"background"' not in description
 
 
 async def _hanging_pty(self, publish_line_fn=None, interactive_ready_fn=None,
@@ -939,6 +955,32 @@ class _FakeAgent:
         if rec is not None:
             rec["done"] = True
             rec["result"] = result
+
+
+async def test_negative_timeout_starts_in_background_immediately(
+    monkeypatch,
+) -> None:
+    """timeout 给负数（如 -1）立即后台执行：不等命令结束就返回 task_id。"""
+    monkeypatch.setattr(bash_module, "_WINDOWS_LIKE", False)
+    monkeypatch.setattr(BashFunc, "_run_pty", _hanging_pty)
+    agent = _FakeAgent()
+    func = BashFunc("sleep 30", timeout=-1)
+    func.set_agent(agent)
+    started = time.monotonic()
+    payload = json.loads(await func.execute())
+    elapsed = time.monotonic() - started
+    assert payload["status"] == "running"
+    assert payload["task_id"].startswith("bg-")
+    assert elapsed < 1.0, f"timeout<0 未立即后台（耗时 {elapsed:.2f}s）"
+    rec = agent._background_tasks[payload["task_id"]]
+    assert rec["status"] == "running"
+    # 清理：标记完成并取消挂起的执行任务
+    rec["done"] = True
+    rec["task"].cancel()
+    try:
+        await rec["task"]
+    except (asyncio.CancelledError, Exception):
+        pass
 
 
 async def test_timeout_param_promotes_to_background_at_custom_timeout(

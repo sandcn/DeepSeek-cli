@@ -18,7 +18,7 @@ _SUMMARY_SYSTEM = """\
 2. 错误信息、异常堆栈、失败原因及修复方式
 3. 已执行的命令和关键输出（成功/失败状态）
 4. 决策理由、已排除的方案及排除原因
-5. 未结束的后台任务：后台 bash 任务（task_id 形如 bg-xxxxxxxxxxxx，由 bash background=true
+5. 未结束的后台任务：后台 bash 任务（task_id 形如 bg-xxxxxxxxxxxx，由 bash timeout<0（负数）
    启动、bash_opt 管理）与后台 subagent 任务（task_id 形如 sa-xxxxxxxxxxxx，由 subagent
    启动、subagent_opt 管理）的 task_id、用途与当前状态
 6. 讨论过程、推测性内容（仅保留结论）

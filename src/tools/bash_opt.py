@@ -1,7 +1,7 @@
 """
 bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
 
-配合 bash 工具 background=True 模式使用。bash 后台启动后返回
+配合 bash 工具后台模式（timeout 给负数立即后台，或超时自动转后台）使用。bash 后台启动后返回
 {"task_id": "bg-xxx", "status": "running"}，大模型可据此用 bash_opt 工具
 按 task_id 操作：
 
@@ -28,7 +28,7 @@ bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
 
 典型 GUI 流程（先用 bash 后台启动程序，再用本工具操作）：
 
-1. ``bash({"command": "notepad.exe", "background": true})`` → 返回
+1. ``bash({"command": "notepad.exe", "timeout": -1})`` → 返回
    ``{"task_id": "bg-xxx", "status": "running"}``。窗口创建有延迟，
    screenshot / 输入 op 会自动等待窗口出现（约 5 秒）；
 2. ``bash_opt({"task_id": "bg-xxx", "op": "screenshot"})``
@@ -273,7 +273,7 @@ def _format_position(arguments: dict, x_key: str = "x", y_key: str = "y") -> str
 
 
 class BashOptFunc(Func):
-    """按 task_id 操作后台 bash 任务（bash background=True 启动）。"""
+    """按 task_id 操作后台 bash 任务（bash timeout=-1 启动）。"""
 
     name = "bash_opt"
     _DEFAULT_WAIT_TIMEOUT: int = 300
@@ -542,7 +542,7 @@ class BashOptFunc(Func):
         #   不该操作；误传时直接提示走 subagent_opt。
         #   无需任务的 op 不受此前缀约束（它们本就与任务无关）。
         if self.task_id and not self.task_id.startswith("bg-") and not taskless:
-            return (f"(错误：task_id 必须是 bash 后台启动（background=True）返回的 "
+            return (f"(错误：task_id 必须是 bash 后台启动（timeout=-1）返回的 "
                     f"'bg-xxx' 格式 ID，当前: {self.task_id}。"
                     f"subagent 后台任务请用 subagent_opt 操作)")
 
@@ -550,7 +550,7 @@ class BashOptFunc(Func):
                if self.task_id and self.task_id.startswith("bg-") else None)
         if rec is None and not taskless:
             if not self.task_id:
-                return (f"(错误：op={self.op} 需要 task_id（bash background=True "
+                return (f"(错误：op={self.op} 需要 task_id（bash timeout=-1 "
                         f"返回的 'bg-xxx' 格式 ID）。subagent 后台任务请用 "
                         f"subagent_opt 操作。无需任务的 op 只有 release 与 "
                         f"screen=… 的 screenshot)")
@@ -558,9 +558,9 @@ class BashOptFunc(Func):
             if reason:
                 return (f"(后台任务 {self.task_id} 已结束：{reason}。"
                         f"该任务已从后台任务表移除，无法再读取输出；"
-                        f"需要新的后台任务请用 bash background=True 启动)")
+                        f"需要新的后台任务请用 bash timeout=-1 启动)")
             return (f"(后台任务不存在: {self.task_id}。"
-                    f"请先用 bash background=True 启动后台任务获取 task_id)")
+                    f"请先用 bash timeout=-1 启动后台任务获取 task_id)")
 
         # ★ 只有**接管型** op 才标记 managed_by_tool（见 _MANAGED_OPS 说明）：
         #   该任务的结果由大模型通过本工具主动获取（wait 拿到输出 / kill 终止
@@ -1267,7 +1267,7 @@ class BashOptFunc(Func):
             return None
         return (f"(后台任务 {self.task_id} {note}，无法{action}；"
                 f"可用 op=wait 查看最终输出，需要{action}请用 bash "
-                f"background=True 重新启动程序并保持运行)")
+                f"timeout=-1 重新启动程序并保持运行)")
 
     @staticmethod
     def _image_capability_error(agent) -> str | None:
