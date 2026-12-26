@@ -40,7 +40,7 @@ _finished_agents: "deque[dict]" = deque(maxlen=_FINISHED_AGENTS_LIMIT)
 _finished_agents_lock = threading.Lock()
 
 # ── 后台 bash 任务自动等待超时（防无限卡死） ──────────────
-# 前台 bash 超过 _AUTO_BG_TIMEOUT 秒会自动转后台（命令不终止），
+# 前台 bash 超过 timeout 秒（默认 60 秒，bash 工具 timeout 参数可调）会自动转后台（命令不终止），
 # 转后台后任务可能长期运行（长时/交互式命令）。_process_background_tasks
 # 在等待这类任务时必须有一个有界上限，否则任一长时 bash 任务会让
 # Agent/SubAgent 无限阻塞——用户侧现象：多个 SubAgent 并发执行时，

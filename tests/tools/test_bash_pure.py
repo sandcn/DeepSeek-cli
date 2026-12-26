@@ -887,3 +887,92 @@ async def test_read_error_terminates_process(monkeypatch) -> None:
     assert payload["returncode"] == -1
     assert "读取输出异常" in payload["stderr"]
     assert elapsed < 4.0, f"读流异常后未及时终止进程（耗时 {elapsed:.2f}s）"
+
+
+# ═══════════════════════════════════════════════════════════════
+# timeout 参数：到时自动转后台（默认 60 秒）
+# ═══════════════════════════════════════════════════════════════
+
+def test_timeout_param_defaults_and_normalization() -> None:
+    """timeout 缺省 / 非法 / 非正数取默认 60 秒；正数按 float 生效。"""
+    assert BashFunc("echo").timeout == 60
+    assert BashFunc("echo", timeout=5).timeout == 5
+    assert BashFunc("echo", timeout=0.5).timeout == 0.5
+    for bad in (0, -1, "abc", None, True, float("nan"), float("inf")):
+        assert BashFunc("echo", timeout=bad).timeout == 60
+    # 模型参数经 from_args 进入 __init__
+    assert BashFunc.from_args({"command": "echo", "timeout": 12}).timeout == 12
+
+
+def test_schema_exposes_timeout_param() -> None:
+    """bash schema 暴露 timeout 参数（默认 60 秒），description 同步说明。"""
+    schema = BashFunc.to_tool_schema()
+    params = schema["function"]["parameters"]
+    assert params["required"] == ["command"]
+    prop = params["properties"]["timeout"]
+    assert prop["type"] == "number"
+    assert prop["default"] == 60
+    assert "60 秒" in prop["description"]
+    description = schema["function"]["description"]
+    assert "timeout" in description
+    assert "60 秒" in description
+
+
+async def _hanging_pty(self, publish_line_fn=None, interactive_ready_fn=None,
+                       pty_ready_fn=None):
+    """替代 _run_pty 的挂起协程：模拟一直不结束的前台命令。"""
+    await asyncio.sleep(30)
+    return {"stdout": "", "stderr": "", "returncode": 0}
+
+
+class _FakeAgent:
+    """最小 Agent 桩：只用后台任务表与注册/完成接口。"""
+
+    def __init__(self):
+        self._background_tasks = {}
+
+    def _register_background_task(self, task_id, rec):
+        self._background_tasks[task_id] = rec
+
+    def _complete_background_task(self, task_id, result):
+        rec = self._background_tasks.get(task_id)
+        if rec is not None:
+            rec["done"] = True
+            rec["result"] = result
+
+
+async def test_timeout_param_promotes_to_background_at_custom_timeout(
+    monkeypatch,
+) -> None:
+    """timeout 到点自动转后台（返回 task_id），等待时长为实例 timeout。"""
+    monkeypatch.setattr(bash_module, "_WINDOWS_LIKE", False)
+    monkeypatch.setattr(BashFunc, "_run_pty", _hanging_pty)
+    agent = _FakeAgent()
+    func = BashFunc("sleep 30", timeout=0.05)
+    func.set_agent(agent)
+    started = time.monotonic()
+    payload = json.loads(await func.execute())
+    elapsed = time.monotonic() - started
+    assert payload["status"] == "running"
+    assert payload["task_id"].startswith("bg-")
+    assert elapsed < 5.0, f"未按 timeout 转后台（耗时 {elapsed:.2f}s）"
+    rec = agent._background_tasks[payload["task_id"]]
+    assert rec["status"] == "running"
+    # 清理：标记完成并取消挂起的执行任务
+    rec["done"] = True
+    rec["task"].cancel()
+    try:
+        await rec["task"]
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+async def test_timeout_param_used_without_agent_context(monkeypatch) -> None:
+    """无 Agent 上下文时按实例 timeout 超时并提示所用秒数。"""
+    monkeypatch.setattr(BashFunc, "_run_pty", _hanging_pty)
+    started = time.monotonic()
+    payload = json.loads(await BashFunc("sleep 30", timeout=0.05).execute())
+    elapsed = time.monotonic() - started
+    assert payload["returncode"] == -1
+    assert "0.05 秒" in payload["stderr"]
+    assert elapsed < 5.0, f"未按 timeout 超时（耗时 {elapsed:.2f}s）"

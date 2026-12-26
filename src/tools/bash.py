@@ -2230,7 +2230,7 @@ async def _append_read_buffer(rec: dict, text: str) -> None:
 def _remember_pre_background_line(line_cb: dict, text: str) -> None:
     """记录「自动转后台之前」已产生的输出行（供 bash_opt read 可见）。
 
-    背景：前台命令超过 ``_AUTO_BG_TIMEOUT`` 秒转后台时，转后台之前的输出
+    背景：前台命令超过 ``timeout`` 秒（缺省 ``_AUTO_BG_TIMEOUT`` 秒）转后台时，转后台之前的输出
     只存在于 ``_read_loop`` 的局部 ``lines`` 列表里，转后台后 read_buffer 为空
     ——``op=read`` 看不到启动阶段输出（实测 ``read`` 为空、``wait`` 才有
     ``start\\nend``），模型会误判命令卡住。
@@ -2390,8 +2390,9 @@ def _notify_pty_ready(callback, master_fd, resize_fn) -> None:
 
 class BashFunc(Func):
     name = "bash"
-    # 前台命令超过该秒数未完成 → 自动转后台执行（不终止进程），
-    # 返回 {"task_id": ...} JSON，可用 bash_opt 工具继续管理。
+    #: 前台等待秒数的默认值（``timeout`` 参数缺省 / 非法时使用）：前台命令
+    #: 超过该秒数未完成 → 自动转后台执行（不终止进程），返回 {"task_id": ...}
+    #: JSON，可用 bash_opt 工具继续管理。
     _AUTO_BG_TIMEOUT: int = 60
     #: 危险命令确认弹窗的选项标签（复用 user_select 弹窗交互）。
     _DANGER_CONFIRM_LABEL = "确认执行"
@@ -2413,7 +2414,7 @@ class BashFunc(Func):
                     "命令在伪终端中执行，stdout/stderr 合并到 stdout（stderr 通常为空）；"
                     "returncode 为命令退出码（信号终止为 128+信号号，-1 表示未真正执行）。"
                     "stdout 最多保留 1000 行（超出保留尾部并标注截断）；"
-                    f"前台超过 {cls._AUTO_BG_TIMEOUT} 秒未完成自动转后台（不终止进程），"
+                    f"前台超过 timeout 秒未完成自动转后台（不终止进程，timeout 默认 {cls._AUTO_BG_TIMEOUT} 秒），"
                     "返回 task_id（bg-xxx）；background=true 立即后台执行（任务无限运行）。"
                     "★ 后台任务（background=true 或自动转后台的 bg-xxx）一定要用 "
                     "bash_opt 清理：结束用 op=wait 取走结果并移除记录，需要终止用 "
@@ -2441,6 +2442,14 @@ class BashFunc(Func):
                                 "bash_opt 操作命令行与 GUI（截图/键鼠），默认 false"
                             ),
                             "default": False
+                        },
+                        "timeout": {
+                            "type": "number",
+                            "description": (
+                                "前台等待秒数，到时未完成自动转后台（不终止进程）；"
+                                f"默认 {cls._AUTO_BG_TIMEOUT} 秒，非正数/非法取默认"
+                            ),
+                            "default": cls._AUTO_BG_TIMEOUT
                         }
                     },
                     "required": ["command"]
@@ -2509,10 +2518,34 @@ class BashFunc(Func):
         """
         return _HAS_PTY
 
-    def __init__(self, command, background=False):
+    @classmethod
+    def _normalize_timeout(cls, value) -> float:
+        """规范化前台等待秒数（``timeout`` 参数）：缺省 / 非法 / 非正数取默认值。
+
+        Args:
+            value: 模型传入的 ``timeout``（None / int / float / 字符串等）。
+
+        Returns:
+            前台等待秒数（float，> 0）；后台任务（``background=True``）不使用它。
+        """
+        default = float(cls._AUTO_BG_TIMEOUT)
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            timeout = float(value)
+        except (TypeError, ValueError):
+            return default
+        if timeout != timeout or timeout <= 0 or timeout == float("inf"):  # NaN / 非正 / 无限
+            return default
+        return timeout
+
+    def __init__(self, command, background=False, timeout=None):
         super().__init__()
         self.command = command
         self.background = bool(background)
+        #: 前台等待秒数：超过后自动转后台（不终止进程，返回 task_id JSON）。
+        #: 缺省 / 非正数 / 非法值取 ``_AUTO_BG_TIMEOUT``（60 秒）。
+        self.timeout: float = self._normalize_timeout(timeout)
         #: PTY 输入回显去重队列（``{"lines": [...]}``）：``bash_opt op=stdin``
         #: 写入的每一行登记到这里，``_read_loop`` 在输出里命中时丢弃一次
         #: （终端驱动的本地回显 / 程序自身回显都会把输入重复输出）。
@@ -2524,8 +2557,8 @@ class BashFunc(Func):
         self._danger_decision: "bool | None" = None
         # 无 cwd 参数：命令始终在当前工作目录执行。
         # 无 pty 参数：所有命令统一在伪终端（PTY）中执行。
-        # 无 timeout 参数：前台执行超过 _AUTO_BG_TIMEOUT 秒自动转后台
-        # （不终止进程，返回 task_id JSON）；后台任务无限运行。
+        # timeout 参数：前台等待秒数（默认 _AUTO_BG_TIMEOUT=60 秒），超过自动
+        # 转后台（不终止进程，返回 task_id JSON）；后台任务无限运行。
 
     def _pty_supported(self) -> bool:
         """当前平台能否执行 PTY（Windows → ConPTY，POSIX → openpty）。"""
@@ -3278,11 +3311,11 @@ class BashFunc(Func):
         }
 
     async def _run_async(self, publish_line_fn=None):
-        """前台执行命令：最多等待 _AUTO_BG_TIMEOUT 秒，超过自动转后台。
+        """前台执行命令：最多等待 ``self.timeout`` 秒（缺省 ``_AUTO_BG_TIMEOUT``），超过自动转后台。
 
         与旧版（asyncio.wait_for 超时强杀进程）的区别：
         - 使用 asyncio.wait 观察执行任务，超时**不取消**任务；
-        - 超过 _AUTO_BG_TIMEOUT 秒未完成 → 自动转后台任务：
+        - 超过 ``self.timeout`` 秒（``timeout`` 参数控制，默认 60 秒）未完成 → 自动转后台任务：
           命令继续运行，注册到 agent._background_tasks，返回
           {"task_id": ..., "status": "running"} JSON，
           大模型可用 bash_opt 工具按 task_id 继续管理
@@ -3374,7 +3407,7 @@ class BashFunc(Func):
         exec_task = asyncio.ensure_future(_run_exec())
         try:
             done, _pending = await asyncio.wait(
-                {exec_task}, timeout=self._AUTO_BG_TIMEOUT,
+                {exec_task}, timeout=self.timeout,
             )
         except asyncio.CancelledError:
             # ★ 修复（review 方向）：等待窗口内被取消（中断/任务取消）时，
@@ -3407,7 +3440,7 @@ class BashFunc(Func):
                 return self._error_result(f"(执行出错: {e})")
             return result
 
-        # 超过 _AUTO_BG_TIMEOUT 秒 → 自动转后台执行（不终止进程）。
+        # 超过 self.timeout 秒 → 自动转后台执行（不终止进程）。
         # ★ 断开实时行回调：工具即将返回 task_id JSON（工具卡片闭合），
         #   转后台后的输出不再发布到终端/前端，改由 bash_opt read 实时读取。
         line_cb["fn"] = None
@@ -3415,9 +3448,10 @@ class BashFunc(Func):
 
     async def _promote_to_background(self, exec_task, holder: dict,
                                      line_cb: dict | None = None) -> str:
-        """把已运行超过 _AUTO_BG_TIMEOUT 秒的前台命令转为后台任务。
+        """把已运行超过 ``self.timeout`` 秒的前台命令转为后台任务。
 
-        前台命令超过 1 分钟仍未完成时调用（由 _run_async 触发）：
+        前台命令超过 ``timeout`` 秒（缺省 ``_AUTO_BG_TIMEOUT`` = 60 秒）仍未完成
+        时调用（由 _run_async 触发）：
           - **不终止进程**（asyncio.wait 观察而非 wait_for 干预）；
           - 生成 task_id，把执行中的任务注册到 agent._background_tasks；
           - 任务完成后结果写入任务记录（bash_opt wait / 对话轮次自动
@@ -3468,7 +3502,7 @@ class BashFunc(Func):
             close_process_job(holder.get("job_handle"))
             holder["job_handle"] = None
             return self._error_result(
-                f"(命令执行超过 {self._AUTO_BG_TIMEOUT} 秒，但当前未关联 "
+                f"(命令执行超过 {self.timeout:g} 秒，但当前未关联 "
                 f"Agent 上下文，无法自动转后台管理；已终止该命令)")
 
         task_id = f"bg-{uuid.uuid4().hex[:12]}"
@@ -3572,7 +3606,7 @@ class BashFunc(Func):
         exec_task.add_done_callback(_on_done)
 
         await print_to_terminal(
-            f"{DIM}[命令执行超过 {self._AUTO_BG_TIMEOUT} 秒，已自动转后台任务 "
+            f"{DIM}[命令执行超过 {self.timeout:g} 秒，已自动转后台任务 "
             f"{task_id}: {self.command[:80]}{'...' if len(self.command) > 80 else ''}]{RESET}\n"
         )
 
@@ -4102,8 +4136,9 @@ class BashFunc(Func):
     async def _run_with_line_callback(self, on_line) -> str:
         """共享的 UI 执行框架：执行命令、异常处理（display 路径）。
 
-        前台执行与 _run_async 一致：超过 _AUTO_BG_TIMEOUT 秒自动转后台
-        （命令不终止，返回 task_id JSON）；publish_line_fn 持续接收实时输出行。
+        前台执行与 _run_async 一致：超过 ``self.timeout`` 秒（缺省
+        ``_AUTO_BG_TIMEOUT``）自动转后台（命令不终止，返回 task_id JSON）；
+        publish_line_fn 持续接收实时输出行。
 
         Args:
             on_line: 异步回调 async (text: str, is_stderr: bool) -> None

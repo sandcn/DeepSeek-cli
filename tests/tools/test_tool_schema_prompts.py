@@ -303,6 +303,12 @@ def test_key_function_contracts_after_trimming() -> None:
     assert "returncode" in bash_desc
     assert "task_id" in bash_desc
     assert "60 秒" in bash_desc
+    # timeout 参数（前台等待秒数，默认 60 秒；到时自动转后台）在 schema 中声明
+    assert "timeout" in bash_desc
+    timeout_prop = _param_props(schemas["bash"])["timeout"]
+    assert timeout_prop["type"] == "number"
+    assert timeout_prop["default"] == 60
+    assert "60 秒" in timeout_prop["description"]
 
     assert "文件:行号:内容" in schemas["grep"]["function"]["description"]
     assert "image" in schemas["read_image"]["function"]["description"]
