@@ -11,7 +11,8 @@
    切换模式不改变其可见性）；
 4. **执行层同样不屏蔽**：主 Agent（`BaseAgent.agent_type == "main"`）不得因
    「未知类型回退 execute」策略被排除表拒绝（schema 可见但执行被拒 = 实际
-   不可用），同时不得放宽子代理类型的既有边界。
+   不可用）；子代理边界：`subagent` 仍仅主 Agent，`subagent_opt` 按用户需求
+   对子代理开放（subagent 加入 subagent_opt 工具）。
 """
 
 from __future__ import annotations
@@ -95,20 +96,27 @@ def test_main_agent_type_is_not_subject_to_subagent_exclusion() -> None:
     assert excluded_tools("main") == set()
     assert get_excluded_tools("main") == set()
 
-    # 子代理类型的排除边界不得因本修复放宽
+    # 子代理类型的排除边界：subagent 仍仅主 Agent；subagent_opt 已对子代理
+    # 开放（用户需求：subagent 加入 subagent_opt 工具）
     for excluded in (excluded_tools("execute"), get_excluded_tools("execute")):
-        assert {"subagent", "subagent_opt"} <= excluded
+        assert "subagent" in excluded
+        assert "subagent_opt" not in excluded
 
 
 def test_main_agent_can_use_delegation_tools() -> None:
-    """主 Agent（`"main"` / None）可执行 subagent / subagent_opt。"""
+    """主 Agent（`"main"` / None）可执行 subagent / subagent_opt。
+
+    子代理边界：`subagent` 仍不对子代理开放；`subagent_opt` 已对子代理开放
+    （用户需求：subagent 加入 subagent_opt 工具）。
+    """
     from src.tools.base import Func
 
     for name in ("subagent", "subagent_opt"):
         assert Func.can_use(name, "main") == (True, None)
         assert Func.can_use(name, None) == (True, None)
-        allowed, reason = Func.can_use(name, "execute")
-        assert not allowed and reason
+    allowed, reason = Func.can_use("subagent", "execute")
+    assert not allowed and reason
+    assert Func.can_use("subagent_opt", "execute") == (True, None)
 
 
 def test_policy_service_allows_delegation_tools_for_main() -> None:
@@ -120,7 +128,9 @@ def test_policy_service_allows_delegation_tools_for_main() -> None:
     assert service.check("subagent_opt", "main") == (True, None)
     assert service.check("subagent", None) == (True, None)
     assert service.excluded_tools("main") == set()
-    assert {"subagent", "subagent_opt"} <= service.excluded_tools("execute")
+    execute_excluded = service.excluded_tools("execute")
+    assert "subagent" in execute_excluded
+    assert "subagent_opt" not in execute_excluded
 
 
 def test_empty_mode_main_agent_execution_gate_open() -> None:

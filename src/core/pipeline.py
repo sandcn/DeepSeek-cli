@@ -69,15 +69,18 @@ def _inject_interjections(agent: Any) -> None:
     转排队消息作为新一轮发送。
 
     无 provider（SubAgent / 单测）/ 非 str / 异常时静默跳过，不阻断主流程。
+
+    同时注入 agent 收件箱（``subagent_opt(op="send_msg")`` 投递的 JSON
+    消息 ``{"from": ..., "content": ...}``）——同一边界追加为 user 消息。
     """
     drain = getattr(agent, "drain_interjections", None)
-    if not callable(drain):
-        return
-    try:
-        items = drain() or []
-    except Exception:
-        _logger.debug("读取插话消息失败", exc_info=True)
-        return
+    items: Any = []
+    if callable(drain):
+        try:
+            items = drain() or []
+        except Exception:
+            _logger.debug("读取插话消息失败", exc_info=True)
+            items = []
     if isinstance(items, str):
         items = [items]
     for text in items:
@@ -87,6 +90,16 @@ def _inject_interjections(agent: Any) -> None:
             agent.add_user_message(text)
         except Exception:
             _logger.debug("插入插话用户消息失败", exc_info=True)
+    # ── 收件箱消息（subagent_opt op="send_msg" 投递给本 agent 的 JSON 插话） ──
+    # 与 Ctrl+Enter 插话同一边界（每步模型调用前）注入为 user 消息；消息
+    # 原文在投递到本 agent 时由 ``BaseAgent.build_user_message`` 序列化为
+    # ``{"from": ..., "content": ...}``（send_msg 的 content 参数是纯文本）。
+    inject_inbox = getattr(agent, "_inject_inbox_messages", None)
+    if callable(inject_inbox):
+        try:
+            inject_inbox()
+        except Exception:
+            _logger.debug("注入收件箱用户消息失败", exc_info=True)
 
 
 # ═══════════════════════════════════════════════════════════════

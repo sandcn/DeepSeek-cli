@@ -474,5 +474,8 @@ def test_subagent_opt_release_schema_and_tool_policy():
 
     from src.core.agent_types import excluded_tools
 
+    # subagent_opt 已对子代理开放（用户需求：subagent 加入 subagent_opt 工具）；
+    # 后台 subagent 仍仅主 Agent 可派发（排除表仍排除 subagent）。
     for agent_type in ("map", "review", "plan", "execute"):
-        assert "subagent_opt" in excluded_tools(agent_type)
+        assert "subagent_opt" not in excluded_tools(agent_type)
+        assert "subagent" in excluded_tools(agent_type)

@@ -75,8 +75,7 @@ class SubAgent(BaseAgent):
         # 时 read_image 不进入子代理的 tool schemas（与主 Agent 同源规则）。
         from ..tools.tool_policy import filter_schemas_for_model
         self.tools = filter_schemas_for_model(
-            [t for t in self._registry.get_schemas()
-             if t.get("function", {}).get("name") not in excluded],
+            self._build_tool_schemas(agent_type, excluded),
             self.model,
         )
 
@@ -97,6 +96,19 @@ class SubAgent(BaseAgent):
                 {"role": "user", "content": prompt},
             ]
         )
+
+        # ★ 收件箱（subagent_opt op="send_msg" 插话）：主 Agent 可能在
+        #   SubAgent 实例创建前（任务已登记、尚未 spawn）就投递了消息——
+        #   原始 {"from", "content"}（content 为纯文本）暂存在主 Agent
+        #   ``_subagent_tasks`` 记录的 ``pending_messages`` 中，此处转入自身
+        #   收件箱（转入时拼成 JSON），主循环第一次模型调用前即可作为 user
+        #   消息注入（不打断进行中的步骤，与 Ctrl+Enter 插话同一时机语义）。
+        try:
+            self._adopt_pending_inbox(
+                getattr(parent_agent, "_subagent_tasks", None), label,
+            )
+        except Exception:
+            _logger.debug("SubAgent 转入 pending_messages 收件箱失败", exc_info=True)
 
         # SubAgent 不更新全局沙盒索引，避免多个并发 SubAgent
         # 在 asyncio 单线程中通过 thread local 互相覆盖 parent_idx，
@@ -146,6 +158,40 @@ class SubAgent(BaseAgent):
             )
         except Exception:
             _logger.debug("SubAgent 登记到活跃注册表失败", exc_info=True)
+
+    def _build_tool_schemas(self, agent_type: str, excluded: set) -> list:
+        """按调用方类型（SubAgent）构建本代理的 tool schemas（提词取子代理版）。
+
+        工具提词按「调用方是不是 SubAgent」分两套，机制在 ``Func`` 基类
+        （``Func.tool_description_for`` / ``Func.to_tool_schema_for``）——子代理
+        拿到的 subagent_opt 提词是子代理专用版本（只列
+        list/release/send_msg/wait_msg，见
+        ``SubagentOptFunc.subagent_description``）；主 Agent 仍用
+        ``ToolRegistry.get_schemas()`` 的默认（主 Agent 版）提词。
+
+        注册表提供 ``get_tools`` 时按工具类取定制 schema；注册表桩（测试 /
+        极简注册表，仅有 ``get_schemas``）时原样用 registry schemas ——兼容
+        不强制测试桩实现 ``get_tools``。
+        """
+        get_tools = getattr(self._registry, "get_tools", None)
+        try:
+            tool_classes = get_tools() if callable(get_tools) else {}
+        except Exception:
+            _logger.debug("读取工具类映射失败（回退 registry schemas）", exc_info=True)
+            tool_classes = {}
+        if not isinstance(tool_classes, dict):
+            tool_classes = {}
+        schemas = []
+        for schema in self._registry.get_schemas():
+            name = schema.get("function", {}).get("name")
+            if name in excluded:
+                continue
+            tool_cls = tool_classes.get(name)
+            to_schema_for = getattr(tool_cls, "to_tool_schema_for", None)
+            if callable(to_schema_for):
+                schema = to_schema_for(agent_type)
+            schemas.append(schema)
+        return schemas
 
     def _unregister_from_agents(self) -> None:
         """从活跃 Agent 注册表注销本 SubAgent（完成 / 失败 / 取消均调用）。"""
@@ -313,6 +359,12 @@ class SubAgent(BaseAgent):
         content = ""
 
         while True:
+            # ── 收件箱插话注入（subagent_opt op="send_msg"） ──
+            # 时机：上一轮模型调用与工具执行均已结束、本次模型调用尚未发起
+            # （与 Ctrl+Enter 插话同语义——不打断任何正在进行中的步骤）；
+            # 消息原文为 JSON：{"from": "<发送方 id>", "content": "<内容>"}。
+            self._inject_inbox_messages()
+
             # ── 自动压缩（dsh agent/pre-step 等价物）：模型调用前检查 ──
             await self._compact_if_needed()
 
@@ -400,6 +452,11 @@ class SubAgent(BaseAgent):
                 # _background_tasks 成员中；有完成/等待完成的后台任务时，
                 # 把结果 JSON 作为用户消息插入，继续让模型处理一轮。
                 if await self._process_background_tasks():
+                    continue
+                # ── 收件箱插话（subagent_opt op="send_msg"） ──
+                # 本轮原本要返回结果，但期间收到其他 agent 的插话消息：
+                # 注入为 user 消息后继续下一轮模型调用（不提前结束任务）。
+                if self._inject_inbox_messages():
                     continue
                 self.result = content
                 return content

@@ -72,8 +72,11 @@ class Agent(BaseAgent):
         # ── subagent 后台任务表（仅主 Agent 独有） ──
         # 后台 subagent 仅主 Agent 可派发（SubAgent 工具白名单全类型排除 +
         # 运行时 isinstance 校验双保险），因此 _subagent_tasks 表只在主
-        # Agent（本类）显式初始化；SubAgent 继承 BaseAgent 不持有该表，
-        # subagent_opt 的 hasattr 检查在 SubAgent 内天然失败。
+        # Agent（本类）显式初始化；SubAgent 继承 BaseAgent 不持有该表——
+        # subagent_opt 的 read/wait/kill/wait_all 只操作本表（SubAgent 可用
+        # 其余 op：list/release/send_msg/wait_msg——send_msg / wait_msg 仅
+        # 子代理（sa-xxx）可用，主 Agent 调用被拒绝，主 Agent 经
+        # wait/wait_all 读取子代理消息；任务表类 op 由执行层明确拒绝）。
         self._subagent_tasks: dict[str, dict] = {}
         # CaptureManager — 统一的 stdout 捕获管理器
         self._capture_mgr = CaptureManager()

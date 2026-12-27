@@ -192,7 +192,11 @@ class InteractiveLoop:
 
     def __init__(self, loaded_data=None):
         self._loaded_data = loaded_data
-        self._force_exit = asyncio.Event()
+        # 退出事件（惰性创建，见 ``_force_exit`` property）：Python 3.9 的
+        # ``asyncio.Event()`` 构造时要求当前线程有事件循环，而 InteractiveLoop
+        # 在无当前事件循环的同步上下文（单测）也会被构造，故不在 __init__
+        # 内直接创建。
+        self._force_exit_event: asyncio.Event | None = None
         self._msg_done_ref: asyncio.Event | None = None
         # ChatUI 消费者 — 通过事件系统渲染聊天内容到终端。
         # ★ 类型：构造期为 None，``run()`` 注入实例后恒可用；使用点统一经
@@ -229,6 +233,21 @@ class InteractiveLoop:
         #   ``_put_and_wait`` 的 ``watch_task`` 用它检测「消费者已退出」——
         #   只有消费者消失才允许放弃等待本轮（超时不再视为完成）。
         self._consume_task: asyncio.Task | None = None
+
+    @property
+    def _force_exit(self) -> asyncio.Event:
+        """强制退出事件（惰性创建，首次访问时绑定当前事件循环）。
+
+        Python 3.9 的 ``asyncio.Event()`` 构造时要求当前线程有事件循环；
+        改为惰性创建后，``InteractiveLoop()`` 在无当前事件循环的同步上下文
+        （如单测）构造不再抛 RuntimeError（生产路径在事件循环内访问，行为
+        不变）。
+        """
+        event = getattr(self, "_force_exit_event", None)
+        if event is None:
+            event = asyncio.Event()
+            self._force_exit_event = event
+        return event
 
     @property
     def _ui(self) -> ChatUIConsumer:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import copy
 import functools
 import inspect
 import logging
@@ -78,6 +79,13 @@ class Func(abc.ABC):
     #: ``display()`` 发布的结果经流式 markdown 渲染管线渲染为工具卡正文
     #: （工具经 ``_publish_tool_markdown`` 发布；历史回放亦按此渲染）。
     markdown_output: bool = False
+    #: SubAgent 调用时的工具提词（模型可见 ``function.description`` 的覆盖）。
+    #: None 表示主 Agent 与 SubAgent 共用 ``to_tool_schema()`` 中的 description；
+    #: 需要按「调用方是不是 SubAgent」给两套不同提词的工具覆盖本属性（如
+    #: subagent_opt：主 Agent 可管理后台 subagent 任务，SubAgent 只有
+    #: list / release / send_msg），由 :meth:`tool_description_for` /
+    #: :meth:`to_tool_schema_for` 统一选取。
+    subagent_description: Optional[str] = None
 
     def __init__(self):
         self.agent = None  # 调用工具的Agent实例
@@ -155,6 +163,45 @@ class Func(abc.ABC):
     def to_tool_schema(cls):
         """返回 OpenAI function schema。"""
         ...
+
+    @classmethod
+    def tool_description_for(cls, agent_type: Optional[str] = None) -> Optional[str]:
+        """返回指定调用方类型下的工具提词覆盖（None = 沿用 ``to_tool_schema``）。
+
+        「调用方是不是 SubAgent」由 ``agent_type`` 判定（单一真源
+        ``src.core.agent_types.is_main_agent_type``）：``None`` / 空串 /
+        ``"main"`` 是主 Agent → 返回 None（用 ``to_tool_schema()`` 的
+        description，即主 Agent 提词）；其余（map / review / plan / execute
+        等 SubAgent 类型）→ 返回 ``subagent_description``（未覆盖时为 None，
+        同样沿用 ``to_tool_schema()`` 的 description）。
+        """
+        # 延迟导入：模块加载期导入 core 会触发 core/__init__ → 与 tools 形成
+        # 循环（同 can_use 的延迟导入理由）。
+        from ..core.agent_types import is_main_agent_type
+
+        if is_main_agent_type(agent_type):
+            return None
+        return cls.subagent_description
+
+    @classmethod
+    def to_tool_schema_for(cls, agent_type: Optional[str] = None) -> dict:
+        """返回按调用方类型定制的 tool schema（主 Agent / SubAgent 两套提词）。
+
+        主 Agent（None / 空串 / ``"main"``）或未声明 ``subagent_description``
+        的工具直接返回 ``to_tool_schema()``；SubAgent 调用且子类声明了
+        ``subagent_description`` 时返回**深拷贝**并把 ``function.description``
+        替换为 SubAgent 提词——不改动 ``to_tool_schema()`` 的返回对象与注册表
+        缓存（schema 跨 Agent 共享，SubAgent 不能就地改写）。
+        """
+        schema = cls.to_tool_schema()
+        description = cls.tool_description_for(agent_type)
+        if description is None:
+            return schema
+        customized = copy.deepcopy(schema)
+        function = customized.get("function")
+        if isinstance(function, dict):
+            function["description"] = description
+        return customized
 
     @classmethod
     def from_args(cls, args: dict):

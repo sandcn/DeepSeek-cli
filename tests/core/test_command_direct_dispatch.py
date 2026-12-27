@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -622,3 +623,38 @@ async def test_cli_msg_consumer_starts_takeover_after_regular_round(monkeypatch)
     )
 
     assert calls == [{"interrupted": False}]
+
+
+# ── 回归：无当前事件循环时的构造（_force_exit 惰性创建） ──
+
+
+def test_interactive_loop_constructs_without_current_event_loop():
+    """无当前事件循环的线程也能构造 InteractiveLoop（Python 3.9）。
+
+    根因：``InteractiveLoop.__init__`` 的 ``asyncio.Event()`` 在 Python 3.9
+    要求当前线程有事件循环；pytest-asyncio 清理当前循环后，同步测试构造
+    ``InteractiveLoop()`` 会偶发 ``RuntimeError: There is no current event
+    loop``。``_force_exit`` 改为首次访问时惰性创建。
+    """
+    built: list = []
+
+    def _build() -> None:
+        try:
+            built.append(InteractiveLoop())
+        except Exception as exc:  # pragma: no cover - 失败时给出原因
+            built.append(exc)
+
+    thread = threading.Thread(target=_build)
+    thread.start()
+    thread.join()
+
+    assert len(built) == 1 and isinstance(built[0], InteractiveLoop)
+
+
+async def test_force_exit_event_is_lazy_and_reused() -> None:
+    """``_force_exit`` 首次访问时创建事件，之后复用同一事件对象。"""
+    loop = InteractiveLoop()
+    assert loop._force_exit_event is None
+    event = loop._force_exit
+    assert isinstance(event, asyncio.Event)
+    assert loop._force_exit is event

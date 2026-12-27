@@ -198,6 +198,21 @@ class BaseAgent:
         # 不打断当前模型请求、轮内注入（工具循环下一步模型即可看到）。
         # SubAgent 不注入，默认 None（无插话来源）。
         self._interjection_provider: Callable[[], list[str]] | None = None
+        # ── Agent 收件箱（subagent_opt op="send_msg" 插话） ─────────
+        # 其他 agent 经 ``subagent_opt(op="send_msg", task_id=..., content=...)``
+        # 投递给本 agent 的用户消息，格式为 JSON：
+        #   {"from": "<发送方 agent id>", "content": "<内容>"}
+        # 消息先入本队列，由 agent 在**模型调用步骤边界**（SubAgent 主循环
+        # 每轮开始 / Pipeline 每步前 ``_inject_interjections``）经
+        # ``_inject_inbox_messages`` 取出并追加为 user 消息——不打断进行中
+        # 的模型调用或工具执行（与 Ctrl+Enter 插话同一时机语义）。
+        # 主 Agent 与 SubAgent 均持有（SubAgent 构造时还会转入主 Agent 后台
+        # 任务记录里 pending_messages 的早到消息）。
+        self._inbox_messages: deque[str] = deque()
+        # 收件箱唤醒事件（惰性创建，见 ``_get_inbox_event``）：deliver_user_message
+        # 入队时 set、drain_inbox_messages 清空时 clear——供 subagent_opt 的
+        # wait / wait_all 在等待后台任务期间即时感知收件箱新消息。
+        self._inbox_event: asyncio.Event | None = None
         # 最近一次 _wait_background_tasks 是否因「有待处理用户输入」提前退出
         # （_process_background_tasks / _process_subagent_tasks 据此跳过超时
         #  降级分支，不把未完成任务误标记为 managed_by_tool）。
@@ -301,6 +316,129 @@ class BaseAgent:
             return [item for item in items if isinstance(item, str) and item]
         except TypeError:
             return []
+
+    # ── Agent 收件箱（subagent_opt op="send_msg" 插话；send_msg 仅子代理可用） ──
+
+    @staticmethod
+    def build_user_message(sender_id: str, content: str) -> str:
+        """拼装收件箱消息的 JSON 文本：``{"from": 发送方 id, "content": 内容}``。
+
+        唯一拼装点：``content`` 是**纯文本**消息内容（caller 传的 send_msg
+        content 参数不是 JSON），``from`` 取发送方 agent id；JSON 在**投递到
+        目标 agent 时**（收件箱入队 / pending 转入收件箱）才由本方法拼装，
+        调用方不要自行包 JSON。
+        """
+        payload = {"from": str(sender_id), "content": str(content)}
+        return json.dumps(payload, ensure_ascii=False)
+
+    def deliver_user_message(self, sender_id: str, content: str) -> dict:
+        """把一条来自 ``sender_id`` 的消息放入本 agent 收件箱。
+
+        供 ``subagent_opt(op="send_msg")`` 使用（send_msg 仅子代理调用，主
+        Agent 收件箱里的消息来自子代理）：``content`` 为**纯文本**消息内容，
+        本方法（投递到本 agent 时）才把它拼成 JSON
+        ``{"from": "<发送方 agent id>", "content": "<内容>"}`` 入队，由本
+        agent 在下一个模型调用步骤边界经 ``_inject_inbox_messages`` 追加为
+        user 消息（不打断进行中的模型调用 / 工具执行）；主 Agent 在
+        ``subagent_opt`` 的 wait / wait_all 等待期间会经事件被唤醒并读取。
+
+        Args:
+            sender_id: 发送方 Agent 标识（``resolve_agent_id``，子代理为
+                ``"sa-xxx"``）。
+            content: 纯文本消息内容（不是 JSON）。
+
+        Returns:
+            已入队的 payload 字典 ``{"from": sender_id, "content": content}``。
+        """
+        payload = {"from": str(sender_id), "content": str(content)}
+        self._inbox_messages.append(self.build_user_message(sender_id, content))
+        # 唤醒正在等待收件箱消息的 subagent_opt wait / wait_all
+        event = getattr(self, "_inbox_event", None)
+        if event is not None and not event.is_set():
+            event.set()
+        return payload
+
+    def has_inbox_messages(self) -> bool:
+        """收件箱是否有待注入的消息。"""
+        return bool(self._inbox_messages)
+
+    def drain_inbox_messages(self) -> list[str]:
+        """取出并清空收件箱全部消息（FIFO 顺序，JSON 字符串列表）。"""
+        items = list(self._inbox_messages)
+        self._inbox_messages.clear()
+        # 收件箱已清空：清掉唤醒事件，等待方重新检查收件箱后会重新挂起
+        event = getattr(self, "_inbox_event", None)
+        if event is not None:
+            event.clear()
+        return items
+
+    def _get_inbox_event(self) -> asyncio.Event:
+        """返回收件箱唤醒事件（惰性创建）。
+
+        ``deliver_user_message`` 入队时 set、``drain_inbox_messages`` 清空时
+        clear；供 ``subagent_opt`` 的 wait / wait_all 在等待后台任务期间用
+        ``asyncio.wait`` 同时监听「任务完成」与「收件箱新消息」，收到消息即
+        提前返回；子代理的 ``subagent_opt(op="wait_msg")`` 也经本事件等待
+        收件箱消息（必须带正数超时）。
+
+        须在运行中的事件循环内首次调用（Python 3.9 的 ``asyncio.Event()``
+        在构造时绑定当前事件循环），因此不在 ``__init__`` 内创建。
+        """
+        event = getattr(self, "_inbox_event", None)
+        if event is None:
+            event = asyncio.Event()
+            self._inbox_event = event
+        return event
+
+    def _adopt_pending_inbox(self, tasks, task_id: str) -> int:
+        """转入主 Agent 任务记录里暂存的待投递收件箱消息（send_msg 早到消息）。
+
+        ``subagent_opt(op="send_msg")`` 在 SubAgent 实例创建前投递时把
+        ``{"from", "content"}`` 原始数据（content 为纯文本，**尚未拼 JSON**）
+        暂存在主 Agent ``_subagent_tasks[task_id]["pending_messages"]``；
+        SubAgent 构造（即真正投递到本目标 agent）时调用本方法把这些消息
+        **拼成 JSON** 后转入自身收件箱。
+
+        兼容旧格式：pending 项为 JSON 字符串时原样转入（不再二次拼装）。
+
+        Args:
+            tasks: 主 Agent 的 ``_subagent_tasks`` 表（非 dict / None 直接返回 0）。
+            task_id: 本 SubAgent 的 task_id（任务记录键，即 label）。
+
+        Returns:
+            转入的条数。
+        """
+        rec = tasks.get(task_id) if isinstance(tasks, dict) else None
+        if not isinstance(rec, dict):
+            return 0
+        pending = rec.pop("pending_messages", None)
+        if not pending:
+            return 0
+        count = 0
+        for item in pending:
+            if isinstance(item, dict) and "content" in item:
+                # 新格式：原始 {"from", "content"}（纯文本）→ 投递时拼 JSON
+                self._inbox_messages.append(
+                    self.build_user_message(item.get("from", ""), item.get("content", "")),
+                )
+                count += 1
+            elif isinstance(item, str) and item:
+                # 旧格式（已是 JSON 字符串）：原样转入，不再二次拼装
+                self._inbox_messages.append(item)
+                count += 1
+        return count
+
+    def _inject_inbox_messages(self) -> bool:
+        """把收件箱消息逐条追加为 user 消息，返回是否有注入。
+
+        由 SubAgent 主循环（每轮模型调用前 / 无工具调用返回前）与
+        ``pipeline._inject_interjections``（每步模型调用前）调用——插入时机
+        与 Ctrl+Enter 插话一致：等当前思考 / 回答 / 工具调用结束后生效。
+        """
+        items = self.drain_inbox_messages()
+        for text in items:
+            self.add_user_message(text)
+        return bool(items)
 
     # ── 沙盒索引同步 ──────────────────────────────────
 
@@ -1642,6 +1780,39 @@ def list_active_agents() -> list[dict]:
         ),
     )
     return entries
+
+
+def find_active_agent(agent_id: str) -> "BaseAgent | None":
+    """按 Agent 自有标识查找**运行中**的 Agent 实例（找不到返回 None）。
+
+    供 ``subagent_opt(op="send_msg")`` 定位插话目标（send_msg 仅子代理可用，
+    目标可为主 Agent / 其他子代理）：遍历全局活跃注册表
+    ``_active_agents``（弱引用，GC 自动清理），按 ``resolve_agent_id`` 匹配，
+    跳过 ``_agent_finished`` 已置位的实例（``SubAgent.run`` 收尾中 / 已结束）。
+
+    Args:
+        agent_id: Agent 自有标识（主 Agent ``"main"`` / 后台 subagent
+            ``"sa-xxx"`` / 并行前台 ``"agent-N"``，与 ``subagent_opt(op="list")``
+            的 task_id 同一口径）。
+
+    Returns:
+        匹配的运行中 Agent 实例；空标识 / 未找到返回 None。
+    """
+    target = str(agent_id or "").strip()
+    if not target:
+        return None
+    from .sandbox_manager import resolve_agent_id
+
+    with _active_agents_lock:
+        agents = list(_active_agents)
+    for agent in agents:
+        if not isinstance(agent, BaseAgent):
+            continue
+        if getattr(agent, "_agent_finished", False):
+            continue
+        if resolve_agent_id(agent) == target:
+            return agent
+    return None
 
 
 # ── 全局杀后台任务去重标志 ─────────────────────────────

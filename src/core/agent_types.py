@@ -78,7 +78,7 @@ _BUILTIN_SPECS: Tuple[AgentTypeSpec, ...] = (
         prompt_builder="build_map_agent_prompt",
         agent_name="map",
         exclusions=(
-            "bash", "bash_opt", "blender", "subagent_opt", "write", "edit",
+            "bash", "bash_opt", "blender", "write", "edit",
             "rm", "mv", "cp", "mkdir", "web_search", "subagent", "user_select",
             *_CORDIS_TOOLS,
         ),
@@ -90,7 +90,7 @@ _BUILTIN_SPECS: Tuple[AgentTypeSpec, ...] = (
         prompt_builder="build_review_agent_prompt",
         agent_name="review",
         exclusions=(
-            "bash", "bash_opt", "blender", "subagent_opt", "write", "edit",
+            "bash", "bash_opt", "blender", "write", "edit",
             "rm", "mv", "cp", "mkdir", "subagent", "user_select",
             *_CORDIS_TOOLS,
         ),
@@ -101,7 +101,7 @@ _BUILTIN_SPECS: Tuple[AgentTypeSpec, ...] = (
         prompt_builder="build_plan_agent_prompt",
         agent_name="plan",
         exclusions=(
-            "bash", "bash_opt", "blender", "subagent_opt", "rm", "mv", "cp",
+            "bash", "bash_opt", "blender", "rm", "mv", "cp",
             "subagent", "user_select",
             *_CORDIS_TOOLS,
         ),
@@ -112,7 +112,7 @@ _BUILTIN_SPECS: Tuple[AgentTypeSpec, ...] = (
         description="执行型：读写 + bash，执行计划步骤并返回修改文件列表",
         prompt_builder="build_execute_agent_system_prompt",
         agent_name="execute",
-        exclusions=("subagent", "subagent_opt", "user_select", "web_search"),
+        exclusions=("subagent", "user_select", "web_search"),
         low_model=True,
     ),
 )
@@ -227,8 +227,11 @@ MAIN_AGENT_TYPE = "main"
 #: ``src.tools.tool_policy``（空模式过滤）与 ``src.core.presets`` /
 #: ``src.plugins.presets``（preset 过滤）共用，避免多处各写一份。
 #:
-#: 仅约束**主 Agent**：SubAgent 类型的排除表（map/review/plan/execute）本就
-#: 排除这两项，边界不变。
+#: 仅约束**主 Agent**：SubAgent 类型的排除表（map/review/plan/execute）仍排除
+#: ``subagent``（后台 subagent 仍仅主 Agent 可派发）；``subagent_opt`` 已对
+#: SubAgent 开放——子代理可 list / release / send_msg / wait_msg（send_msg
+#: 与 wait_msg 仅子代理 sa-xxx 可用，主 Agent 调用被拒绝；工具提词按调用方
+#: 分两套，见 ``Func.tool_description_for`` / ``Func.to_tool_schema_for``）。
 DELEGATION_TOOLS: frozenset = frozenset({"subagent", "subagent_opt"})
 
 

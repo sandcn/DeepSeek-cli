@@ -36,7 +36,13 @@ _DESC_LIMIT = 550
 #: 引擎/分辨率/超时与「渲染直接回传图片块」契约；这是模型最容易用错 op
 #: （把 bpy 代码丢给 bash、render 后不取图）的工具，提词收益高于同等长度的
 #: 其它描述。
-_DESC_LIMITS = {"bash": 820, "bash_opt": 2200, "blender": 900}
+#: ``subagent_opt`` 新增 op=send_msg（向指定 id 的 agent 插话，JSON 用户消息
+#: 含 from=发送方 id、content=内容，约 +90 字符）；2026-12（用户需求）再补
+#: 「send_msg 仅子代理可用」与「wait/wait_all 收到其他子代理消息即读取返回」
+#: （约 +70 字符，当前 672）；再补 op=wait_msg（子代理等待收件箱消息、必须
+#: 显式正数 timeout，主版/子代理版各 +69/+100 字符，当前 741/577）——op 清单
+#: 类工具说明随 op 与行为说明增长，预算相应上调（仍为防回涨硬上限）。
+_DESC_LIMITS = {"bash": 820, "bash_opt": 2200, "blender": 900, "subagent_opt": 800}
 
 #: 全部工具 function.description 总字符上限（示例化后留余量）。
 #: 2026-10-24（用户需求）：文件 / 目录类工具统一补「不得用 bash 替代」正反例，
@@ -45,7 +51,11 @@ _DESC_LIMITS = {"bash": 820, "bash_opt": 2200, "blender": 900}
 #: 与示例（+226 字符），总预算同步上调。
 #: 2026-12-25（用户需求）：新增 ``blender`` 工具（op 指南 + 示例，约 +761 字符），
 #: 总预算同步上调（7309 + 761 = 8070，留余量取 8200）。
-_TOTAL_DESC_LIMIT = 8200
+#: 2026-12（用户需求）：``subagent_opt`` 新增 ``op=send_msg`` 说明（约 +90 字符），
+#: 总预算同步上调（8321，留余量取 8400）；再补 send_msg 仅子代理可用 /
+#: wait·wait_all 读取子代理消息说明（约 +70 字符，当前合计 8391）；再补
+#: op=wait_msg 说明（合计 8460，总预算同步上调到 8500，留余量）。
+_TOTAL_DESC_LIMIT = 8500
 
 #: 参数 description 字符上限（功能短语 + 默认值/边界/示例值）
 _PARAM_DESC_LIMIT = 80
