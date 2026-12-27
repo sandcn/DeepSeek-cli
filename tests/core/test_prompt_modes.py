@@ -602,7 +602,7 @@ def test_empty_prompt_has_positive_and_negative_examples() -> None:
     # 并说明 mintty daemon 化后窗口仍在（否则示例会诱导模型不后台启动）。
     assert 'mintty -t demo-tui -e less README.md", "timeout": -1' in content
     assert '"op": "type"' in content
-    assert "`op=key`" in content and "ctrl+c" in content
+    assert '`{"op": "key"}`' in content and "ctrl+c" in content
     assert "daemon 化不等于窗口消失" in content
     assert "不带 `timeout=-1`（负数）—— start 立即返回" in content
 
@@ -1150,3 +1150,34 @@ def test_empty_prompt_forbids_cli_blender_use_internal_tool() -> None:
     assert "Blender / bpy 场景操作用 `blender` 工具，禁止用 `bash` 执行 `blender` 命令行" in content
     # 内部工具报错时按报错如实报告，不得退回命令行。
     assert "不得退回命令行" in content
+
+
+def test_empty_prompt_forces_batched_ops_and_pixel_coordinates() -> None:
+    """空模式：`bash_opt` 的 ops 能一起操作强制一起操作；坐标只接受截图像素整数。"""
+    content = builder._load_prompt("prompts_export_main_empty")
+
+    # 规则本体：无依赖的多个 op 必须合并进同一次调用的 ops 数组，禁止拆成多次调用。
+    assert "**`ops` 能一起操作强制一起操作**" in content
+    assert "必须合并进**同一次** `bash_opt` 调用的 `ops` 数组按顺序一次执行" in content
+    assert "禁止拆成多次 `bash_opt` 调用逐个 op" in content
+    assert "只有后一步的参数必须依据前一步返回的截图 / 结果才能确定" in content
+
+    # 坐标口径：只接受截图像素整数，语义坐标直接报参数非法。
+    assert "坐标**只接受截图像素整数**" in content
+    assert "禁止使用 `center` / `50%` / `top+1` 等语义坐标" in content
+    assert "禁止使用屏幕绝对坐标" in content
+
+    # 例 12 同步：用法例用截图像素坐标，并演示能合并的操作合成同一次 ops。
+    assert '"op": "click", "x": 120, "y": 80' in content
+    assert '{"op": "type", "text": "q"}' in content
+    assert "输入坐标只用截图像素整数" in content
+    assert "语义坐标会被拒绝" in content
+
+
+def test_simple_prompt_forces_batched_ops_and_pixel_coordinates() -> None:
+    """简单模式：同样强制 ops 一起操作与截图像素坐标。"""
+    content = builder._load_prompt("prompts_export_main_simple")
+
+    assert "**`ops` 能一起操作强制一起操作（红线 · 一票否决）**" in content
+    assert "禁止拆成多次 `bash_opt` 调用逐个 op" in content
+    assert "禁止 `center` / `50%` / `top+1` 等语义坐标" in content

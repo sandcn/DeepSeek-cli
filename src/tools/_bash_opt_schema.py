@@ -4,10 +4,17 @@
 本模块无副作用，``INPUT_OPS``（GUI 输入类 op 名单）的唯一真源在
 ``src/tools/_window_input/action.py``，此处延迟导入以避免导入环。
 
-每个 op 的用法例 / 反例集中在 :data:`OP_GUIDE`（与 ``op`` 枚举同序），由
-:func:`_render_op_guide` 渲染进模型可见的 ``function.description``——模型
-常见的错误不是「不知道有某个 op」，而是用错 op（read 当 wait、keys 代替
-kill、屏幕绝对坐标点窗口、对 GUI 用 stdin 等），反例直接给出替代做法。
+参数形态（2026-12 用户需求）：原 ``op`` 参数删除，改为 ``ops`` 对象数组
+——每项是 ``{"op": "...", ...该 op 自己的参数}``，按数组顺序逐个执行
+（某项失败即停）；顶层只保留任务级参数（``task_id`` / ``timeout`` /
+``max_lines``），元素内同名键可覆盖。无论 1 项还是多项，结果一律返回
+``{"results": [{"op": "...", "ok": true/false, ...}, ...]}``。
+
+每个 op 的用法例 / 反例集中在 :data:`OP_GUIDE`（与 op 枚举同序，key 仍为
+op 名），由 :func:`_render_op_guide` 渲染进模型可见的
+``function.description``——模型常见的错误不是「不知道有某个 op」，而是
+用错 op（read 当 wait、keys 代替 kill、屏幕绝对坐标点窗口、对 GUI 用 stdin
+等），反例直接给出替代做法。
 
 GUI 截图（op=screenshot 与 GUI 输入 op 的自动截图）**不保存文件**：截图
 直接作为图片随工具结果返回（与 ``read_image`` 相同的图片块，存入内容寻址
@@ -33,79 +40,80 @@ def _input_ops() -> tuple:
     return INPUT_OPS
 
 
-#: 每个 op 的用法例（``usage``，可直接照抄的调用）与反例（``counter``，最常见
-#: 的误用及其替代做法）。顺序与 ``op`` 枚举一致，由 :func:`_render_op_guide`
-#: 渲染进模型可见的 ``function.description``。
+#: 每个 op 的用法例（``usage``，可直接照抄的调用，均为 ``ops`` 数组形态）
+#: 与反例（``counter``，最常见的误用及其替代做法）。顺序与 op 枚举一致，
+#: 由 :func:`_render_op_guide` 渲染进模型可见的 ``function.description``。
 #:
 #: 写成「用法例 + 反例」而不是只列能力，是因为模型最容易犯的错不是不知道有
 #: 这个 op，而是**用错 op**（拿 read 等完成、拿 keys 代替 kill、拿屏幕绝对
 #: 坐标点窗口、对 GUI 用 stdin 等）。反例直接给出替代 op，模型据此即可自纠。
 OP_GUIDE: dict[str, dict[str, str]] = {
     "read": {
-        "usage": '{"task_id":"bg-1","op":"read"} 读增量、立即返回',
+        "usage": '{"task_id":"bg-1","ops":[{"op":"read"}]} 读增量、立即返回',
         "counter": "用 read 轮询等命令结束（等完成应 wait_all）",
     },
     "wait_all": {
-        "usage": '{"op":"wait_all"} 任一后台 bash 完成即返回所有（无需 task_id）',
+        "usage": '{"ops":[{"op":"wait_all"}]} 任一后台 bash 完成即返回所有（无需 task_id）',
         "counter": "传 task_id 等单个任务（wait 已删除）",
     },
     "kill": {
-        "usage": '{"task_id":"bg-1","op":"kill"} 杀进程树并校验',
+        "usage": '{"task_id":"bg-1","ops":[{"op":"kill"}]} 杀进程树并校验',
         "counter": "用 keys 发 ctrl+c 代替 kill（常无效）",
     },
     "stdin": {
-        "usage": '{"task_id":"bg-1","op":"stdin","text":"y"} 写一行',
+        "usage": '{"task_id":"bg-1","ops":[{"op":"stdin","text":"y"}]} 写一行',
         "counter": "给 GUI 输文本（用 type/key）",
     },
     "close_stdin": {
-        "usage": '{"task_id":"bg-1","op":"close_stdin"} 送 EOF',
+        "usage": '{"task_id":"bg-1","ops":[{"op":"close_stdin"}]} 送 EOF',
         "counter": "当结束任务（PTY 无真 EOF，用 kill）",
     },
     "keys": {
-        "usage": '{"task_id":"bg-1","op":"keys","key":"ctrl+c"} 单键',
+        "usage": '{"task_id":"bg-1","ops":[{"op":"keys","key":"ctrl+c"}]} 单键',
         "counter": "一次多键或整段文本（分次或 type）",
     },
     "screenshot": {
-        "usage": '{"task_id":"bg-1","op":"screenshot"} 截图直接返回图片',
+        "usage": '{"task_id":"bg-1","ops":[{"op":"screenshot"}]} 截图直接返回图片',
         "counter": "另存截图文件再 read_image（截图结果本身就是图片）；截桌面传 screen=true",
     },
     "click": {
-        "usage": ('{"task_id":"bg-1","op":"click","x":"center","y":"50%",'
-                  '"count":2} 点击后自动返回截图图片'),
-        "counter": "屏幕绝对坐标 / 把截图坐标当屏幕坐标",
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"click","x":120,'
+                  '"y":80,"count":2}]} 点击后自动返回截图图片'),
+        "counter": ("屏幕绝对坐标 / 把截图坐标当屏幕坐标 / 用 center、50%、"
+                    "top+5 等语义坐标（只接受截图像素整数）"),
     },
     "move": {
-        "usage": ('{"task_id":"bg-1","op":"move","x":100,"y":80} '
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"move","x":100,"y":80}]} '
                   '只移光标，操作后自动返回截图图片'),
         "counter": "代替 click/hover（不会点击/悬停）",
     },
     "hover": {
-        "usage": ('{"task_id":"bg-1","op":"hover","x":"center","y":"top+5"} '
-                  '悬停后自动返回截图图片'),
-        "counter": "当点击用（悬停不按下）",
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"hover","x":120,'
+                  '"y":80}]} 悬停后自动返回截图图片'),
+        "counter": "当点击用（悬停不按下）；用语义坐标（只接受像素整数）",
     },
     "drag": {
-        "usage": ('{"task_id":"bg-1","op":"drag","to_x":200,"to_y":120} '
-                  '起点省略=窗口中心，操作后自动返回截图图片'),
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"drag","to_x":200,'
+                  '"to_y":120}]} 起点省略=窗口中心，操作后自动返回截图图片'),
         "counter": "漏 to_x/to_y 或只给一半起点",
     },
     "scroll": {
-        "usage": ('{"task_id":"bg-1","op":"scroll","direction":"down",'
-                  '"amount":5} 滚动后自动返回截图图片'),
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"scroll","direction":"down",'
+                  '"amount":5}]} 滚动后自动返回截图图片'),
         "counter": "移动/点击（只滚轮）；amount≤100",
     },
     "key": {
-        "usage": ('{"task_id":"bg-1","op":"key","key":"ctrl+shift+s"} '
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"key","key":"ctrl+shift+s"}]} '
                   '按键后自动返回截图图片'),
         "counter": "输整段文本（用 type）",
     },
     "type": {
-        "usage": ('{"task_id":"bg-1","op":"type","text":"hello",'
-                  '"newline":true} 输入后自动返回截图图片'),
+        "usage": ('{"task_id":"bg-1","ops":[{"op":"type","text":"hello",'
+                  '"newline":true}]} 输入后自动返回截图图片'),
         "counter": "终端输入命令（用 stdin）；以为默认带回车",
     },
     "release": {
-        "usage": '{"op":"release"} 无需 task_id',
+        "usage": '{"ops":[{"op":"release"}]} 无需 task_id',
         "counter": "传 task_id 想续命/重启任务",
     },
 }
@@ -125,6 +133,101 @@ def _render_op_guide() -> str:
     return "\n".join(lines)
 
 
+def _step_properties(INPUT_OPS: tuple) -> dict[str, Any]:
+    """``ops`` 数组元素的参数定义（op 自身 + 该 op 的参数 + 任务级可覆盖键）。"""
+    return {
+        "op": {
+            "type": "string",
+            "enum": ["read", "wait_all", "kill", "stdin",
+                     "close_stdin", "keys", "screenshot",
+                     *INPUT_OPS],
+            "description": "要执行的操作（见功能描述）",
+        },
+        "task_id": {
+            "type": "string",
+            "description": "该 op 的后台任务 ID（bg-xxx；缺省继承顶层 task_id）",
+        },
+        "timeout": {
+            "type": "number",
+            "description": "wait_all 超时秒数（缺省继承顶层 timeout）",
+        },
+        "max_lines": {
+            "type": "integer",
+            "description": "read 最多返回行数（缺省继承顶层 max_lines）",
+        },
+        "text": {
+            "type": "string",
+            "description": "输入文本（stdin/type 用；支持 Unicode）",
+        },
+        "newline": {
+            "type": "boolean",
+            "description": "stdin/type 末尾是否追加换行（stdin 默认 true）",
+        },
+        "encoding": {
+            "type": "string",
+            "description": "stdin 文本编码（默认 utf-8；GBK 控制台传 gbk）",
+        },
+        "key": {
+            "type": "string",
+            "description": "按键名（如 ctrl+c / f5 / esc / a，支持组合键）",
+        },
+        "window": {
+            "type": "string",
+            "description": "窗口选择器（缺省 main；active/#N/title:子串）",
+        },
+        "crop": {
+            "type": "string",
+            "description": "只截窗口内区域 x,y,width,height（原点为整窗左上角）",
+        },
+        "screen": {
+            "type": ["boolean", "string", "number"],
+            "description": "整屏/多显示器截取（true / primary / 序号；可省 task_id）",
+        },
+        "x": {
+            "type": ["number", "string"],
+            "description": "窗口内 X 坐标（截图像素整数；不接受 center/50% 等语义值）",
+        },
+        "y": {
+            "type": ["number", "string"],
+            "description": "窗口内 Y 坐标（截图像素整数；不接受 top/50% 等语义值）",
+        },
+        "button": {
+            "type": "string",
+            "enum": ["left", "right", "middle"],
+            "description": "鼠标按钮：left（默认）/ right / middle",
+        },
+        "count": {
+            "type": "number",
+            "description": "点击次数（默认 1；2 = 双击）",
+        },
+        "direction": {
+            "type": "string",
+            "enum": ["up", "down", "left", "right"],
+            "description": "滚动方向：up / down（默认）/ left / right",
+        },
+        "amount": {
+            "type": "number",
+            "description": "滚动量（默认 3，上限 100）",
+        },
+        "from_x": {
+            "type": ["number", "string"],
+            "description": "拖动起点 X（像素整数；省略时从窗口中心开始）",
+        },
+        "from_y": {
+            "type": ["number", "string"],
+            "description": "拖动起点 Y（像素整数；省略时从窗口中心开始）",
+        },
+        "to_x": {
+            "type": ["number", "string"],
+            "description": "拖动终点 X（像素整数，必填）",
+        },
+        "to_y": {
+            "type": ["number", "string"],
+            "description": "拖动终点 Y（像素整数，必填）",
+        },
+    }
+
+
 def build_bash_opt_schema() -> dict[str, Any]:
     """构建 bash_opt 的 OpenAI function schema（每次调用返回全新 dict）。"""
     INPUT_OPS = _input_ops()
@@ -133,20 +236,28 @@ def build_bash_opt_schema() -> dict[str, Any]:
         "function": {
             "name": "bash_opt",
             "description": (
-                "按 task_id 操作后台 bash 任务或 GUI。read 为增量读取：读后清空、"
+                "按 task_id 操作后台 bash 任务或 GUI：ops 为操作数组（至少 1 项，"
+                "每项 {\"op\":\"...\", ...该 op 参数}，按顺序执行、某项失败即停），"
+                "始终返回 results 列表（每项含 op / ok，单 op 也包在 results 里，"
+                "失败项带 error）。**ops 能一起操作强制一起操作**：无依赖的多个 op"
+                "（如 click+type、click+type+key、screenshot+read、多个 read）"
+                "必须合并进同一次调用的 ops 数组一次执行，禁止拆成多次 bash_opt "
+                "调用逐个 op；只有后一步参数依赖前一步返回的截图/结果时才分次调用。"
+                "read 为增量读取：读后清空、"
                 "立即返回、不接管任务生命周期（默认最后 1000 行，max_lines=0 "
                 "不限）；wait_all（无需 task_id）任一后台 bash 完成即返回所有"
                 "任务（已完成给 stdout/stderr/returncode 并移除，未完成给 "
                 "status=running 与实时输出，任务继续运行；timeout 默认 300、"
                 "0 不限）；kill 杀进程树并校验残留。GUI 只有"
                 "光标、截图、键盘：window 选目标窗口（缺省 main，可 #N/title:"
-                "子串），坐标以窗口截图左上角为原点，支持 center/50%/center+20 "
-                "等语义值；截图不保存文件、直接作为图片随结果返回（可 "
-                "crop/screen）；GUI 窗口输入 op（click/move/hover/drag/scroll/"
-                "key/type）操作完成后自动截图并返回图片（固定截目标窗口），"
-                "release 除外。GUI 流程例："
+                "子串），坐标只接受截图像素整数（原点窗口截图左上角；center/50%/"
+                "top+5 等语义坐标按输入参数非法拒绝）；截图不保存文件、直接作为"
+                "图片随结果返回（可 crop/screen）；GUI 窗口输入 op（click/move/"
+                "hover/drag/scroll/key/type）操作完成后自动截图并返回图片（固定截"
+                "目标窗口），release 除外。GUI 流程例："
                 "bash({\"command\": \"notepad.exe\", \"timeout\": -1}) 启动取得 "
-                "task_id → bash_opt({\"task_id\": \"bg-1\", \"op\": \"screenshot\"}) "
+                "task_id → bash_opt({\"task_id\": \"bg-1\", \"ops\": [{\"op\": "
+                "\"screenshot\"}]}) "
                 "截图并直接看到图片 → click/type 操作（每次操作后自动返回截图）→ "
                 "wait_all 或 kill 结束。反例：bash 不带 timeout=-1（负数）启动 GUI（start "
                 "立即返回、进程脱离任务，bash_opt 找不到窗口）。"
@@ -159,93 +270,25 @@ def build_bash_opt_schema() -> dict[str, Any]:
                         "type": "string",
                         "description": "后台任务 ID（bg-xxx）；wait_all / release 与 screen 截图可省略",
                     },
-                    "op": {
-                        "type": "string",
-                        "enum": ["read", "wait_all", "kill", "stdin",
-                                 "close_stdin", "keys", "screenshot",
-                                 *INPUT_OPS],
-                        "description": "要执行的操作（见功能描述）",
+                    "ops": {
+                        "type": "array",
+                        "description": "按顺序执行的操作数组（至少 1 项；每项 {\"op\":\"...\", ...该 op 参数}，某项失败即停）",
+                        "items": {
+                            "type": "object",
+                            "properties": _step_properties(INPUT_OPS),
+                            "required": ["op"],
+                        },
                     },
                     "timeout": {
                         "type": "number",
-                        "description": "超时秒数（wait_all 默认 300，0 不限）",
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "输入文本（stdin/type 用；支持 Unicode）",
-                    },
-                    "newline": {
-                        "type": "boolean",
-                        "description": "stdin/type 末尾是否追加换行（stdin 默认 true）",
-                    },
-                    "encoding": {
-                        "type": "string",
-                        "description": "stdin 文本编码（默认 utf-8；GBK 控制台传 gbk）",
+                        "description": "wait_all 超时秒数（默认 300，0 不限）；ops 元素可覆盖",
                     },
                     "max_lines": {
                         "type": "integer",
-                        "description": "read 最多返回行数（默认 1000；0 不按行截断）",
-                    },
-                    "key": {
-                        "type": "string",
-                        "description": "按键名（如 ctrl+c / f5 / esc / a，支持组合键）",
-                    },
-                    "window": {
-                        "type": "string",
-                        "description": "窗口选择器（缺省 main；active/#N/title:子串）",
-                    },
-                    "crop": {
-                        "type": "string",
-                        "description": "只截窗口内区域 x,y,width,height（原点为整窗左上角）",
-                    },
-                    "screen": {
-                        "type": ["boolean", "string", "number"],
-                        "description": "整屏/多显示器截取（true / primary / 序号；可省 task_id）",
-                    },
-                    "x": {
-                        "type": ["number", "string"],
-                        "description": "窗口内 X 坐标（像素或 center/left/right/50%/center+20）",
-                    },
-                    "y": {
-                        "type": ["number", "string"],
-                        "description": "窗口内 Y 坐标（像素或 center/top/bottom/50%/center+20）",
-                    },
-                    "button": {
-                        "type": "string",
-                        "enum": ["left", "right", "middle"],
-                        "description": "鼠标按钮：left（默认）/ right / middle",
-                    },
-                    "count": {
-                        "type": "number",
-                        "description": "点击次数（默认 1；2 = 双击）",
-                    },
-                    "direction": {
-                        "type": "string",
-                        "enum": ["up", "down", "left", "right"],
-                        "description": "滚动方向：up / down（默认）/ left / right",
-                    },
-                    "amount": {
-                        "type": "number",
-                        "description": "滚动量（默认 3，上限 100）",
-                    },
-                    "from_x": {
-                        "type": ["number", "string"],
-                        "description": "拖动起点 X（省略时从窗口中心开始）",
-                    },
-                    "from_y": {
-                        "type": ["number", "string"],
-                        "description": "拖动起点 Y（省略时从窗口中心开始）",
-                    },
-                    "to_x": {
-                        "type": ["number", "string"],
-                        "description": "拖动终点 X（必填）",
-                    },
-                    "to_y": {
-                        "type": ["number", "string"],
-                        "description": "拖动终点 Y（必填）",
+                        "description": "read 最多返回行数（默认 1000；0 不按行截断）；ops 元素可覆盖",
                     },
                 },
-                "required": ["op"],
+                "required": ["ops"],
             },
         },
     }

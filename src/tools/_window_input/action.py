@@ -17,27 +17,19 @@
 动作数据类保留少量内部字段（长按 / 连按 / 平滑 / 投递方式 / 按键阶段等）作为
 后端固定策略的默认值：它们不再作为工具参数暴露，调用方无法修改。
 
-坐标语义：以**窗口截图左上角**为原点（与 ``op=screenshot`` 产物一致），
+坐标口径：以**窗口截图左上角**为原点（与 ``op=screenshot`` 产物一致），
 单位像素；``click`` / ``scroll`` 省略坐标时默认窗口中心；越界坐标报错。
 
-坐标取值除像素整数外，还支持**语义值**（无需读图算像素）：
-
-  - 关键字 ``center`` / ``middle``：该轴中点；``left`` / ``top``：0；
-    ``right`` / ``bottom``：该轴最大像素（尺寸 - 1）；
-  - 百分比 ``50%`` / ``25%``：按该轴尺寸比例取值（自动夹到有效范围）；
-  - 基准偏移 ``center+20`` / ``left+20`` / ``right-10`` / ``bottom-30``：
-    以中点 / 起点 / 终点为基准再加减像素（结果自动夹到有效范围）。
-
-语义值在**注入时**按目标窗口实际尺寸解析（``resolve_point`` /
-``validate_point``），因此同一个动作既可以用于不同尺寸的窗口，也不受
-截图与输入之间窗口缩放的影响；像素整数保持原语义不变。
+坐标取值**只接受像素整数**（或纯数字字符串，>= 0）。语义坐标（``center`` /
+``middle`` / ``top`` / ``bottom`` / ``50%`` / ``center+20`` / ``top+5`` 等）
+一律按参数非法拒绝（见 :func:`parse_coordinate`）——先 ``screenshot`` 看
+截图，再按截图像素定位。
 
 动作是冻结（frozen）数据类，可安全共享与单测。
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Mapping, Union
 
@@ -152,98 +144,60 @@ DEFAULT_KEY_PHASE = "press"
 #: ``key`` 动作的内部固定重复次数（工具参数不再暴露连按）。
 DEFAULT_KEY_REPEAT = 1
 
-# ── 坐标语义值（免读图算像素） ───────────────────────────
+# ── 坐标解析（只接受像素整数） ──────────────────────────
 
-#: 语义坐标关键字 → 轴比例：0.0 = 轴起点，1.0 = 轴终点（尺寸 - 1）
-COORD_KEYWORDS: dict[str, float] = {
-    "left": 0.0, "top": 0.0,
-    "center": 0.5, "middle": 0.5, "centre": 0.5,
-    "right": 1.0, "bottom": 1.0,
-}
-
-#: 百分比坐标（``50%`` / ``12.5 %``）
-_PERCENT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*%\s*$")
-
-#: 基准 + 像素偏移（``center+20`` / ``left+20`` / ``right-10`` / ``bottom-30``）：
-#: 基准可以是中点（center/middle/centre）、起点（left/top）或终点（right/bottom）。
-_ANCHOR_OFFSET_RE = re.compile(
-    r"^(?P<anchor>center|middle|centre|left|right|top|bottom)"
-    r"\s*(?P<offset>[+-]\s*\d+(?:\.\d+)?)$"
-)
-
-#: 坐标语义值的说明文本（错误提示与 schema 共用）
+#: 坐标说明文本（错误提示与 schema 共用）：只接受截图像素整数
 COORD_HELP = (
-    "像素整数（>= 0）、'center'、'left'/'right'/'top'/'bottom'、百分比 '50%'、"
-    "中心偏移 'center+20'/'center-20'，或基准偏移 'left+20'/'right-10'/"
-    "'top+5'/'bottom-30'"
+    "像素整数（>= 0，原点为窗口截图左上角）；"
+    "不接受 'center' / '50%' / 'center+20' / 'top+5' 等语义坐标"
 )
 
+#: 语义坐标被拒绝时给模型的行动建议（先看截图再按像素定位）
+_COORD_ACTION_HINT = "先 op=screenshot 看截图，再按截图像素整数定位"
 
-def parse_coordinate(value: Any, size: int, *, label: str = "坐标") -> int:
-    """把坐标值解析为该轴上的像素位置。
 
-    支持像素整数（或数字字符串）、语义关键字 / 百分比 / 相对中心偏移
-    （见 :data:`COORD_KEYWORDS`）。关键字与百分比按 ``size`` 换算并夹到
-    ``[0, size - 1]``；像素整数原样返回（是否越界由调用方校验）。
+def _invalid_coord(label: str, value: Any) -> str:
+    """非法坐标的统一错误提示（模型可据此自纠）。"""
+    return (f"{label} 取值非法: {value!r}。只接受{COORD_HELP}；"
+            f"{_COORD_ACTION_HINT}")
+
+
+def parse_coordinate(value: Any, *, label: str = "坐标") -> int:
+    """把坐标值解析为像素位置（只接受像素整数，语义坐标一律拒绝）。
 
     Args:
-        value: 坐标值（int / 数字字符串 / 语义关键字）。
-        size: 该轴尺寸（像素，需 > 0）。
+        value: 坐标值（int 或纯数字字符串，>= 0）。
         label: 错误提示用的名称。
 
+    Returns:
+        像素坐标（int）；是否越界由调用方校验（``_validate_point``）。
+
     Raises:
-        ActionError: 取值无法识别，或轴尺寸非法。
+        ActionError: 不是像素整数（含 ``'center'`` / ``'50%'`` / ``'top+5'``
+            等语义坐标）或为负数。
     """
-    if size <= 0:
-        raise ActionError(f"窗口尺寸非法，无法解析{label}: {size}")
     if isinstance(value, bool):
-        raise ActionError(f"{label} 取值非法: {value!r}。支持 {COORD_HELP}")
+        raise ActionError(_invalid_coord(label, value))
     if isinstance(value, int):
-        return value
-    text = str(value).strip()
-    if not text:
-        raise ActionError(f"{label} 不能为空（支持 {COORD_HELP}）")
-    try:
-        return int(text, 10)
-    except ValueError:
-        pass
-    lowered = text.lower()
-    anchor = COORD_KEYWORDS.get(lowered)
-    if anchor is not None:
-        return _axis_pixels(_anchor_position(lowered, size), size)
-    percent = _PERCENT_RE.match(text)
-    if percent is not None:
-        return _axis_pixels(size * float(percent.group(1)) / 100.0, size)
-    offset = _ANCHOR_OFFSET_RE.match(lowered)
-    if offset is not None:
-        base = _anchor_position(offset.group("anchor"), size)
-        return _axis_pixels(base + float(offset.group("offset")), size)
-    raise ActionError(
-        f"{label} 取值无法识别: {value!r}。支持 {COORD_HELP}"
-    )
-
-
-def _anchor_position(keyword: str, size: int) -> float:
-    """语义基准在轴上的像素位置：起点 ``0``、终点 ``size - 1``、中点 ``size // 2``。"""
-    ratio = COORD_KEYWORDS[keyword]
-    if ratio <= 0.0:
-        return 0.0
-    if ratio >= 1.0:
-        return float(size - 1)
-    return float(size // 2)
-
-
-def _axis_pixels(position: float, size: int) -> int:
-    """把浮点位置夹到该轴的有效像素范围（``0..size-1``）。"""
-    return max(0, min(int(round(position)), size - 1))
+        pixel = value
+    else:
+        text = str(value).strip()
+        if not text:
+            raise ActionError(f"{label} 不能为空（只接受{COORD_HELP}）")
+        try:
+            pixel = int(text, 10)
+        except ValueError:
+            raise ActionError(_invalid_coord(label, value)) from None
+    if pixel < 0:
+        raise ActionError(f"{label} 不能为负数（{pixel}）。只接受{COORD_HELP}")
+    return pixel
 
 
 @dataclass(frozen=True)
 class Point:
     """窗口内像素坐标（原点为窗口截图左上角）。
 
-    ``x`` / ``y`` 也接受语义坐标值（``'center'`` / ``'50%'`` / ``'center+20'``）：
-    构建动作时原样保留，注入时由 :func:`resolve_point` 按窗口实际尺寸解析。
+    ``x`` / ``y`` 为截图像素整数；语义坐标一律拒绝（见 :func:`parse_coordinate`）。
     """
 
     x: int | str
@@ -255,7 +209,7 @@ class Point:
 
 @dataclass(frozen=True)
 class MoveAction:
-    """鼠标移动：移动到窗口内坐标 ``x`` / ``y``（支持语义值）。
+    """鼠标移动：移动到窗口内坐标 ``x`` / ``y``（截图像素整数）。
 
     ``dx`` / ``dy`` / ``duration`` / ``steps`` / ``relative_event`` 等字段是
     后端历史能力的内部默认值（相对移动 / 平滑移动），工具参数已不再暴露，
@@ -528,9 +482,8 @@ def _window_arg(params: Mapping[str, Any]) -> str:
 def _point_args(params: Mapping[str, Any], *, label: str = "坐标") -> Point | None:
     """取可选的 (x, y) 点：都缺省返回 None，只给一个报错。
 
-    坐标接受像素整数与语义值（``'center'`` / ``'50%'`` / ``'center+20'``，见
-    :func:`parse_coordinate`）：构建阶段只做格式校验，实际解析在注入时按
-    窗口尺寸完成（窗口可能被缩放，提前算好的像素会失准）。
+    坐标只接受截图像素整数（见 :func:`parse_coordinate`，语义坐标按参数
+    非法拒绝）；越界校验在注入时按目标窗口实际尺寸完成。
     """
     x = _raw(params, "x")
     y = _raw(params, "y")
@@ -543,39 +496,20 @@ def _point_args(params: Mapping[str, Any], *, label: str = "坐标") -> Point | 
 
 
 def _coord_arg(params: Mapping[str, Any], name: str, *,
-               label: str | None = None) -> int | str | None:
-    """取坐标参数：数字（含数字字符串）转为整数并校验非负，语义值原样保留。
+               label: str | None = None) -> int | None:
+    """取坐标参数：只接受像素整数（或纯数字字符串），其余一律报参数非法。
 
     Raises:
-        ActionError: 取值为负数、类型非法，或语义值无法识别。
+        ActionError: 取值为负数、类型非法，或为语义坐标（``'center'`` /
+            ``'50%'`` / ``'top+5'`` 等，工具不再支持语义坐标）。
     """
     raw = _raw(params, name)
     if raw is None:
         return None
     name = label or name
-    if isinstance(raw, bool):
-        raise ActionError(f"{name} 取值非法: {raw!r}。支持 {COORD_HELP}")
-    if isinstance(raw, int):
-        if raw < 0:
-            raise ActionError(
-                f"{name} 不能为负数（{raw}）。像素坐标需 >= 0；相对中心偏移请用 "
-                f"'center+20' / 'center-20'"
-            )
-        return raw
-    text = str(raw).strip()
-    if not text:
+    if isinstance(raw, str) and not raw.strip():
         return None
-    try:
-        value = int(text, 10)
-    except ValueError:
-        parse_coordinate(text, 1000, label=name)  # 仅格式校验（尺寸在注入时确定）
-        return text
-    if value < 0:
-        raise ActionError(
-            f"{name} 不能为负数（{value}）。像素坐标需 >= 0；相对中心偏移请用 "
-            f"'center+20' / 'center-20'"
-        )
-    return value
+    return parse_coordinate(raw, label=name)
 
 
 # ── 动作构建 ────────────────────────────────────────────
@@ -707,11 +641,10 @@ def resolve_point(x: int | str | None, y: int | str | None,
                   width: int, height: int, *, label: str = "坐标") -> Point:
     """把可选坐标解析为窗口内的绝对点（缺省取窗口中心），并做越界校验。
 
-    坐标支持像素整数与语义值（``'center'`` / ``'50%'`` / ``'center+20'``），
-    语义值按 ``width`` / ``height`` 换算后夹到有效范围。
+    坐标只接受截图像素整数（语义坐标按参数非法拒绝）。
 
     Raises:
-        ActionError: 窗口尺寸非法、只给一个坐标、坐标取值无法识别或越界。
+        ActionError: 窗口尺寸非法、只给一个坐标、坐标不是像素整数或越界。
     """
     if width <= 0 or height <= 0:
         raise ActionError(f"窗口尺寸非法，无法定位{label}: {width}x{height}")
@@ -720,8 +653,8 @@ def resolve_point(x: int | str | None, y: int | str | None,
     if x is None or y is None:
         raise ActionError(f"{label}必须同时提供 x 与 y（当前 x={x!r}, y={y!r}）")
     resolved = Point(
-        parse_coordinate(x, width, label=f"{label} x"),
-        parse_coordinate(y, height, label=f"{label} y"),
+        parse_coordinate(x, label=f"{label} x"),
+        parse_coordinate(y, label=f"{label} y"),
     )
     _validate_point(resolved, width, height, label=label)
     return resolved
@@ -729,16 +662,16 @@ def resolve_point(x: int | str | None, y: int | str | None,
 
 def validate_point(point: Point, width: int, height: int,
                    *, label: str = "坐标") -> Point:
-    """校验点落在窗口内，返回解析后的点（语义坐标按窗口尺寸换算）。
+    """校验点落在窗口内，返回解析后的点（只接受像素整数，语义坐标拒绝）。
 
     Raises:
-        ActionError: 窗口尺寸非法、坐标取值无法识别或点越界。
+        ActionError: 窗口尺寸非法、坐标不是像素整数或点越界。
     """
     if width <= 0 or height <= 0:
         raise ActionError(f"窗口尺寸非法，无法定位{label}: {width}x{height}")
     resolved = Point(
-        parse_coordinate(point.x, width, label=f"{label} x"),
-        parse_coordinate(point.y, height, label=f"{label} y"),
+        parse_coordinate(point.x, label=f"{label} x"),
+        parse_coordinate(point.y, label=f"{label} y"),
     )
     _validate_point(resolved, width, height, label=label)
     return resolved
@@ -812,7 +745,6 @@ def describe_action(action: InputAction) -> dict:
 __all__ = [
     "BUTTONS",
     "COORD_HELP",
-    "COORD_KEYWORDS",
     "ClickAction",
     "DEFAULT_BUTTON",
     "DEFAULT_CLICK_COUNT",

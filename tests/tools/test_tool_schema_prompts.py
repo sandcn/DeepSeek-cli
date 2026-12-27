@@ -29,6 +29,12 @@ _DESC_LIMIT = 550
 #: ``bash_opt`` 需逐 op 给出「用法例 + 反例」（15 个 op），且 GUI 窗口输入
 #: op 的用法例统一演示「操作完成后自动返回截图图片」，正文自然更长；这是
 #: 模型最容易用错 op 的工具，提词收益高于同等长度的其它描述。
+#: 2026-12（用户需求）：`op` 删除改为 `ops` 对象数组（15 个 op 的用法例统一
+#: 包进 ops 数组 + 顺序执行 / 失败即停 / results 列表契约说明，约 +280 字符，
+#: 当前 2339），预算相应上调（仍为防回涨硬上限）。
+#: 2026-12（用户需求）：`ops` 能一起操作强制一起操作（无依赖的多个 op 必须合并
+#: 进同一次调用的 ops 数组，约 +140 字符）+ 坐标只接受截图像素整数（语义坐标
+#: 拒绝说明与用法例改像素坐标，约 +65 字符），当前 2542，预算同步上调。
 #: ``bash`` 需声明「后台任务一定要用 bash_opt 清理」及其跨工具示例（bash 启动
 #: → bash_opt wait_all/kill 收尾），比原「转后台后可用 bash_opt 操作」多约 220
 #: 字符；这条规则缺失时后台进程会被弃置或用 `kill <pid>` 清理不净。
@@ -42,7 +48,7 @@ _DESC_LIMIT = 550
 #: （约 +70 字符，当前 672）；再补 op=wait_msg（子代理等待收件箱消息、必须
 #: 显式正数 timeout，主版/子代理版各 +69/+100 字符，当前 741/577）——op 清单
 #: 类工具说明随 op 与行为说明增长，预算相应上调（仍为防回涨硬上限）。
-_DESC_LIMITS = {"bash": 820, "bash_opt": 2200, "blender": 900, "subagent_opt": 800}
+_DESC_LIMITS = {"bash": 820, "bash_opt": 2700, "blender": 900, "subagent_opt": 800}
 
 #: 全部工具 function.description 总字符上限（示例化后留余量）。
 #: 2026-10-24（用户需求）：文件 / 目录类工具统一补「不得用 bash 替代」正反例，
@@ -55,7 +61,12 @@ _DESC_LIMITS = {"bash": 820, "bash_opt": 2200, "blender": 900, "subagent_opt": 8
 #: 总预算同步上调（8321，留余量取 8400）；再补 send_msg 仅子代理可用 /
 #: wait·wait_all 读取子代理消息说明（约 +70 字符，当前合计 8391）；再补
 #: op=wait_msg 说明（合计 8460，总预算同步上调到 8500，留余量）。
-_TOTAL_DESC_LIMIT = 8500
+#: 2026-12（用户需求）：``bash_opt`` 的 ``op`` 改为 ``ops`` 对象数组（用法例
+#: 与结果契约说明 +279 字符，合计 8760），总预算同步上调到 8900（留余量）。
+#: 2026-12（用户需求）：``bash_opt`` 再补「ops 能一起操作强制一起操作」与
+#: 「坐标只接受截图像素整数」（+203 字符，合计 8963），总预算同步上调到
+#: 9200（留余量）。
+_TOTAL_DESC_LIMIT = 9200
 
 #: 参数 description 字符上限（功能短语 + 默认值/边界/示例值）
 _PARAM_DESC_LIMIT = 80
@@ -110,6 +121,10 @@ def test_every_tool_description_has_example() -> None:
         if name == "bash_opt":
             # GUI 流程示例跨工具：先用 bash(timeout=-1) 启动程序，再操作 GUI。
             allowed |= {"command"}
+            # ops 数组元素内的 op 与 op 参数（描述中的示例会出现）
+            allowed |= set(
+                function["parameters"]["properties"]["ops"]["items"]["properties"]
+            )
         if name == "bash":
             # 后台任务清理示例跨工具：bash 启动取得 task_id，再用 bash_opt
             # 的 op=wait_all / op=kill 收尾（见「一定要用 bash_opt 清理」契约）。
@@ -154,16 +169,24 @@ def test_key_parameter_contracts() -> None:
 
 
 def test_bash_opt_schema_keeps_ops_and_op_list() -> None:
-    """GUI 能力只保留光标操作、截图与键盘输入；其余 op 必须消失。"""
+    """op 参数删除改为 ops 对象数组；GUI 能力只保留光标 / 截图 / 键盘输入。"""
     schema = build_bash_opt_schema()
     function = schema["function"]
-    assert function["parameters"]["required"] == ["op"]
+    params = function["parameters"]
+    assert params["required"] == ["ops"]
 
-    props = function["parameters"]["properties"]
-    for key in ("task_id", "op", "timeout", "window",
-                "crop", "screen", "x", "y", "button", "count",
-                "direction", "amount", "from_x", "from_y", "to_x", "to_y"):
-        assert key in props
+    props = params["properties"]
+    assert "op" not in props
+    assert set(props) == {"task_id", "ops", "timeout", "max_lines"}
+    ops = props["ops"]
+    assert ops["type"] == "array"
+    assert ops["items"]["required"] == ["op"]
+    item_props = ops["items"]["properties"]
+    for key in ("op", "task_id", "timeout", "max_lines", "text", "newline",
+                "encoding", "key", "window", "crop", "screen", "x", "y",
+                "button", "count", "direction", "amount",
+                "from_x", "from_y", "to_x", "to_y"):
+        assert key in item_props
     # 已移除的 GUI 能力 / 调参项不得再暴露参数（path 已移除：截图不保存文件）
     for key in ("allow_hidden", "actions", "element", "window_action",
                 "clipboard_action", "template", "query", "macro", "times",
@@ -172,9 +195,9 @@ def test_bash_opt_schema_keeps_ops_and_op_list() -> None:
                 "duration", "steps", "method", "phase", "repeat",
                 "relative_event", "hold_keys", "keys", "buttons",
                 "dx", "dy", "modifiers", "path"):
-        assert key not in props
+        assert key not in item_props
 
-    enum = props["op"]["enum"]
+    enum = item_props["op"]["enum"]
     for op in (
         "read", "wait_all", "kill", "stdin", "close_stdin", "keys", "screenshot",
         "release", "click", "move", "hover", "drag", "scroll", "key", "type",
@@ -186,11 +209,19 @@ def test_bash_opt_schema_keeps_ops_and_op_list() -> None:
         assert op not in enum
 
     # op 说明收敛为一句，op 清单放在功能描述中
-    assert props["op"]["description"].startswith("要执行的操作")
-    assert "见功能描述" in props["op"]["description"]
+    assert item_props["op"]["description"].startswith("要执行的操作")
+    assert "见功能描述" in item_props["op"]["description"]
     description = function["description"]
     for op in ("read", "wait_all", "kill", "release", "click", "type"):
         assert op in description
+    # 新契约：ops 数组顺序执行、失败即停、结果统一包在 results 列表里
+    assert "ops" in description and "results" in description
+    assert "失败即停" in description
+    # 2026-12（用户需求）：ops 能一起操作强制一起操作；坐标只接受像素整数
+    assert "ops 能一起操作强制一起操作" in description
+    assert "同一次调用" in description and "禁止拆成多次" in description
+    assert "只接受截图像素整数" in description
+    assert "语义坐标" in description and "拒绝" in description
 
     json.dumps(schema, ensure_ascii=False)
 
@@ -199,7 +230,7 @@ def test_bash_opt_op_guide_has_usage_and_counterexample_per_op() -> None:
     """每个 op 都要有可照抄的用法例与一条反例，并真正渲染进模型可见描述。"""
     schema = build_bash_opt_schema()
     function = schema["function"]
-    enum = function["parameters"]["properties"]["op"]["enum"]
+    enum = function["parameters"]["properties"]["ops"]["items"]["properties"]["op"]["enum"]
     description = function["description"]
 
     # 顺序与 op 枚举一致（模型按同一顺序阅读），且不遗漏任何 op
@@ -297,14 +328,23 @@ def test_tool_selection_guidance_present() -> None:
 def test_bash_opt_param_guide() -> None:
     """bash_opt 的关键参数要说明取值形态与默认值（而非只给一个名词）。"""
     props = _schemas()["bash_opt"]["function"]["parameters"]["properties"]
+    item_props = props["ops"]["items"]["properties"]
 
-    assert "#N" in props["window"]["description"]
-    assert "center" in props["x"]["description"]
-    assert "x,y,width,height" in props["crop"]["description"]
-    assert "true" in props["screen"]["description"]
-    assert "双击" in props["count"]["description"]
-    assert "left" in props["button"]["description"]
-    assert "up" in props["direction"]["description"]
+    assert "#N" in item_props["window"]["description"]
+    # 2026-12（用户需求）：坐标只接受截图像素整数，语义坐标明确不接受
+    x_desc = item_props["x"]["description"]
+    y_desc = item_props["y"]["description"]
+    assert "像素整数" in x_desc
+    assert "不接受" in x_desc and "center" in x_desc and "50%" in x_desc
+    assert "像素整数" in y_desc
+    assert "不接受" in y_desc and "top" in y_desc and "50%" in y_desc
+    assert "像素整数" in item_props["from_x"]["description"]
+    assert "像素整数" in item_props["to_y"]["description"]
+    assert "x,y,width,height" in item_props["crop"]["description"]
+    assert "true" in item_props["screen"]["description"]
+    assert "双击" in item_props["count"]["description"]
+    assert "left" in item_props["button"]["description"]
+    assert "up" in item_props["direction"]["description"]
 
 
 def test_key_function_contracts_after_trimming() -> None:

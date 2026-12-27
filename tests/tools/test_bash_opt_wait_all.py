@@ -66,8 +66,13 @@ async def _finish_after(rec: dict, delay: float, *, stdout: str,
 
 
 async def _run(func: BashOptFunc, agent: _FakeAgent) -> dict:
+    """执行并返回 ``results[0]``（wait_all 逐项结果项）。"""
     func.set_agent(agent)
-    return json.loads(await func.execute())
+    return json.loads(await func.execute())["results"][0]
+
+
+def _wait_all(timeout=None, **kwargs) -> BashOptFunc:
+    return BashOptFunc(ops=[{"op": "wait_all"}], timeout=timeout, **kwargs)
 
 
 # ── schema / 参数面 ──────────────────────────────────────
@@ -75,7 +80,8 @@ async def _run(func: BashOptFunc, agent: _FakeAgent) -> dict:
 
 def test_wait_removed_and_wait_all_in_schema() -> None:
     props = build_bash_opt_schema()["function"]["parameters"]["properties"]
-    enum = props["op"]["enum"]
+    item_props = props["ops"]["items"]["properties"]
+    enum = item_props["op"]["enum"]
     assert "wait" not in enum
     assert "wait_all" in enum
     assert "wait" not in OP_GUIDE
@@ -86,12 +92,12 @@ def test_wait_removed_and_wait_all_in_schema() -> None:
 
 def test_display_params_wait_all_omits_task_id() -> None:
     assert BashOptFunc.display_params(
-        {"op": "wait_all", "task_id": "bg-1"}) == "'wait_all'"
+        {"task_id": "bg-1", "ops": [{"op": "wait_all"}]}) == "'wait_all'"
 
 
 @pytest.mark.asyncio
 async def test_op_wait_returns_unknown() -> None:
-    func = BashOptFunc(op="wait", task_id="bg-1")
+    func = BashOptFunc(ops=[{"op": "wait"}], task_id="bg-1")
     func.set_agent(_FakeAgent())
     text = await func.execute()
     assert "未知操作: wait" in text
@@ -103,8 +109,9 @@ async def test_op_wait_returns_unknown() -> None:
 
 @pytest.mark.asyncio
 async def test_wait_all_empty_table_without_task_id() -> None:
-    payload = await _run(BashOptFunc(op="wait_all", timeout=1), _FakeAgent())
+    payload = await _run(_wait_all(timeout=1), _FakeAgent())
     assert payload == {
+        "op": "wait_all", "ok": True,
         "count": 0, "completed": 0, "running": 0, "timed_out": False,
         "tasks": [],
     }
@@ -116,7 +123,7 @@ async def test_wait_all_ignores_task_id() -> None:
     agent = _FakeAgent()
     agent._background_tasks["bg-1"] = _make_rec(done=True, stdout="ok\n", returncode=0)
     payload = await _run(
-        BashOptFunc(op="wait_all", task_id="sa-xyz", timeout=1), agent)
+        _wait_all(task_id="sa-xyz", timeout=1), agent)
     assert payload["count"] == 1
     assert payload["completed"] == 1
     assert payload["tasks"][0]["task_id"] == "bg-1"
@@ -134,10 +141,10 @@ async def test_wait_all_returns_all_immediately_when_any_completed() -> None:
     agent._background_tasks["bg-done"] = done_rec
     agent._background_tasks["bg-run"] = running_rec
     try:
-        func = BashOptFunc(op="wait_all", timeout=30)
+        func = _wait_all(timeout=30)
         # 已有完成任务 → 不等待（运行中任务还要跑 30 秒，超时 30 秒也远大于测试时限）
         payload = json.loads(await asyncio.wait_for(
-            _execute(func, agent), timeout=5))
+            _execute(func, agent), timeout=5))["results"][0]
     finally:
         running_rec["task"].cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -184,13 +191,13 @@ async def test_wait_all_waits_for_first_completion_and_returns_all() -> None:
     agent._background_tasks["bg-slow"] = slow
     try:
         payload = await asyncio.wait_for(
-            _execute(BashOptFunc(op="wait_all", timeout=10), agent), timeout=5)
+            _execute(_wait_all(timeout=10), agent), timeout=5)
     finally:
         slow["task"].cancel()
         with pytest.raises(asyncio.CancelledError):
             await slow["task"]
 
-    payload = json.loads(payload)
+    payload = json.loads(payload)["results"][0]
     assert payload["completed"] == 1
     assert payload["running"] == 1
     assert payload["timed_out"] is False
@@ -219,7 +226,7 @@ async def test_wait_all_timeout_keeps_running_tasks() -> None:
         recs.append(rec)
     try:
         payload = json.loads(await _execute(
-            BashOptFunc(op="wait_all", timeout=0.05), agent))
+            _wait_all(timeout=0.05), agent))["results"][0]
     finally:
         for rec in recs:
             rec["task"].cancel()
@@ -249,10 +256,11 @@ async def test_wait_all_without_background_table_returns_empty() -> None:
     class _NoTableAgent:
         pass
 
-    func = BashOptFunc(op="wait_all", timeout=1)
+    func = _wait_all(timeout=1)
     func.set_agent(_NoTableAgent())
-    payload = json.loads(await func.execute())
+    payload = json.loads(await func.execute())["results"][0]
     assert payload == {
+        "op": "wait_all", "ok": True,
         "count": 0, "completed": 0, "running": 0, "timed_out": False,
         "tasks": [],
     }
@@ -270,9 +278,9 @@ async def test_wait_all_removes_completed_without_remove_method() -> None:
         "task": None, "done": True, "result": "", "status": "completed",
         "stdout": "ok\n", "stderr": "", "returncode": 0,
     }
-    func = BashOptFunc(op="wait_all", timeout=1)
+    func = _wait_all(timeout=1)
     func.set_agent(agent)
-    payload = json.loads(await func.execute())
+    payload = json.loads(await func.execute())["results"][0]
     assert payload["completed"] == 1
     assert payload["tasks"][0]["stdout"] == "ok\n"
     assert "bg-1" not in agent._background_tasks
@@ -287,7 +295,7 @@ async def test_wait_all_completed_judged_by_done_only(monkeypatch) -> None:
         done=True, stdout="ok\n", returncode=0)
     monkeypatch.setattr(
         BashOptFunc, "_task_windows_alive", staticmethod(lambda rec: True))
-    payload = await _run(BashOptFunc(op="wait_all", timeout=1), agent)
+    payload = await _run(_wait_all(timeout=1), agent)
     assert payload["completed"] == 1
     assert payload["running"] == 0
     assert payload["tasks"][0]["status"] == "completed"
@@ -303,7 +311,7 @@ async def test_wait_all_running_output_keeps_tail_lines() -> None:
     agent._background_tasks["bg-1"] = rec
     try:
         payload = json.loads(await _execute(
-            BashOptFunc(op="wait_all", timeout=0.05, max_lines=2), agent))
+            _wait_all(timeout=0.05, max_lines=2), agent))["results"][0]
     finally:
         rec["task"].cancel()
         with pytest.raises(asyncio.CancelledError):

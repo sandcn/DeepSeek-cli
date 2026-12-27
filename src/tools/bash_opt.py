@@ -1,9 +1,17 @@
 """
-bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
+bash_opt — 按 task_id 顺序执行 ops 中的后台 bash / GUI 操作
 
 配合 bash 工具后台模式（timeout 给负数立即后台，或超时自动转后台）使用。bash 后台启动后返回
 {"task_id": "bg-xxx", "status": "running"}，大模型可据此用 bash_opt 工具
-按 task_id 操作：
+按 task_id 操作。
+
+参数形态：``ops`` 是操作数组（原 ``op`` 参数已删除），每项是
+``{"op": "...", ...该 op 自己的参数}``，按数组顺序逐个执行，某项失败即停
+（后续项不再执行）；顶层只保留任务级参数（task_id / timeout / max_lines），
+元素内同名键可覆盖。无论 1 项还是多项，结果一律返回
+``{"results": [{"op": "...", "ok": true/false, ...}, ...]}``（失败项带
+``error``，成功纯文本结果放 ``text``，JSON 结果平铺原字段）。
+支持的 op：
 
 - op=read   读取后台命令**当前已产生**的全部输出并清空缓冲，立即返回（不等待完成）
 - op=wait_all  等待任意一个后台 bash 任务完成即返回**所有**后台 bash 任务
@@ -32,14 +40,14 @@ bash_opt — 按 task_id 操作后台 bash 任务或 GUI 窗口
 1. ``bash({"command": "notepad.exe", "timeout": -1})`` → 返回
    ``{"task_id": "bg-xxx", "status": "running"}``。窗口创建有延迟，
    screenshot / 输入 op 会自动等待窗口出现（约 5 秒）；
-2. ``bash_opt({"task_id": "bg-xxx", "op": "screenshot"})``
+2. ``bash_opt({"task_id": "bg-xxx", "ops": [{"op": "screenshot"}]})``
    → 截图直接作为图片随结果返回（与 read_image 相同的图片块，不保存文件），
    按截图左上角像素坐标定位控件；
-3. ``bash_opt({"task_id": "bg-xxx", "op": "click", "x": 120, "y": 80})`` /
-   ``bash_opt({"task_id": "bg-xxx", "op": "type", "text": "hello"})``
-   逐步操作；每次输入注入完成后自动截图并随结果返回图片，可直接复核；
-4. 结束：``bash_opt({"task_id": "bg-xxx", "op": "kill"})`` 终止程序，
-   或 ``bash_opt({"op": "wait_all"})`` 取所有后台任务结果。
+3. ``bash_opt({"task_id": "bg-xxx", "ops": [{"op": "click", "x": 120, "y": 80}, {"op": "type", "text": "hello"}]})``
+   可一次顺序执行多个 op（每项带自己的参数）；每次输入注入完成后自动截图
+   并随结果返回图片，可直接复核；
+4. 结束：``bash_opt({"task_id": "bg-xxx", "ops": [{"op": "kill"}]})`` 终止程序，
+   或 ``bash_opt({"ops": [{"op": "wait_all"}]})`` 取所有后台任务结果。
 
 GUI 能力只保留三类：**鼠标 / 光标操作、截图、键盘输入**。
 
@@ -55,12 +63,14 @@ GUI 能力只保留三类：**鼠标 / 光标操作、截图、键盘输入**。
                   长按留下的悬空状态）。除 release 外，输入注入完成后都会
                   自动截取目标窗口并随结果返回图片（无需 path 参数）
 
-坐标语义（输入 op 通用）：x / y 除像素整数外，还支持语义值——'center' /
-'middle'、'left' / 'right' / 'top' / 'bottom'、百分比 '50%'、偏移写法
-'center+20' / 'center-20' / 'left+20' / 'right-10' / 'top+5' / 'bottom-30'
-（基准 + 像素偏移，自动夹到窗口内）；语义值在注入时按窗口实际尺寸换算，
-窗口被缩放也不失准。坐标原点为**窗口截图左上角**（与 op=screenshot 产物
-一致，便于「先截图看清界面，再按像素点操作」）。
+坐标口径（输入 op 通用）：x / y **只接受截图像素整数**（>= 0），原点为
+**窗口截图左上角**（与 op=screenshot 产物一致，便于「先截图看清界面，
+再按截图像素点操作」）；'center' / '50%' / 'center+20' / 'top+5' 等语义
+坐标一律按输入参数非法拒绝。
+
+多个操作能合并时**必须合并进同一次调用的 ops 数组**（如 click + type、
+click + type + key）：无依赖的多个 op 一次顺序执行，禁止拆成多次调用逐个
+op；仅当后一步参数依赖前一步返回的截图 / 结果时才分次调用。
 
 read 为**增量读取**：后台任务运行期间的每一行输出都会累积到内部缓冲，
 每次 read 取走当前全部累积内容并清空，适合实时观察长时任务（编译/下载/
@@ -125,6 +135,16 @@ logger = logging.getLogger(__name__)
 _INPUT_OPS_LITERAL: tuple[str, ...] = (
     "click", "move", "hover", "drag", "scroll", "key", "type", "release",
 )
+
+
+class _ToolError(str):
+    """标记为「错误结果」的工具返回文本（仍是 str，兼容既有文本消费与断言）。
+
+    bash_opt 的成功结果也常以 ``(`` 开头的说明文本返回（如「(已向后台任务 …
+    发送 stdin 输入…)」），不能仅凭括号前缀判定错误；各 op 的错误出口统一
+    返回本类型，``_execute_single_op`` 据此给出 ``ok=False``，供「出错即停」
+    与 results 项标记使用。
+    """
 
 
 def _screenshot_api():
@@ -339,35 +359,54 @@ class BashOptFunc(Func):
 
     @classmethod
     def display_params(cls, arguments: dict, max_len: int = 80) -> str:
-        op = arguments.get("op", "")
+        """ops 参数摘要（单 op 沿用原展示格式；多 op 以逗号连接各 op 名）。"""
+        ops = arguments.get("ops")
+        task_id = arguments.get("task_id") or ""  # 防御 None（模型传 null）
+        if isinstance(ops, dict):
+            ops = [ops]
+        if not isinstance(ops, list):
+            ops = []
+        steps = [item for item in ops if isinstance(item, dict)]
+        if len(steps) == 1:
+            return cls._step_display(steps[0], task_id)
+        names = ",".join(str(item.get("op") or "") for item in steps)
+        display = f"{names} {task_id}" if task_id else names
+        if not display:
+            return ""
+        return f"'{cls._sanitize_display(display)}'"
+
+    @classmethod
+    def _step_display(cls, step: dict, default_task_id: str = "") -> str:
+        """单个 op 元素的显示文本（沿用原单 op 的展示格式）。"""
+        op = str(step.get("op") or "")
         if op == "wait_all":
             # wait_all 批量操作所有后台任务，不使用 task_id（不展示它）
             return "'wait_all'"
-        task_id = arguments.get("task_id") or ""  # 防御 None（模型传 null）
+        task_id = step.get("task_id") or default_task_id
         extra = ""
         if op == "stdin":
-            extra = str(arguments.get("text", ""))
-            encoding = arguments.get("encoding")
+            extra = str(step.get("text", ""))
+            encoding = step.get("encoding")
             if encoding:
                 extra = (f"{extra} encoding={encoding}" if extra
                          else f"encoding={encoding}")
         elif op == "close_stdin":
             extra = "关闭 stdin"
         elif op == "keys":
-            extra = str(arguments.get("key", ""))
+            extra = str(step.get("key", ""))
         elif op == "screenshot":
-            crop = arguments.get("crop")
+            crop = step.get("crop")
             if crop:
                 extra = f"crop={crop}"
-            window = arguments.get("window")
+            window = step.get("window")
             if window:
                 extra = f"{extra} window={window}" if extra else f"window={window}"
-            screen = arguments.get("screen")
+            screen = step.get("screen")
             if screen:
                 extra = f"{extra} screen={screen}" if extra else f"screen={screen}"
         elif op in _INPUT_OPS_LITERAL:
-            extra = cls._input_display(op, arguments)
-            window = arguments.get("window")
+            extra = cls._input_display(op, step)
+            window = step.get("window")
             if window:
                 extra = f"{extra} window={window}" if extra else f"window={window}"
         display = f"{op} {task_id}"
@@ -405,67 +444,145 @@ class BashOptFunc(Func):
             return f"{arguments.get('button') or 'left'} {start}->{end}"
         return ""
 
-    def __init__(self, task_id: str = "", op: str = "", timeout=None,
-                 text: str | None = None, newline: bool | None = None,
-                 encoding: str | None = None, max_lines=None,
-                 key: str | None = None,
-                 crop: str | None = None,
-                 x=None, y=None, to_x=None, to_y=None,
-                 from_x=None, from_y=None,
-                 button: str | None = None, count=None,
-                 direction: str | None = None, amount=None,
-                 window: str | None = None, screen=None):
+    def __init__(self, task_id: str = "", ops=None, timeout=None,
+                 max_lines=None):
         super().__init__()
         # task_id 归一化（防御 None/缺失）：模型传 {"task_id": null} 时
         # from_args 把 None 传入（默认值不生效），后续 startswith 崩溃。
         self.task_id = task_id or ""
-        self.op = op
-        # timeout 仅对 wait_all 生效：省略/None → 按 op 取默认；<=0 → 无限等待。
-        # 使用 float 保留小数（如 0.5 秒短超时）。
-        self.timeout_given = timeout is not None
-        if timeout is None:
-            self.timeout = self._DEFAULT_WAIT_TIMEOUT
-        else:
-            try:
-                timeout = float(timeout)
-                # NaN 防御：NaN <= 0 恒为 False，会以 NaN 传入 asyncio.wait
-                # 导致行为未定义——按缺省超时处理
-                if math.isnan(timeout):
-                    timeout = self._DEFAULT_WAIT_TIMEOUT
-            except (TypeError, ValueError):
-                timeout = self._DEFAULT_WAIT_TIMEOUT
-            # inf（+∞）归一化为无限等待（None）：asyncio.wait 对 inf 超时
-            # 的 deadline 计算不可预期，显式映射为「无限」语义更安全
-            self.timeout = None if timeout <= 0 or math.isinf(timeout) else timeout
-        self.text = text
-        # newline 三态：None = 未指定（stdin 默认追加换行、type 默认原样）
-        self.newline = None if newline is None else bool(newline)
-        # stdin 文本编码（缺省 utf-8——与 bash 工具为子进程统一设置的 stdio
-        # 编码一致，Python / Node / PowerShell 都按 UTF-8 读 stdin）。
-        # 显式 encoding 始终优先（GBK 原生控制台程序传 'gbk'）。
-        self.encoding = self._normalize_encoding(encoding)
+        # ops 原始入参（对象数组：每项 {"op": "...", ...该 op 自己的参数}）。
+        # 执行期由 _parse_steps 解析校验，非法时返回可读错误。
+        self.ops = ops
+        # ── 任务级默认参数（ops 元素内同名键可覆盖） ──
+        self._base_task_id = self.task_id
+        # timeout 仅对 wait_all 生效：省略/None → 默认；<=0 → 无限等待。
+        self._base_timeout_given = timeout is not None
+        self._base_timeout = self._normalize_timeout(timeout)
         # read 的行数上限（默认 1000 行，与 bash 工具的 MAX_LINES 对齐）：
         # None = 默认；0 / 负数 = 不按行截断；非法值回退默认。
-        self.max_lines = self._normalize_max_lines(max_lines)
-        self.key = key
-        self.crop = crop
-        # ── 窗口输入参数（move/click/drag/scroll/key/type） ──
-        self.x = x
-        self.y = y
-        self.to_x = to_x
-        self.to_y = to_y
-        self.from_x = from_x
-        self.from_y = from_y
-        self.button = button
-        self.count = count
-        self.direction = direction
-        self.amount = amount
-        # ── 目标窗口选择（screenshot / 输入 op 通用）──
-        self.window = window
-        # ── 整屏 / 多显示器截取 ──
-        self.screen = screen      # 全屏 / 多显示器截取（true / 'primary' / 序号）
+        self._base_max_lines = self._normalize_max_lines(max_lines)
+        # ── 当前正在执行的 op 及其参数（每步 _apply_step 重置） ──
+        self.op = ""
+        self.timeout_given = self._base_timeout_given
+        self.timeout = self._base_timeout
+        self.max_lines = self._base_max_lines
+        self._reset_op_params()
 
     # ── 参数归一化 ───────────────────────────────────────
+
+    @classmethod
+    def _normalize_timeout(cls, timeout):
+        """归一化等待超时秒数：None/非法/NaN → 默认 300；<=0/Inf → None（无限）。
+
+        使用 float 保留小数（如 0.5 秒短超时）。inf（+∞）归一化为无限等待
+        （None）：asyncio.wait 对 inf 超时的 deadline 计算不可预期，显式映射
+        为「无限」语义更安全。
+        """
+        if timeout is None:
+            return cls._DEFAULT_WAIT_TIMEOUT
+        try:
+            value = float(timeout)
+        except (TypeError, ValueError):
+            return cls._DEFAULT_WAIT_TIMEOUT
+        # NaN 防御：NaN <= 0 恒为 False，会以 NaN 传入 asyncio.wait
+        # 导致行为未定义——按缺省超时处理
+        if math.isnan(value):
+            return cls._DEFAULT_WAIT_TIMEOUT
+        return None if value <= 0 or math.isinf(value) else value
+
+    def _reset_op_params(self) -> None:
+        """把当前 op 的参数重置为缺省值（每步执行前由 _apply_step 重新设置）。"""
+        self.text = None
+        # newline 三态：None = 未指定（stdin 默认追加换行、type 默认原样）
+        self.newline = None
+        # stdin 文本编码（缺省 utf-8——与 bash 工具为子进程统一设置的 stdio
+        # 编码一致，Python / Node / PowerShell 都按 UTF-8 读 stdin）。
+        self.encoding = self._normalize_encoding(None)
+        self.key = None
+        self.crop = None
+        # ── 窗口输入参数（move/click/drag/scroll/key/type） ──
+        self.x = None
+        self.y = None
+        self.to_x = None
+        self.to_y = None
+        self.from_x = None
+        self.from_y = None
+        self.button = None
+        self.count = None
+        self.direction = None
+        self.amount = None
+        # ── 目标窗口选择（screenshot / 输入 op 通用）──
+        self.window = None
+        # ── 整屏 / 多显示器截取 ──
+        self.screen = None
+
+    def _parse_steps(self) -> tuple[list[dict] | None, str | None]:
+        """解析并校验 ``ops``：必须是非空数组，每项是含 op 字符串的对象。
+
+        Returns:
+            ``(steps, error)``：成功时 error 为 None；非法时 steps 为 None、
+            error 为可读错误文本（如 ``(缺少 ops 参数：...)``）。
+        """
+        raw = self.ops
+        if raw is None:
+            return None, ("(缺少 ops 参数：需要 ops 数组，每项 "
+                          "{\"op\":\"...\", ...}，如 [{\"op\":\"screenshot\"}])")
+        if not isinstance(raw, list) or not raw:
+            if isinstance(raw, list):
+                return None, ("(ops 不能为空：至少提供 1 个 op 对象，如 "
+                              "[{\"op\":\"screenshot\"}])")
+            return None, (f"(ops 必须是数组：每项 {{\"op\":\"...\", ...}} 对象，"
+                          f"如 [{{\"op\":\"screenshot\"}}]；当前: "
+                          f"{type(raw).__name__})")
+        steps: list[dict] = []
+        for index, item in enumerate(raw, start=1):
+            if not isinstance(item, dict):
+                return None, (f"(ops 第 {index} 项必须是对象："
+                              f"{{\"op\":\"...\", ...}}，当前: {item!r})")
+            op_name = item.get("op")
+            if not isinstance(op_name, str) or not op_name.strip():
+                return None, (f"(ops 第 {index} 项缺少 op 字段（非空字符串），"
+                              f"如 {{\"op\":\"screenshot\"}})")
+            step = {key: value for key, value in item.items() if key != "op"}
+            step["op"] = op_name.strip()
+            steps.append(step)
+        return steps, None
+
+    def _apply_step(self, step: dict) -> None:
+        """把 ops 元素应用为「当前 op 状态」（任务级键覆盖顶层默认）。"""
+        self.op = str(step.get("op") or "")
+        self._reset_op_params()
+        # ── 任务级参数（元素内同名键优先；缺省继承顶层） ──
+        step_task_id = step.get("task_id")
+        self.task_id = (str(step_task_id) if step_task_id not in (None, "")
+                        else self._base_task_id)
+        if "timeout" in step:
+            self.timeout_given = step.get("timeout") is not None
+            self.timeout = self._normalize_timeout(step.get("timeout"))
+        else:
+            self.timeout_given = self._base_timeout_given
+            self.timeout = self._base_timeout
+        self.max_lines = (self._normalize_max_lines(step.get("max_lines"))
+                          if "max_lines" in step else self._base_max_lines)
+        # ── 该 op 自己的参数 ──
+        self.text = step.get("text")
+        newline = step.get("newline")
+        self.newline = None if newline is None else bool(newline)
+        self.encoding = self._normalize_encoding(step.get("encoding"))
+        self.key = step.get("key")
+        self.crop = step.get("crop")
+        self.window = step.get("window")
+        self.screen = step.get("screen")
+        self.x = step.get("x")
+        self.y = step.get("y")
+        self.to_x = step.get("to_x")
+        self.to_y = step.get("to_y")
+        self.from_x = step.get("from_x")
+        self.from_y = step.get("from_y")
+        self.button = step.get("button")
+        self.count = step.get("count")
+        self.direction = step.get("direction")
+        self.amount = step.get("amount")
 
     @classmethod
     def _normalize_encoding(cls, encoding) -> str:
@@ -500,10 +617,11 @@ class BashOptFunc(Func):
     # ── execute ──────────────────────────────────────────
 
     async def execute(self) -> str:
-        """按 task_id 和 op 操作后台 bash 任务，返回结果字符串。
+        """按 ops 顺序执行后台 bash / GUI 操作，返回 results JSON。
 
         统一异常兜底：任何未预期的内部错误都转为可读文本（并记日志），
-        避免异常穿透到工具框架、导致整轮对话失败。
+        避免异常穿透到工具框架、导致整轮对话失败；返回形态与正常结果一致
+        （``{"results": [...]}``）。
         """
         try:
             return await self._execute_inner()
@@ -511,10 +629,88 @@ class BashOptFunc(Func):
             raise
         except Exception as exc:  # noqa: BLE001 - 工具层统一兜底
             logger.exception("bash_opt 执行异常 op=%s task=%s", self.op, self.task_id)
-            return f"(bash_opt 内部错误（op={self.op}）: {exc})"
+            error = f"(bash_opt 内部错误（op={self.op}）: {exc})"
+            return self._serialize_results(
+                [self._error_item(self.op, error)], task_id=self._base_task_id)
 
     async def _execute_inner(self) -> str:
-        """按 task_id 和 op 操作后台 bash 任务，返回结果字符串。
+        """解析 ops 并顺序执行，组装 ``{"results": [...]}`` 结果。
+
+        ★ 每个元素是 ``{"op": "...", ...该 op 自己的参数}``，按数组顺序执行；
+        某项失败（返回 ``_ToolError`` 或抛异常）即停止后续项。
+        ★ 无论 1 项还是多项，结果都包在 ``results`` 列表里（含单个 op）；
+        每项含 ``op`` / ``ok``，失败项带 ``error``，纯文本成功结果放
+        ``text``，JSON 结果平铺原字段。
+        ★ 多模态图片块（screenshot / GUI 输入后的自动截图）按执行顺序合并
+        进同一个 ``result_blocks``（首个 text 块为整个 results 文本）。
+        """
+        # 每次执行前重置多模态结果（同一 Func 实例可能被多次调用，避免旧
+        # 图片块残留被执行链路误包装为本次结果——与 read_image 同一约定）。
+        self.result_blocks = None
+        steps, error = self._parse_steps()
+        if error is not None:
+            return self._serialize_results(
+                [], error=error, task_id=self._base_task_id)
+        results: list[dict] = []
+        image_blocks: list[dict] = []
+        for step in steps:
+            self._apply_step(step)
+            self.result_blocks = None
+            text, ok = await self._execute_single_op()
+            results.append(self._result_item(self.op, text, ok))
+            if self.result_blocks:
+                image_blocks.extend(
+                    block for block in self.result_blocks
+                    if isinstance(block, dict) and block.get("type") != "text"
+                )
+            if not ok:
+                # 出错即停：后续 op 不再执行（结果里保留已执行项与失败项）
+                break
+        text = self._serialize_results(results, task_id=self._base_task_id)
+        if image_blocks:
+            self.result_blocks = [{"type": "text", "text": text}, *image_blocks]
+        return text
+
+    @staticmethod
+    def _serialize_results(results: list[dict], *,
+                           task_id: str = "", error: str | None = None) -> str:
+        """把逐项结果序列化为 ``{"task_id"?, "results": [...], "error"?}``。"""
+        payload: dict = {}
+        if task_id:
+            payload["task_id"] = task_id
+        payload["results"] = results
+        if error is not None:
+            payload["error"] = str(error)
+        return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _error_item(op: str, error: str) -> dict:
+        """失败项（``ok=False`` + ``error`` 文本）。"""
+        return {"op": op, "ok": False, "error": str(error)}
+
+    @classmethod
+    def _result_item(cls, op: str, text: str, ok: bool) -> dict:
+        """单个 op 的结果项：成功 JSON 结果平铺字段，纯文本放 ``text``。"""
+        if not ok:
+            return cls._error_item(op, text)
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            item = dict(data)
+            item["op"] = op
+            item["ok"] = True
+            return item
+        return {"op": op, "ok": True, "text": str(text)}
+
+    @staticmethod
+    def _err(message: str) -> tuple[str, bool]:
+        """校验 / 分派阶段的错误出口（返回 ``(_ToolError, False)``）。"""
+        return _ToolError(message), False
+
+    async def _execute_single_op(self) -> tuple[str, bool]:
+        """执行当前 op（校验 + 分派），返回 ``(结果文本, 是否成功)``。
 
         ★ 并非所有 op 都依赖后台任务：release 与具体进程 / 窗口无关；
         wait_all 批量操作所有后台 bash 任务（不使用 task_id）；screenshot 在
@@ -522,24 +718,21 @@ class BashOptFunc(Func):
         结束的 task_id），不再被任务生命周期绑死；其余 op 仍要求有效的
         ``bg-xxx`` 记录，并给出与「任务不存在 / 已结束」相符的提示。
         """
-        # 每次执行前重置多模态结果（同一 Func 实例可能被多次调用，避免旧
-        # 图片块残留被执行链路误包装为本次结果——与 read_image 同一约定）。
-        self.result_blocks = None
         agent = getattr(self, 'agent', None)
         if agent is None:
-            return "(后台任务操作需要关联 Agent 上下文，当前未关联)"
+            return self._err("(后台任务操作需要关联 Agent 上下文，当前未关联)")
         background_tasks = getattr(agent, "_background_tasks", None)
         if background_tasks is None:
             # 无需任务的 op（release / wait_all / screen 截图）不依赖该表；
             # 其余 op 仍要求已关联 Agent 的后台任务上下文。
             if not self._can_run_without_task():
-                return "(后台任务操作需要关联 Agent 上下文，当前未关联)"
+                return self._err("(后台任务操作需要关联 Agent 上下文，当前未关联)")
             background_tasks = {}
 
         supported_ops = ("read", "wait_all", "kill", "stdin", "close_stdin",
                          "keys", "screenshot", *_INPUT_OPS_LITERAL)
         if self.op not in supported_ops:
-            return f"(未知操作: {self.op}。支持: {'/'.join(supported_ops)})"
+            return self._err(f"(未知操作: {self.op}。支持: {'/'.join(supported_ops)})")
 
         taskless = self._can_run_without_task()
 
@@ -549,25 +742,29 @@ class BashOptFunc(Func):
         #   不该操作；误传时直接提示走 subagent_opt。
         #   无需任务的 op 不受此前缀约束（它们本就与任务无关）。
         if self.task_id and not self.task_id.startswith("bg-") and not taskless:
-            return (f"(错误：task_id 必须是 bash 后台启动（timeout=-1）返回的 "
-                    f"'bg-xxx' 格式 ID，当前: {self.task_id}。"
-                    f"subagent 后台任务请用 subagent_opt 操作)")
+            return self._err(
+                f"(错误：task_id 必须是 bash 后台启动（timeout=-1）返回的 "
+                f"'bg-xxx' 格式 ID，当前: {self.task_id}。"
+                f"subagent 后台任务请用 subagent_opt 操作)")
 
         rec = (background_tasks.get(self.task_id)
                if self.task_id and self.task_id.startswith("bg-") else None)
         if rec is None and not taskless:
             if not self.task_id:
-                return (f"(错误：op={self.op} 需要 task_id（bash timeout=-1 "
-                        f"返回的 'bg-xxx' 格式 ID）。subagent 后台任务请用 "
-                        f"subagent_opt 操作。无需任务的 op 只有 wait_all、"
-                        f"release 与 screen=… 的 screenshot)")
+                return self._err(
+                    f"(错误：op={self.op} 需要 task_id（bash timeout=-1 "
+                    f"返回的 'bg-xxx' 格式 ID）。subagent 后台任务请用 "
+                    f"subagent_opt 操作。无需任务的 op 只有 wait_all、"
+                    f"release 与 screen=… 的 screenshot)")
             reason = self._finished_reason(agent, self.task_id)
             if reason:
-                return (f"(后台任务 {self.task_id} 已结束：{reason}。"
-                        f"该任务已从后台任务表移除，无法再读取输出；"
-                        f"需要新的后台任务请用 bash timeout=-1 启动)")
-            return (f"(后台任务不存在: {self.task_id}。"
-                    f"请先用 bash timeout=-1 启动后台任务获取 task_id)")
+                return self._err(
+                    f"(后台任务 {self.task_id} 已结束：{reason}。"
+                    f"该任务已从后台任务表移除，无法再读取输出；"
+                    f"需要新的后台任务请用 bash timeout=-1 启动)")
+            return self._err(
+                f"(后台任务不存在: {self.task_id}。"
+                f"请先用 bash timeout=-1 启动后台任务获取 task_id)")
 
         # ★ 只有**接管型** op 才标记 managed_by_tool（见 _MANAGED_OPS 说明）：
         #   该任务的结果由大模型通过本工具主动获取（wait_all 拿到全部输出 /
@@ -580,24 +777,26 @@ class BashOptFunc(Func):
             rec["managed_by_tool"] = True
 
         if self.op == "read":
-            return await self._op_read(rec)
-        if self.op == "wait_all":
+            text = await self._op_read(rec)
+        elif self.op == "wait_all":
             # wait_all 是批量操作：不使用 task_id（传了也忽略），按所有后台
             # bash 任务汇总；在 _op_wait_all 内部把全部任务标为 managed_by_tool
-            return await self._op_wait_all(agent, background_tasks)
-        if self.op == "kill":
-            return await self._op_kill(agent, rec)
-        if self.op == "stdin":
-            return await self._op_stdin(rec)
-        if self.op == "close_stdin":
-            return await self._op_close_stdin(rec)
-        if self.op == "keys":
-            return await self._op_keys(rec)
-        if self.op == "screenshot":
-            return await self._op_screenshot(rec)
-        if self.op in _INPUT_OPS_LITERAL:
-            return await self._op_input(rec)
-        return f"(未知操作: {self.op}。支持: {'/'.join(supported_ops)})"
+            text = await self._op_wait_all(agent, background_tasks)
+        elif self.op == "kill":
+            text = await self._op_kill(agent, rec)
+        elif self.op == "stdin":
+            text = await self._op_stdin(rec)
+        elif self.op == "close_stdin":
+            text = await self._op_close_stdin(rec)
+        elif self.op == "keys":
+            text = await self._op_keys(rec)
+        elif self.op == "screenshot":
+            text = await self._op_screenshot(rec)
+        elif self.op in _INPUT_OPS_LITERAL:
+            text = await self._op_input(rec)
+        else:
+            return self._err(f"(未知操作: {self.op}。支持: {'/'.join(supported_ops)})")
+        return text, not isinstance(text, _ToolError)
 
     def _can_run_without_task(self) -> bool:
         """当前 op 是否可在没有后台任务记录时执行。
@@ -845,7 +1044,7 @@ class BashOptFunc(Func):
                         return_when=asyncio.FIRST_COMPLETED,
                     )
             except asyncio.CancelledError:
-                return "(等待后台任务被取消)"
+                return _ToolError("(等待后台任务被取消)")
             except Exception as e:
                 logger.debug("后台任务 wait_all 异常: %s", e)
             # 让出一轮事件循环：_promote_to_background 的完成回调（call_soon）
@@ -1003,9 +1202,10 @@ class BashOptFunc(Func):
         remaining_win = tuple(getattr(result, "remaining_win_pids", ()) or ())
         attempts = int(getattr(result, "attempts", 0) or 0)
         if getattr(result, "pid_reused", False):
-            return (f"(未杀死后台任务 {self.task_id}：记录的 PID "
-                    f"{getattr(result, 'pid', 0)} 已被系统复用"
-                    f"（创建时间不匹配），为避免误杀无关进程已跳过进程树杀)")
+            return _ToolError(
+                f"(未杀死后台任务 {self.task_id}：记录的 PID "
+                f"{getattr(result, 'pid', 0)} 已被系统复用"
+                f"（创建时间不匹配），为避免误杀无关进程已跳过进程树杀)")
         if not getattr(result, "verified", False):
             return (f"(已杀死后台任务 {self.task_id} 及其所有进程树"
                     f"（{attempts} 轮尝试，未做杀后校验）)")
@@ -1021,9 +1221,10 @@ class BashOptFunc(Func):
                 f"以下 Windows 进程仍存活: {', '.join(str(p) for p in remaining_win)}")
         if job_remaining:
             parts.append(f"Job 内仍有 {job_remaining} 个进程未退出")
-        return (f"(已尝试杀死后台任务 {self.task_id} 的进程树（{attempts} 轮），"
-                f"但校验时{'；'.join(parts)} —— 可能权限不足或处于"
-                f"不可中断状态，可稍后重试 op=kill 补杀)")
+        return _ToolError(
+            f"(已尝试杀死后台任务 {self.task_id} 的进程树（{attempts} 轮），"
+            f"但校验时{'；'.join(parts)} —— 可能权限不足或处于"
+            f"不可中断状态，可稍后重试 op=kill 补杀)")
 
     # ── op=stdin ─────────────────────────────────────────
 
@@ -1044,7 +1245,7 @@ class BashOptFunc(Func):
         任务统一在 PTY 中运行，因此换行自动用 ``\\r``，与真实键盘回车一致。
         """
         if self.text is None:
-            return "(stdin 操作需要 text 参数指定要发送的文本)"
+            return _ToolError("(stdin 操作需要 text 参数指定要发送的文本)")
         text = self.text if isinstance(self.text, str) else str(self.text)
         try:
             data = text.encode(self.encoding)
@@ -1055,14 +1256,16 @@ class BashOptFunc(Func):
                 newline = "\r" if rec.get("mode") == "pty" else "\n"
                 data += newline.encode(self.encoding)
         except LookupError:
-            return (f"(未知编码: {self.encoding}。请使用 Python 编码名，"
-                    f"如 utf-8 / gbk / cp936 / gb18030)")
+            return _ToolError(
+                f"(未知编码: {self.encoding}。请使用 Python 编码名，"
+                f"如 utf-8 / gbk / cp936 / gb18030)")
         except UnicodeEncodeError as exc:
-            return (f"(文本无法按编码 {self.encoding} 编码: {exc.reason}；"
-                    f"可改用 encoding='utf-8')")
+            return _ToolError(
+                f"(文本无法按编码 {self.encoding} 编码: {exc.reason}；"
+                f"可改用 encoding='utf-8')")
         ok, err = await self._write_to_task(rec, data)
         if not ok:
-            return err
+            return _ToolError(err)
         # ★ 登记输入回显（仅 Windows ConPTY）：ConPTY 无法关闭终端驱动的
         #   回显，读取端（bash._read_loop）按行尾匹配丢弃一次。POSIX 分支
         #   已在 openpty 后关闭 ECHO，剩下的都是程序真实输出——再登记会
@@ -1094,8 +1297,9 @@ class BashOptFunc(Func):
         """
         mode = rec.get("mode")
         if mode is None:
-            return (f"(后台任务 {self.task_id} 尚未就绪（进程句柄未建立），"
-                    f"请稍后重试)")
+            return _ToolError(
+                f"(后台任务 {self.task_id} 尚未就绪（进程句柄未建立），"
+                f"请稍后重试)")
         if mode == "pty":
             if rec.get("eot_sent"):
                 return (f"(已向后台任务 {self.task_id} 的 PTY 发送过 EOT；"
@@ -1114,7 +1318,7 @@ class BashOptFunc(Func):
         if mode == "pty":
             master_fd = rec.get("master_fd")
             if master_fd is None:
-                return (f"(后台任务 {self.task_id} 无 PTY 句柄，进程可能已结束)")
+                return _ToolError(f"(后台任务 {self.task_id} 无 PTY 句柄，进程可能已结束)")
             # Windows ConPTY 的 EOF 是 Ctrl+Z（\x1a）；POSIX PTY 是 Ctrl+D（\x04）
             eof_byte = b"\x1a" if os.name == "nt" else b"\x04"
             try:
@@ -1123,11 +1327,12 @@ class BashOptFunc(Func):
                     timeout=self._STDIN_CLOSE_TIMEOUT,
                 )
             except asyncio.TimeoutError:
-                return (f"(向后台任务 {self.task_id} 的 PTY 写入 EOT 超时"
-                        f"（{self._STDIN_CLOSE_TIMEOUT} 秒），进程可能已无响应；"
-                        f"可用 op=kill 终止)")
+                return _ToolError(
+                    f"(向后台任务 {self.task_id} 的 PTY 写入 EOT 超时"
+                    f"（{self._STDIN_CLOSE_TIMEOUT} 秒），进程可能已无响应；"
+                    f"可用 op=kill 终止)")
             except OSError as exc:
-                return (f"(向后台任务 {self.task_id} 的 PTY 写入 EOT 失败: {exc})")
+                return _ToolError(f"(向后台任务 {self.task_id} 的 PTY 写入 EOT 失败: {exc})")
             # ★ 不置 stdin_closed（2026-10-20 修复）：PTY 没有真正的 EOF，
             #   写入 EOT 只是一次按键模拟（ICANON 下还只在行首生效，行内有
             #   内容时只是刷新输入缓冲）。把它当成「stdin 已关闭」会永久
@@ -1143,11 +1348,11 @@ class BashOptFunc(Func):
                     f" op=stdin / op=keys 继续写入)")
 
         if mode != "pipe":
-            return f"(后台任务 {self.task_id} 写入模式异常: {mode})"
+            return _ToolError(f"(后台任务 {self.task_id} 写入模式异常: {mode})")
 
         stdin = rec.get("stdin_writer")
         if stdin is None:
-            return (f"(后台任务 {self.task_id} 无 stdin 管道（可能已关闭或进程已结束）)")
+            return _ToolError(f"(后台任务 {self.task_id} 无 stdin 管道（可能已关闭或进程已结束）)")
         try:
             stdin.close()
             wait_closed = getattr(stdin, "wait_closed", None)
@@ -1163,7 +1368,7 @@ class BashOptFunc(Func):
                     f"完成超时（{self._STDIN_CLOSE_TIMEOUT} 秒）；子进程通常已"
                     f"读到 EOF，可用 op=wait_all 确认状态)")
         except (OSError, RuntimeError, ValueError) as exc:
-            return (f"(关闭后台任务 {self.task_id} 的 stdin 失败: {exc})")
+            return _ToolError(f"(关闭后台任务 {self.task_id} 的 stdin 失败: {exc})")
         rec["stdin_closed"] = True
         rec["stdin_writer"] = None
         return (f"(已关闭后台任务 {self.task_id} 的 stdin（写端已关闭，子进程将"
@@ -1188,7 +1393,7 @@ class BashOptFunc(Func):
         也能操作纯命令行程序（编译 / 交互式 shell），无需模型先判断形态。
         """
         if self.key is None:
-            return "(keys 操作需要 key 参数指定按键，如 key='up' / key='ctrl_c')"
+            return _ToolError("(keys 操作需要 key 参数指定按键，如 key='up' / key='ctrl_c')")
         key_text = str(self.key)
         pid = rec.get("pid")
         window_pid = (pid if isinstance(pid, int) and not isinstance(pid, bool)
@@ -1205,15 +1410,17 @@ class BashOptFunc(Func):
         if ok:
             return message
         if window_failure is not None:
-            return (f"(按键发送失败：目标 GUI 窗口注入失败（{window_failure}）；"
-                    f"终端备选通道也不可用（{self._plain(message)}）")
+            return _ToolError(
+                f"(按键发送失败：目标 GUI 窗口注入失败（{window_failure}）；"
+                f"终端备选通道也不可用（{self._plain(message)}）")
         if message.startswith("(按键解析失败"):
             # 键名在终端不可用（错误提示已含「改用 op=key」），且无 GUI 窗口
-            return f"{message}（目标进程也没有可接收键盘输入的 GUI 窗口）"
-        return (f"(按键发送失败：目标进程既没有可接收键盘输入的 GUI 窗口，"
-                f"也没有可写入的终端句柄 —— {self._plain(message)}。"
-                f"若为 GUI 程序请等窗口出现后用 op=key 注入（可用 op=screenshot "
-                f"确认窗口状态）；纯命令行进程请确认已启动（可用 op=wait_all 查看状态）)")
+            return _ToolError(f"{message}（目标进程也没有可接收键盘输入的 GUI 窗口）")
+        return _ToolError(
+            f"(按键发送失败：目标进程既没有可接收键盘输入的 GUI 窗口，"
+            f"也没有可写入的终端句柄 —— {self._plain(message)}。"
+            f"若为 GUI 程序请等窗口出现后用 op=key 注入（可用 op=screenshot "
+            f"确认窗口状态）；纯命令行进程请确认已启动（可用 op=wait_all 查看状态）)")
 
     async def _probe_window_async(self, pid: int) -> bool:
         """探测目标进程是否有可接收键盘输入的 GUI 窗口（不阻塞事件循环）。
@@ -1373,9 +1580,10 @@ class BashOptFunc(Func):
         note = self._ended_task_note(rec)
         if note is None:
             return None
-        return (f"(后台任务 {self.task_id} {note}，无法{action}；"
-                f"可用 op=wait_all 查看最终输出，需要{action}请用 bash "
-                f"timeout=-1 重新启动程序并保持运行)")
+        return _ToolError(
+            f"(后台任务 {self.task_id} {note}，无法{action}；"
+            f"可用 op=wait_all 查看最终输出，需要{action}请用 bash "
+            f"timeout=-1 重新启动程序并保持运行)")
 
     @staticmethod
     def _image_capability_error(agent) -> str | None:
@@ -1399,8 +1607,9 @@ class BashOptFunc(Func):
         if model_supports_multimodal(model):
             return None
         shown = model if model else "<unknown>"
-        return (f"(当前模型 {shown!r} 未声明图像输入，无法返回截图图片；"
-                f"请在 /models 开启「多模态读图」或切换到支持图像输入的模型)")
+        return _ToolError(
+            f"(当前模型 {shown!r} 未声明图像输入，无法返回截图图片；"
+            f"请在 /models 开启「多模态读图」或切换到支持图像输入的模型)")
 
     @staticmethod
     def _store_capture_image(data: bytes) -> dict:
@@ -1454,30 +1663,31 @@ class BashOptFunc(Func):
         if not self._screen_requested():
             ended = self._ended_task_reply(rec, "截图")
             if ended:
-                return ended
+                return ended if isinstance(ended, _ToolError) else _ToolError(ended)
         capability_error = self._image_capability_error(
             getattr(self, "agent", None))
         if capability_error:
-            return capability_error
+            return (capability_error if isinstance(capability_error, _ToolError)
+                    else _ToolError(capability_error))
         shot = _screenshot_api()
         try:
             crop = self._resolve_crop()
         except shot.CropError as exc:
-            return f"(截图裁剪参数非法: {exc})"
+            return _ToolError(f"(截图裁剪参数非法: {exc})")
         try:
             info = await self._screenshot_target(
                 rec, crop=crop, window=self.window, screen=self.screen)
         except shot.MonitorError as exc:
-            return f"(截图失败: {exc})"
+            return _ToolError(f"(截图失败: {exc})")
         except (shot.SelectorError, shot.ScreenshotError,
                 shot.CropError, ValueError) as exc:
             scope = f"（window 选择器 {self.window!r}）" if self.window else ""
-            return f"(截图失败{scope}: {exc})"
+            return _ToolError(f"(截图失败{scope}: {exc})")
         try:
             stored = self._store_capture_image(info["data"])
         except Exception as exc:  # noqa: BLE001 - 工具层转可读错误
             logger.debug("截图附件存储失败", exc_info=True)
-            return f"(截图失败: 图片附件存储失败: {exc})"
+            return _ToolError(f"(截图失败: 图片附件存储失败: {exc})")
         result = info["result"]
         region = info["region"]
         payload: dict = {"task_id": self.task_id, "op": "screenshot"}
@@ -1706,25 +1916,28 @@ class BashOptFunc(Func):
         pid = rec.get("pid") if rec else None
         if pid is None and self.op != "release":
             if rec is None:
-                return (f"(错误：op={self.op} 需要 task_id（后台任务的进程句柄）；"
-                        f"只有 release 可以在没有任务时执行（全局释放按下的键 / "
-                        f"鼠标按钮）)")
-            return (f"(后台任务 {self.task_id} 尚无进程句柄（命令未就绪或已退出），"
-                    f"无法注入输入。可用 op=wait_all 查看任务状态)")
+                return _ToolError(
+                    f"(错误：op={self.op} 需要 task_id（后台任务的进程句柄）；"
+                    f"只有 release 可以在没有任务时执行（全局释放按下的键 / "
+                    f"鼠标按钮）)")
+            return _ToolError(
+                f"(后台任务 {self.task_id} 尚无进程句柄（命令未就绪或已退出），"
+                f"无法注入输入。可用 op=wait_all 查看任务状态)")
         winput = _window_input_api()
         try:
             action = self._build_input_action()
         except (winput.ActionError, ValueError) as exc:
-            return f"(输入参数非法: {exc})"
+            return _ToolError(f"(输入参数非法: {exc})")
         try:
             result = await self._send_input_with_retry(pid, action)
         except (winput.NoWindowError, winput.InputError) as exc:
             message = str(exc)
             if "客户区" in message:
-                return (f"(输入失败: {message}。该窗口没有可换算的客户区，无法投递"
-                        f"窗口消息鼠标坐标；可先让目标窗口取得前台（点击其窗口区域）"
-                        f"后用合成输入重试)")
-            return f"(输入失败: {message})"
+                return _ToolError(
+                    f"(输入失败: {message}。该窗口没有可换算的客户区，无法投递"
+                    f"窗口消息鼠标坐标；可先让目标窗口取得前台（点击其窗口区域）"
+                    f"后用合成输入重试)")
+            return _ToolError(f"(输入失败: {message})")
         # ★ GUI 输入 op 的自动截图：输入注入成功**之后**截目标窗口（同一
         #   window 选择器），图片随结果返回（不保存文件）。release 只释放
         #   全局按键 / 按钮，不产生截图。

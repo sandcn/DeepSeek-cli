@@ -61,11 +61,12 @@ def test_bash_opt_import_does_not_load_gui_modules() -> None:
 def test_schema_and_dispatch_still_expose_all_ops() -> None:
     """延迟导入后 schema 与操作分派仍完整（不可因引入常量而漏 op）。"""
     props = build_bash_opt_schema()["function"]["parameters"]["properties"]
-    assert "op" in props
+    assert "ops" in props
+    item_props = props["ops"]["items"]["properties"]
     supported = ("read", "wait_all", "kill", "stdin", "close_stdin",
                  "keys", "screenshot", *_INPUT_OPS_LITERAL)
     for op in supported:
-        assert op in props["op"]["enum"], f"schema 缺少 op={op}"
+        assert op in item_props["op"]["enum"], f"schema 缺少 op={op}"
 
 
 # ── 2. read_buffer 分块队列 ───────────────────────────────
@@ -78,7 +79,7 @@ def test_read_buffer_incremental_and_legacy_string() -> None:
         rec: dict = {"read_buffer": deque(), "read_buffer_len": 0}
         await bash._append_read_buffer(rec, "a\n")
         await bash._append_read_buffer(rec, "b\n")
-        func = BashOptFunc(task_id="bg-1", op="read")
+        func = BashOptFunc(task_id="bg-1", ops=[{"op": "read"}])
         payload = json.loads(await func._op_read(rec))
         assert payload["output"] == "a\nb\n"
         assert payload["total_lines"] == 2
@@ -106,7 +107,7 @@ def test_read_buffer_trim_keeps_tail_and_reports_dropped() -> None:
         total = sum(len(chunk) for chunk in rec["read_buffer"])
         assert total <= bash._READ_BUFFER_MAX_CHARS + bash._READ_BUFFER_TRIM_SLACK
         assert rec[bash.READ_BUFFER_DROPPED_KEY] > 0
-        func = BashOptFunc(task_id="bg-1", op="read", max_lines=0)
+        func = BashOptFunc(task_id="bg-1", ops=[{"op": "read"}], max_lines=0)
         payload = json.loads(await func._op_read(rec))
         assert payload["output"].endswith(line)
         assert payload["total_lines"] == total // 100

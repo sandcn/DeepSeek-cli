@@ -32,8 +32,12 @@ def _schema_props() -> dict:
     return build_bash_opt_schema()["function"]["parameters"]["properties"]
 
 
+def _schema_item_props() -> dict:
+    return _schema_props()["ops"]["items"]["properties"]
+
+
 def test_schema_only_exposes_retained_ops() -> None:
-    enum = set(_schema_props()["op"]["enum"])
+    enum = set(_schema_item_props()["op"]["enum"])
     assert enum == {
         "read", "wait_all", "kill", "stdin", "close_stdin", "keys", "screenshot",
         "click", "move", "hover", "drag", "scroll", "key", "type", "release",
@@ -41,11 +45,17 @@ def test_schema_only_exposes_retained_ops() -> None:
 
 
 def test_schema_parameter_surface_is_trimmed() -> None:
-    """参数只保留终端操作与光标 / 截图 / 键盘所必需的最小集。"""
-    assert set(_schema_props()) == {
-        # 终端 / 后台任务
-        "task_id", "op", "timeout", "text", "newline", "encoding",
-        "max_lines", "key",
+    """顶层只留任务级参数；op 及 op 参数全部在 ops 数组元素内。"""
+    params = build_bash_opt_schema()["function"]["parameters"]
+    assert params["required"] == ["ops"]
+    assert set(_schema_props()) == {"task_id", "ops", "timeout", "max_lines"}
+    assert params["properties"]["ops"]["type"] == "array"
+    assert params["properties"]["ops"]["items"]["required"] == ["op"]
+    assert set(_schema_item_props()) == {
+        # 操作与任务级可覆盖项
+        "op", "task_id", "timeout", "max_lines",
+        # 终端操作参数
+        "text", "newline", "encoding", "key",
         # 截图与目标窗口（截图不保存文件，不再有 path 参数）
         "crop", "screen", "window",
         # 光标操作
@@ -55,7 +65,7 @@ def test_schema_parameter_surface_is_trimmed() -> None:
 
 
 def test_removed_gui_params_not_exposed() -> None:
-    props = _schema_props()
+    props = _schema_item_props()
     for name in (
         "element", "window_action", "clipboard_action", "template", "query",
         "ocr_lang", "macro", "actions", "wait_for", "diff", "color", "boxes",
@@ -72,12 +82,15 @@ def test_removed_gui_params_not_exposed() -> None:
 def test_removed_params_are_ignored_by_from_args() -> None:
     """模型误传已删除的参数时只记录日志，不阻断执行（参数面已收敛）。"""
     func = BashOptFunc.from_args({
-        "op": "click", "task_id": "bg-1", "x": 1, "y": 2,
-        "hold": 3, "method": "message", "shot": True, "settle": 1,
+        "task_id": "bg-1",
+        "ops": [{"op": "click", "x": 1, "y": 2}],
+        "op": "click", "text": "old", "hold": 3, "method": "message",
+        "shot": True, "settle": 1,
     })
     assert isinstance(func, BashOptFunc)
     for name in ("hold", "method", "shot", "settle"):
         assert not hasattr(func, name)
+    func._apply_step({"op": "click", "x": 1, "y": 2})
     action = func._build_input_action()
     assert action.name == "click"
     assert action.x == 1 and action.y == 2
@@ -85,21 +98,25 @@ def test_removed_params_are_ignored_by_from_args() -> None:
 
 @pytest.mark.asyncio
 async def test_removed_op_returns_unknown_with_supported_list() -> None:
-    func = BashOptFunc(op="windows")
+    func = BashOptFunc(ops=[{"op": "windows"}])
     func.set_agent(_FakeAgent())
-    text = await func.execute()
-    assert "未知操作: windows" in text
-    assert "screenshot" in text
-    assert "click" in text
+    payload = json.loads(await func.execute())
+    item = payload["results"][0]
+    assert item["op"] == "windows" and item["ok"] is False
+    assert "未知操作: windows" in item["error"]
+    assert "screenshot" in item["error"]
+    assert "click" in item["error"]
 
 
 @pytest.mark.asyncio
 async def test_read_without_task_explains_requirement() -> None:
-    func = BashOptFunc(op="read", task_id="bg-missing")
+    func = BashOptFunc(ops=[{"op": "read"}], task_id="bg-missing")
     func.set_agent(_FakeAgent())
-    text = await func.execute()
-    assert "后台任务不存在" in text
-    assert "timeout=-1" in text
+    payload = json.loads(await func.execute())
+    item = payload["results"][0]
+    assert item["op"] == "read" and item["ok"] is False
+    assert "后台任务不存在" in item["error"]
+    assert "timeout=-1" in item["error"]
 
 
 # ── 截图：直接返回图片（不保存文件） ───────────────────────
@@ -251,15 +268,18 @@ async def test_screenshot_returns_image_block_without_saving_file(
     png_bytes = _png_bytes()
     _patch_capture(monkeypatch, png_bytes)
 
-    func = BashOptFunc(op="screenshot", task_id="bg-1")
+    func = BashOptFunc(ops=[{"op": "screenshot"}], task_id="bg-1")
     func.set_agent(_RunningTaskAgent())
     text = await func.execute()
 
     payload = json.loads(text)
-    assert "path" not in payload
-    assert payload["width"] == 800 and payload["height"] == 600
-    assert "图片" in payload["hint"]
-    assert "read_image" not in payload["hint"]
+    assert payload["task_id"] == "bg-1"
+    item = payload["results"][0]
+    assert item["op"] == "screenshot" and item["ok"] is True
+    assert "path" not in item
+    assert item["width"] == 800 and item["height"] == 600
+    assert "图片" in item["hint"]
+    assert "read_image" not in item["hint"]
 
     blocks = func.result_blocks
     assert blocks is not None and len(blocks) == 2
@@ -286,11 +306,13 @@ async def test_screenshot_rejected_when_model_cannot_view_images(monkeypatch) ->
         raise AssertionError("模型不支持图像输入时不应截图")
 
     monkeypatch.setattr(BashOptFunc, "_screenshot_target", fail_capture)
-    func = BashOptFunc(op="screenshot", task_id="bg-1")
+    func = BashOptFunc(ops=[{"op": "screenshot"}], task_id="bg-1")
     func.set_agent(_RunningTaskAgent())
-    text = await func.execute()
+    payload = json.loads(await func.execute())
 
-    assert "图像输入" in text
+    item = payload["results"][0]
+    assert item["ok"] is False
+    assert "图像输入" in item["error"]
     assert func.result_blocks is None
 
 
@@ -304,18 +326,21 @@ async def test_input_op_auto_screenshots_after_input(
     seen: dict = {}
     _patch_capture(monkeypatch, seen=seen)
 
-    func = BashOptFunc(op="click", task_id="bg-1", x="center", y="50%")
+    func = BashOptFunc(ops=[{"op": "click", "x": 120, "y": 80}],
+                       task_id="bg-1")
     func.set_agent(_RunningTaskAgent())
     text = await func.execute()
     payload = json.loads(text)
+    item = payload["results"][0]
 
-    shot = payload["screenshot"]
+    shot = item["screenshot"]
     assert "path" not in shot
     assert seen == {"crop": None, "window": None, "screen": None}
     # 输入结果本身不受影响
-    assert payload["action"] == "click"
-    assert payload["window_pid"] == 4242
-    assert "自动截图" in payload["hint"]
+    assert item["op"] == "click" and item["ok"] is True
+    assert item["action"] == "click"
+    assert item["window_pid"] == 4242
+    assert "自动截图" in item["hint"]
     # 图片块随结果返回（与 read_image 同一形态）
     blocks = func.result_blocks
     assert blocks is not None and len(blocks) == 2
@@ -334,12 +359,14 @@ async def test_input_op_release_does_not_screenshot(monkeypatch) -> None:
         raise AssertionError("release 不应截图")
 
     monkeypatch.setattr(BashOptFunc, "_screenshot_target", fail_capture)
-    func = BashOptFunc(op="release")
+    func = BashOptFunc(ops=[{"op": "release"}])
     func.set_agent(_RunningTaskAgent())
     payload = json.loads(await func.execute())
+    item = payload["results"][0]
 
-    assert "screenshot" not in payload
-    assert "screenshot_error" not in payload
+    assert item["op"] == "release" and item["ok"] is True
+    assert "screenshot" not in item
+    assert "screenshot_error" not in item
     assert func.result_blocks is None
 
 
@@ -353,13 +380,15 @@ async def test_input_op_screenshot_failure_keeps_input_result(monkeypatch) -> No
         raise ScreenshotError("窗口当前不可见")
 
     monkeypatch.setattr(BashOptFunc, "_screenshot_target", fail_capture)
-    func = BashOptFunc(op="key", task_id="bg-1", key="ctrl+s")
+    func = BashOptFunc(ops=[{"op": "key", "key": "ctrl+s"}], task_id="bg-1")
     func.set_agent(_RunningTaskAgent())
     payload = json.loads(await func.execute())
+    item = payload["results"][0]
 
-    assert "screenshot" not in payload
-    assert "窗口当前不可见" in payload["screenshot_error"]
-    assert payload["window_pid"] == 4242
+    assert item["ok"] is True
+    assert "screenshot" not in item
+    assert "窗口当前不可见" in item["screenshot_error"]
+    assert item["window_pid"] == 4242
     assert func.result_blocks is None
 
 
@@ -373,20 +402,22 @@ async def test_input_op_capability_error_keeps_input_result(monkeypatch) -> None
         raise AssertionError("模型不支持图像输入时不应截图")
 
     monkeypatch.setattr(BashOptFunc, "_screenshot_target", fail_capture)
-    func = BashOptFunc(op="type", task_id="bg-1", text="hello")
+    func = BashOptFunc(ops=[{"op": "type", "text": "hello"}], task_id="bg-1")
     func.set_agent(_RunningTaskAgent())
     payload = json.loads(await func.execute())
+    item = payload["results"][0]
 
-    assert "screenshot" not in payload
-    assert "图像输入" in payload["screenshot_error"]
-    assert payload["action"] == "type"
+    assert item["ok"] is True
+    assert "screenshot" not in item
+    assert "图像输入" in item["screenshot_error"]
+    assert item["action"] == "type"
     assert func.result_blocks is None
 
 
 @pytest.mark.asyncio
 async def test_capture_after_input_without_window_reports_error() -> None:
     """没有可截图窗口（rec=None）时返回可读提示而不是异常。"""
-    func = BashOptFunc(op="click", task_id="bg-1")
+    func = BashOptFunc(ops=[{"op": "click"}], task_id="bg-1")
     fields, ref = await func._capture_after_input(None)
     assert ref is None
     assert "没有可截图的窗口" in fields["screenshot_error"]

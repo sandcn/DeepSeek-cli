@@ -106,6 +106,32 @@ def test_bash_opt_structured_fallback_has_no_json_braces() -> None:
     assert "{" not in text
 
 
+def test_bash_opt_results_list_renders_each_item() -> None:
+    """ops 结果 {"results": [...]} 逐项渲染（失败项给 error，成功项按形态）。"""
+    content = json.dumps({
+        "task_id": "bg-1",
+        "results": [
+            {"op": "read", "ok": True, "output": "编译中\n"},
+            {"op": "click", "ok": True, "window_title": "demo"},
+            {"op": "kill", "ok": False, "error": "(后台任务不存在: bg-9)"},
+        ],
+    })
+    text = format_tool_message_content("bash_opt", content)
+    assert "编译中" in text
+    assert "window_title: demo" in text
+    assert "(后台任务不存在: bg-9)" in text
+    assert '"results"' not in text
+    assert "{" not in text
+
+
+def test_bash_opt_results_error_only_renders_error() -> None:
+    content = json.dumps(
+        {"results": [], "error": "(缺少 ops 参数：需要 ops 数组)"},
+        ensure_ascii=False,
+    )
+    assert format_tool_message_content("bash_opt", content) == "(缺少 ops 参数：需要 ops 数组)"
+
+
 # ── 纯函数：subagent / subagent_opt / user_select ───────
 
 
@@ -260,7 +286,8 @@ def test_replay_bash_renders_stdio_not_json() -> None:
 def test_replay_bash_opt_renders_output_not_json() -> None:
     messages = [
         {"role": "assistant", "content": None, "tool_calls": [
-            _tool_call("call_opt", "bash_opt", {"task_id": "bg-1", "op": "read"}),
+            _tool_call("call_opt", "bash_opt",
+                       {"task_id": "bg-1", "ops": [{"op": "read"}]}),
         ]},
         {
             "role": "tool",

@@ -12,9 +12,11 @@
   （工具卡只保留标题行）；后台任务启动 JSON 显示为启动提示。
 - ``blender``：有 ``stdout`` / ``stderr`` 时同 bash（``op=exec`` 等）；其余
   结构化结果（``info`` / ``render`` / ``save`` / 错误）转为缩进键值文本。
-- ``bash_opt``：有 ``stdout`` / ``stderr`` 时同 bash；有 ``output`` 时显示
-  ``output``（``op=read``）；其余结构化结果（``op=wait_all`` 的多任务汇总、
-  截图 / 窗口操作）转为缩进键值文本。
+- ``bash_opt``：``{"results": [...]}``（ops 数组的逐项结果）按项依次渲染
+  （失败项显示 ``error``，成功项同下述旧形态规则，多项以换行连接）；
+  旧存档结果（无 ``results``）仍兼容：有 ``stdout`` / ``stderr`` 时同 bash；
+  有 ``output`` 时显示 ``output``（``read``）；其余结构化结果（``wait_all``
+  的多任务汇总、截图 / 窗口操作）转为缩进键值文本。
 - ``subagent``：启动 JSON 显示为后台任务启动提示。
 - ``subagent_opt``：有 ``output`` 时显示 ``output``；其余结构化结果转为
   缩进键值文本。
@@ -157,6 +159,38 @@ def _format_subagent_start(data: dict) -> str | None:
     return f"[后台 subagent 任务 {task_id} 已启动: {short}{suffix}]"
 
 
+def _format_bash_opt_item(item: dict) -> str:
+    """单条 op 结果（``results`` 数组元素）的显示文本。"""
+    if item.get("ok") is False:
+        error = item.get("error")
+        return "" if error is None else str(error)
+    if _has_stdio(item):
+        return _format_stdio_payload(item)
+    if "output" in item:
+        return _format_output_payload(item)
+    if "text" in item:
+        return str(item.get("text") or "")
+    return "\n".join(_format_structured(item))
+
+
+def _format_bash_opt_results(data: dict) -> str | None:
+    """``{"results": [...]}``（ops 执行结果）的显示文本；旧结构返回 None。"""
+    results = data.get("results")
+    if not isinstance(results, list):
+        return None
+    if not results:
+        return str(data.get("error") or "")
+    parts: list[str] = []
+    for item in results:
+        if isinstance(item, dict):
+            text = _format_bash_opt_item(item)
+        else:
+            text = str(item)
+        if text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
 def _format_user_select(data: dict) -> str:
     """user_select 结果显示文本（对齐实时 _emit_user_select_output）。
 
@@ -226,6 +260,9 @@ def format_tool_message_content(
         return "\n".join(_format_structured(data))
 
     if name == "bash_opt":
+        results_text = _format_bash_opt_results(data)
+        if results_text is not None:
+            return results_text
         if _has_stdio(data):
             return _format_stdio_payload(data)
         if "output" in data:
