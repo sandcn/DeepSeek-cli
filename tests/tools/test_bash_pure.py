@@ -911,6 +911,9 @@ def test_timeout_param_defaults_and_normalization() -> None:
     # 模型参数经 from_args 进入 __init__
     assert BashFunc.from_args({"command": "echo", "timeout": 12}).timeout == 12
     assert BashFunc.from_args({"command": "echo", "timeout": -1}).background is True
+    # ★ 用户需求 2026-12-27：实际前台等待 = 设置的 timeout + 2 秒宽限
+    assert BashFunc("echo", timeout=5)._front_wait_timeout() == 7
+    assert BashFunc("echo")._front_wait_timeout() == 62
     # 已删除的 background 参数被 from_args 忽略（不再有 background 形参）
     legacy = BashFunc.from_args({"command": "echo", "background": True})
     assert legacy.background is False
@@ -986,7 +989,7 @@ async def test_negative_timeout_starts_in_background_immediately(
 async def test_timeout_param_promotes_to_background_at_custom_timeout(
     monkeypatch,
 ) -> None:
-    """timeout 到点自动转后台（返回 task_id），等待时长为实例 timeout。"""
+    """timeout 到点自动转后台（返回 task_id），实际等待 = timeout + 2 秒宽限。"""
     monkeypatch.setattr(bash_module, "_WINDOWS_LIKE", False)
     monkeypatch.setattr(BashFunc, "_run_pty", _hanging_pty)
     agent = _FakeAgent()
@@ -997,6 +1000,8 @@ async def test_timeout_param_promotes_to_background_at_custom_timeout(
     elapsed = time.monotonic() - started
     assert payload["status"] == "running"
     assert payload["task_id"].startswith("bg-")
+    # timeout=0.05 → 实际等待 2.05 秒（_FRONT_WAIT_GRACE = 2 秒）
+    assert elapsed >= 2.0, f"未按 timeout + 2 秒宽限等待（耗时 {elapsed:.2f}s）"
     assert elapsed < 5.0, f"未按 timeout 转后台（耗时 {elapsed:.2f}s）"
     rec = agent._background_tasks[payload["task_id"]]
     assert rec["status"] == "running"
@@ -1010,11 +1015,13 @@ async def test_timeout_param_promotes_to_background_at_custom_timeout(
 
 
 async def test_timeout_param_used_without_agent_context(monkeypatch) -> None:
-    """无 Agent 上下文时按实例 timeout 超时并提示所用秒数。"""
+    """无 Agent 上下文时按 timeout + 2 秒宽限等待并提示所用秒数。"""
     monkeypatch.setattr(BashFunc, "_run_pty", _hanging_pty)
     started = time.monotonic()
     payload = json.loads(await BashFunc("sleep 30", timeout=0.05).execute())
     elapsed = time.monotonic() - started
     assert payload["returncode"] == -1
     assert "0.05 秒" in payload["stderr"]
+    assert "2 秒宽限" in payload["stderr"]
+    assert elapsed >= 2.0, f"未按 timeout + 2 秒宽限等待（耗时 {elapsed:.2f}s）"
     assert elapsed < 5.0, f"未按 timeout 超时（耗时 {elapsed:.2f}s）"
