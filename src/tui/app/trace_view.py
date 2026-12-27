@@ -23,7 +23,13 @@ Ctrl+H（0x08）打开/关闭：App 在 ``model.fullscreen == "trace"``（兼容
     显示内容与 mainagent 同构：system/user/思考/回答/工具，Esc/Ctrl+H 返回
     主轨迹）；其余记录 Enter/其余按键**不消费**——经 ``use_fullscreen``
     （2026-08-17 模态全屏视图通用机制）被 input router 吞掉：字符/Enter 不
-    落入输入缓冲（杜绝看不见的输入），关闭视图后恢复输入区正常输入。
+    落入输入缓冲（杜绝看不见的输入），关闭视图后恢复输入区正常输入；
+  - ``a`` → **左侧「全部 agent」面板**（2026-12-27 用户需求：按 ``a`` 在
+    左边显示所有 agent 并且回车进入对应的 agent）：左栏列出主代理 + 全部
+    子代理（活跃 / 最近完成 / 轨迹存档），↑↓/jk 选择（右栏显示该 agent
+    详情），Enter 进入对应 agent 的轨迹（主代理 → 主轨迹；子代理 → 该
+    label 轨迹，主轨迹选中 subagent 记录 Enter 同语义），``a`` / Esc /
+    Ctrl+H 关闭面板回到当前轨迹台账；面板打开期间其余命令键被吞掉。
 """
 
 from __future__ import annotations
@@ -138,6 +144,15 @@ from .trace_ledger import (  # noqa: E402
 
 # ── 记录对比面板（2026-10-07 第三批：``C`` 键并排对照） ─────
 from .trace_compare import compare_panel_rows  # noqa: E402
+
+# ── 全部 agent 面板（2026-12-27：``a`` 左栏列出所有 agent，Enter 进入） ──
+from .trace_agents import (  # noqa: E402
+    agent_detail_deps,
+    agent_detail_rows,
+    agent_list_renderer,
+    build_trace_agents,
+    trace_agents_deps,
+)
 
 #: 检查器内容行预算下限（标题 + 元信息 + 省略提示占用后至少保留的行数）
 _INSPECTOR_MIN_CONTENT = 4
@@ -1832,6 +1847,9 @@ def _status_line_text(model, filtered: bool = False) -> str:
         parts.append("帮助面板：? / q / Esc 关闭")
     elif getattr(model, "trace_stats_open", False):
         parts.append("统计面板：i 关闭")
+    elif getattr(model, "trace_agent_panel", False):
+        # ★ 2026-12-27（全部 agent 面板）：状态行提示选择/进入/返回键
+        parts.append("Agent 面板：↑↓ 选择 · Enter 进入 · a / Esc 返回")
     elif len(getattr(model, "trace_compare", None) or ()) == 2:
         parts.append("对比面板：C 重选 / Esc 清除")
     pattern = getattr(model, "trace_search_pattern", "") or ""
@@ -2515,13 +2533,85 @@ def _exec_search(model, records, content_rows,
             _set_status(model, f"无匹配：{pattern}")
 
 
+# ═══════════════════════════════════════════════════════════
+# 全部 agent 面板（2026-12-27 用户需求：轨迹 Trace 按 a 在左边显示所有
+#   agent，并且回车进入对应的 agent）
+# ═══════════════════════════════════════════════════════════
+
+
+def _open_agent_panel(model, agents) -> None:
+    """``a``：打开左栏「全部 agent」面板（默认选中当前正在查看的 agent）。
+
+    当前正在查看主轨迹（``trace_subagent_label`` 为 None）→ 选中主代理条目
+    （label 空串，索引 0）；正在查看某子代理轨迹 → 选中该 label 条目
+    （不在列表中回退 0）。同时关闭帮助/统计面板（右栏改显示 agent 详情）。
+    """
+    agent_list = list(agents or [])
+    current = getattr(model, "trace_subagent_label", None) or ""
+    idx = 0
+    for i, agent in enumerate(agent_list):
+        if str(agent.get("label") or "") == current:
+            idx = i
+            break
+    model.trace_agent_panel = True
+    model.trace_agent_selected = idx
+    model.trace_pane = "ledger"
+    model.trace_help_open = False
+    model.trace_stats_open = False
+    model.trace_inspector_scroll = 0
+    model.trace_inspector_cursor = 0
+    model.trace_tree_collapsed = set()
+    _set_status(model, "")
+
+
+def _close_agent_panel(model) -> None:
+    """关闭「全部 agent」面板（返回当前轨迹台账，不退出轨迹视图）。"""
+    model.trace_agent_panel = False
+    model.trace_pane = "ledger"
+    model.trace_inspector_scroll = 0
+    model.trace_inspector_cursor = 0
+    model.trace_tree_collapsed = set()
+    _set_status(model, "")
+
+
+def _enter_agent(model, agents, sel: int) -> None:
+    """Enter：进入选中 agent 的轨迹（主代理 → 主轨迹；子代理 → 该 label 轨迹）。
+
+    与主轨迹选中 subagent 记录按 Enter 的下钻语义一致（写
+    ``trace_subagent_label``、选中回到尾部跟随、复位焦点/滚动/树折叠/搜索），
+    额外关闭 agent 面板并写入进入提示（无轨迹数据的 agent 也进入——轨迹
+    视图兜底显示占位内容，状态行标注「暂无轨迹数据」）。
+    """
+    agent_list = list(agents or [])
+    agent = agent_list[sel] if 0 <= sel < len(agent_list) else None
+    if agent is None:
+        _set_status(model, "无可进入的 agent")
+        return
+    label = str(agent.get("label") or "")
+    model.trace_agent_panel = False
+    model.trace_subagent_label = label or None
+    model.trace_selected = -1
+    model.trace_pane = "ledger"
+    model.trace_inspector_scroll = 0
+    model.trace_inspector_cursor = 0
+    model.trace_tree_collapsed = set()
+    _clear_search(model)
+    name = str(agent.get("name") or label or "main")
+    if label and not agent.get("has_trace"):
+        _set_status(model, f"\u2192 {name}（暂无轨迹数据）")
+    elif label:
+        _set_status(model, f"\u2192 {name}")
+    else:
+        _set_status(model, "\u2192 主代理")
+
+
 def _handle_trace_event(
     model, records, content_rows, row_keys, sel, *,
     total: int, total_content: int, approx_content_vh: int,
     pane_state, event,
     raw_records=None, view_map=None, source: str = "",
     pane_total: int = 0, pane_vh: int = 0, display_rows=None,
-    base_rows=None,
+    base_rows=None, agents=None,
 ) -> bool:
     """TraceView 输入事件处理（模块级；P1-1 拆分自组件内闭包 ``_handle``）。
 
@@ -2536,6 +2626,9 @@ def _handle_trace_event(
     ★ 2026-10-07 第三批：``display_rows`` 为台账渲染行（含轮次折叠头/内联
       展开行）；``base_rows`` 为**未折叠未展开**的行（轮次归属真源——被
       折叠隐藏的记录仍能正确计算轮次号）。
+    ★ 2026-12-27（全部 agent 面板）：``agents`` 为 ``build_trace_agents()``
+      构建的 agent 列表（主代理 + 全部子代理）——面板打开时 ``a``/Esc 关闭，
+      Enter 进入选中 agent（主代理 → 主轨迹 / 子代理 → 该 label 轨迹）。
     """
     if display_rows is None:
         display_rows = records
@@ -2622,6 +2715,59 @@ def _handle_trace_event(
         if handle_nav(event, pane_state, total_content, approx_content_vh):
             return True
         return True
+    # ★ 2026-12-27（用户需求：轨迹 Trace 按 a 在左边显示所有 agent，并且
+    #   回车进入对应的 agent）：agent 面板打开期间模态——Esc/Ctrl+H/a 关闭
+    #   面板（不退出轨迹视图）；Enter 进入选中 agent 的轨迹；? 打开帮助；
+    #   左栏（台账焦点）导航放行 ListView，右栏（检查器焦点）导航走通用
+    #   ``handle_nav``（以 agent 详情面板行数 ``pane_total`` 为准）；其余
+    #   按键吞掉（不误触台账搜索/过滤/导出/下钻等命令）。
+    if getattr(model, "trace_agent_panel", False):
+        agent_list = list(agents or [])
+        agent_sel_now = getattr(model, "trace_agent_selected", 0) or 0
+        ch_agent = getattr(event, "char", "") or ""
+        if is_modal_close_key(event) or (
+            event.kind == "char" and ch_agent == "a"
+        ):
+            _close_agent_panel(model)
+            return True
+        if event.kind == "enter":
+            _enter_agent(model, agent_list, agent_sel_now)
+            return True
+        if event.kind == "char" and ch_agent == "?":
+            # 帮助优先于 agent 面板（面板关闭——帮助关闭后回到轨迹台账，
+            # 再按 a 可重新打开面板）
+            model.trace_agent_panel = False
+            model.trace_help_open = True
+            _set_status(model, "")
+            return True
+        if pane_now == "inspector":
+            if event.kind == "arrow_left" or (
+                event.kind == "char" and ch_agent == "h"
+            ):
+                model.trace_pane = "ledger"
+                _set_status(model, "")
+                return True
+            if event.kind == "arrow_right" or (
+                event.kind == "char" and ch_agent == "l"
+            ):
+                return True
+            if handle_nav(event, pane_state, pane_total, pane_vh):
+                _set_status(model, "")
+                return True
+            return True
+        # 台账焦点：l → 右栏 agent 详情（滚动）；导航键放行 ListView；
+        # 其余键吞掉（模态——不落输入缓冲，也不触发台账命令）。
+        if event.kind == "char" and ch_agent == "l":
+            model.trace_pane = "inspector"
+            _set_status(model, "")
+            return True
+        if event.kind in (
+            "arrow_up", "arrow_down", "page_up", "page_down", "home", "end",
+        ) or (
+            event.kind == "char" and ch_agent in ("j", "J", "k", "K", "g", "G")
+        ):
+            return False
+        return True
     # 关闭类按键（Esc / Ctrl+H，模态统一关闭键）——subagent 轨迹优先返回
     #   主轨迹（trace_subagent_label 置 None），主轨迹才关闭整个视图。
     #   ★ 2026-08-19（vim 面板浏览）：返回主轨迹同时复位焦点面板/滚动/
@@ -2659,6 +2805,10 @@ def _handle_trace_event(
         #   （浏览临时态不跨视图残留）。
         model.trace_collapsed_turns = set()
         model.trace_compare = []
+        # ★ 2026-12-27（全部 agent 面板）：退出/关闭同时复位面板开关与
+        #   选中索引（浏览临时态不跨视图残留）。
+        model.trace_agent_panel = False
+        model.trace_agent_selected = 0
         # ★ 2026-08-19（vim 搜索）：退出嵌套/关闭视图同时清除搜索
         #   （搜索高亮/匹配不跨视图残留）。
         _clear_search(model)
@@ -2777,6 +2927,13 @@ def _handle_trace_event(
                     _set_status(model, f"无记录 #{number}")
                 return True
         # ── 视图内面板 / 记录定位 / 剪贴板 / 导出（2026-10-07 增强） ──
+        # ★ 2026-12-27（用户需求：轨迹 Trace 按 a 在左边显示所有 agent，
+        #   并且回车进入对应的 agent）：a 打开左栏「全部 agent」面板（选中
+        #   当前正在查看的 agent）；前置 z/m/' 前缀已消费时 a 仍属前缀目标
+        #   （za 轮次切换 / ma 标记等），不在此处打开面板。
+        if ch == "a":
+            _open_agent_panel(model, agents)
+            return True
         if ch == "?":
             model.trace_help_open = not bool(getattr(model, "trace_help_open", False))
             _set_status(model, "")
@@ -3060,6 +3217,24 @@ def TraceView(props) -> object:
             lambda: build_trace_records(model),
             _records_deps(model),
         )
+    # ★ 2026-12-27（用户需求：轨迹 Trace 按 a 在左边显示所有 agent，并且
+    #   回车进入对应的 agent）：agent 列表（主代理 + 全部子代理：活跃 /
+    #   最近完成快照 / 面板 store 与轨迹存档）——use_memo 指纹展平原子值，
+    #   内容未变不重建；面板打开时左栏列表与右栏详情消费。
+    agents = use_memo(build_trace_agents, trace_agents_deps())
+    agent_panel_open = bool(getattr(model, "trace_agent_panel", False))
+    current_label = sub_label or ""
+    agent_sel_raw = getattr(model, "trace_agent_selected", 0)
+    try:
+        agent_sel_raw = int(agent_sel_raw or 0)
+    except (TypeError, ValueError):
+        agent_sel_raw = 0
+    agent_sel = max(0, min(agent_sel_raw, len(agents) - 1)) if agents else 0
+    if agent_sel != agent_sel_raw:
+        _model_writes["trace_agent_selected"] = agent_sel
+    agent_sel_item = (
+        agents[agent_sel] if (0 <= agent_sel < len(agents)) else None
+    )
     # ── 种类过滤（2026-10-07 第二批：``t`` 只显示指定 kind 的记录） ──
     #   use_memo 无条件调用（hooks 顺序稳定）；无过滤时返回 None → 保持
     #   构建结果原样（含轮次分隔行）。
@@ -3245,10 +3420,12 @@ def TraceView(props) -> object:
     #   光标可见跟随）——取代本地复刻（与 trace_tools_view / plugin_view
     #   三份重复实现中的一份）；渲染期不写 model，写回经 ``_model_writes``
     #   在提交期统一落盘。
-    if help_open or stats_open or compare_open:
+    if help_open or stats_open or compare_open or agent_panel_open:
         # ★ 2026-10-07（帮助 / 统计 / 对比面板）：面板内容行数与检查器不同
         #   ——不复用检查器预算钳制（``_pane_window_children`` 按面板自身
         #   行数钳制光标/滚动，避免以检查器行数误判越界）。
+        # ★ 2026-12-27（全部 agent 面板）：同语义——右栏 agent 详情行数由
+        #   面板自身决定，不走检查器内容预算钳制。
         cursor, scroll = cursor_raw, scroll_raw
     else:
         cursor, scroll_new = resolve(
@@ -3368,7 +3545,31 @@ def TraceView(props) -> object:
             right_w, vh, scroll, cursor_arg,
         ),
     )
-    # 右栏内容四态：帮助面板 > 统计面板 > 对比面板 > 检查器（互斥覆盖右栏）。
+    # ★ 2026-12-27（全部 agent 面板）：右栏选中 agent 详情面板（与帮助/统计
+    #   面板同一滚动语义）——面板打开时接管右栏（优先级见 pane_total 链）。
+    agent_detail_panel = use_memo(
+        lambda: (
+            agent_detail_rows(agent_sel_item, current_label, right_w)
+            if agent_panel_open else []
+        ),
+        agent_detail_deps(agent_sel_item, current_label, right_w)
+        + (1 if agent_panel_open else 0,),
+    )
+    agent_panel_rows = use_memo(
+        lambda: (
+            _pane_window_children(
+                agent_detail_panel, right_w, vh, scroll, cursor_arg,
+                "tagentp", "(无 agent)",
+            )
+            if agent_panel_open else []
+        ),
+        (
+            1 if agent_panel_open else 0, id(agent_detail_panel),
+            len(agent_detail_panel), right_w, vh, scroll, cursor_arg,
+        ),
+    )
+    # 右栏内容五态：帮助面板 > 统计面板 > agent 面板 > 对比面板 > 检查器
+    #   （互斥覆盖右栏）。
     # pane_total / pane_vh：面板行数与视口（供事件处理以面板行数滚动）。
     pane_total = 0
     pane_vh = 0
@@ -3378,6 +3579,9 @@ def TraceView(props) -> object:
     elif stats_open:
         pane_rows = stats_rows
         pane_total = len(stats_panel_rows(records, right_w))
+    elif agent_panel_open:
+        pane_rows = agent_panel_rows
+        pane_total = len(agent_detail_panel)
     elif compare_open:
         pane_rows = compare_rows
         pane_total = len(compare_panel)
@@ -3449,6 +3653,9 @@ def TraceView(props) -> object:
             raw_records=raw_records, view_map=view_map, source=source_label,
             pane_total=pane_total, pane_vh=pane_vh,
             display_rows=display_rows, base_rows=rows,
+            # ★ 2026-12-27（全部 agent 面板）：agent 列表（a 打开面板 /
+            #   面板内 Enter 进入对应 agent）。
+            agents=agents,
         )
         if consumed:
             _bump_redraw(lambda v: v + 1)
@@ -3493,13 +3700,31 @@ def TraceView(props) -> object:
         if getattr(model, "trace_search_side", "") == "inspector":
             _clear_search(model)
 
+    def _on_agent_navigate(row_idx: int) -> None:
+        """agent 列表导航回调（全部 agent 面板）：写回选中索引并复位右栏。
+
+        右栏 agent 详情从顶部查看（滚动/光标复位，与 ``_on_navigate`` 切换
+        记录同语义）；底部状态提示清除（陈旧反馈不残留）。
+        """
+        model.trace_agent_selected = row_idx
+        model.trace_inspector_scroll = 0
+        model.trace_inspector_cursor = 0
+        model.trace_status_message = ""
+
     # ── 渲染 ──
     # 头部（静态色——轨迹视图为浏览界面，不呼吸，diff 零输出）
     # ★ 2026-10-07（头部统计条）：统计摘要（条数/轮次/工具/失败/耗时/token/
     #   位置 n/total）经 ``format_summary`` 单一真源生成，随栏宽截断；
     #   过滤模式额外标注「过滤 x/y 条」，帮助/统计面板打开时标注面板名。
     # 提示精简（宽度预算）：完整键位速查见 ``?`` 帮助面板（trace_keymap 表）。
-    if sub_label:
+    if agent_panel_open:
+        # ★ 2026-12-27（全部 agent 面板）：头部标题/键位提示标注面板态
+        header_title = "\u258d全部 Agent"
+        if pane == "inspector":
+            header_hint = "  jk \u6eda\u52a8 \u00b7 h \u5217\u8868 \u00b7 Enter \u8fdb\u5165 \u00b7 a / Esc \u8fd4\u56de"
+        else:
+            header_hint = "  \u2191\u2193 \u9009\u62e9 \u00b7 Enter \u8fdb\u5165 \u00b7 a / Esc \u8fd4\u56de"
+    elif sub_label:
         header_title = f"\u258d子代理轨迹 {sub_label}"
         if pane == "inspector":
             header_hint = "  jk \u6eda\u52a8 \u00b7 r \u539f\u6587 \u00b7 / \u641c\u7d22 \u00b7 ? \u5e2e\u52a9 \u00b7 Esc \u8fd4\u56de"
@@ -3517,6 +3742,10 @@ def TraceView(props) -> object:
         stats_text = (
             f"过滤 {total}/{_safe_int(trace_stats.get('total'))} 条 \u00b7 "
             + stats_text
+        )
+    if agent_panel_open:
+        stats_text = (
+            f"Agent {agent_sel + 1}/{max(1, len(agents))} \u00b7 " + stats_text
         )
     if help_open:
         stats_text = "帮助 \u00b7 " + stats_text
@@ -3544,21 +3773,41 @@ def TraceView(props) -> object:
     #   use_input，事件直达 TraceView _handle）。
     # ★ 2026-08-19（vim 搜索匹配高亮）：renderItem 传搜索匹配记录 id 集合
     #   与当前匹配记录 id——匹配行背景 _S_SEARCH_BG、当前匹配行亮蓝。
-    ledger = h(ListView, {
-        "items": display_rows,
-        "height": vh,
-        "width": left_w,
-        "cursor": sel_row if row_count else 0,
-        "renderItem": _ledger_renderer(
-            display_rows, left_w, ledger_matched_ids, ledger_cur_id,
-            _mark_map(model), getattr(model, "trace_time_mode", "off") or "off",
-            TIME_BAR_WIDTH if show_time_bar else 0, max_time,
-        ),
-        "onNavigate": _on_navigate,
-        "isSelectable": _is_ledger_selectable,
-        "focus": bool(getattr(model, "trace_open", False)) and pane == "ledger",
-    })
-    # 右栏（帮助 / 统计 / 检查器三态——pane_rows 见上；均 use_memo 包装）
+    # ★ 2026-12-27（用户需求：轨迹 Trace 按 a 在左边显示所有 agent，并且
+    #   回车进入对应的 agent）：agent 面板打开 → 左栏切换为 agent 列表
+    #   （受控光标 = trace_agent_selected，导航写回该字段；Enter 由
+    #   _handle_trace_event 的 agent 面板分支处理进入对应 agent）。
+    if agent_panel_open:
+        ledger = h(ListView, {
+            "items": agents,
+            "height": vh,
+            "width": left_w,
+            "cursor": agent_sel,
+            "renderItem": agent_list_renderer(agents, left_w, current_label),
+            "onNavigate": _on_agent_navigate,
+            "focus": (
+                bool(getattr(model, "trace_open", False)) and pane == "ledger"
+            ),
+        })
+    else:
+        ledger = h(ListView, {
+            "items": display_rows,
+            "height": vh,
+            "width": left_w,
+            "cursor": sel_row if row_count else 0,
+            "renderItem": _ledger_renderer(
+                display_rows, left_w, ledger_matched_ids, ledger_cur_id,
+                _mark_map(model), getattr(model, "trace_time_mode", "off") or "off",
+                TIME_BAR_WIDTH if show_time_bar else 0, max_time,
+            ),
+            "onNavigate": _on_navigate,
+            "isSelectable": _is_ledger_selectable,
+            "focus": (
+                bool(getattr(model, "trace_open", False)) and pane == "ledger"
+            ),
+        })
+    # 右栏（帮助 / 统计 / agent 面板 / 对比 / 检查器——pane_rows 见上；
+    #   均 use_memo 包装）
 
     # ── 底部状态行（搜索匹配计数 + 操作反馈；有内容才占一行） ──
     status_line = None
@@ -3699,6 +3948,10 @@ __all__ = [
     "_EXPORT_SCOPES",
     "_EXPORT_SCOPE_LABELS",
     "_ledger_renderer",
+    # 2026-12-27（轨迹 Trace 全部 agent 面板）：a 打开 / Esc 关闭 / Enter 进入
+    "_open_agent_panel",
+    "_close_agent_panel",
+    "_enter_agent",
     # 兼容面：trace_styles / trace_tree / trace_ledger 的符号 re-export
     "_S_INDEX",
     "_S_SEL_BG",

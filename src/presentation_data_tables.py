@@ -856,6 +856,7 @@ TRACE_KEYMAP_DATA: list = [
     {"group": "搜索", "keys": "v", "desc": "切换大小写敏感"},
     {"group": "搜索", "keys": "f", "desc": "切换过滤模式（台账只显示匹配记录）"},
     {"group": "面板", "keys": "i", "desc": "统计概览面板（token/耗时/成功率）"},
+    {"group": "面板", "keys": "a", "desc": "全部 agent 面板（左栏列表；\u2191\u2193 选择，Enter 进入对应 agent）"},
     {"group": "面板", "keys": "C", "desc": "记录对比（选两条记录并排对照）"},
     {"group": "面板", "keys": "?", "desc": "本帮助面板（? / Esc / q 关闭）"},
     {"group": "操作", "keys": "y", "desc": "复制内容（台账=整条记录 / 检查器=当前行）"},

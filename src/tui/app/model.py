@@ -291,6 +291,16 @@ class AppModel(_ToolOutputMixin):
         #   赋值（消费方 trace_view 全走 ``getattr(model, "trace_subagent_label",
         #   None)`` 防御读取）；显式初始化后直接属性访问不再抛 AttributeError。
         self.trace_subagent_label: str | None = None
+        # trace_agent_panel: 轨迹视图「全部 agent」面板开关（2026-12-27
+        #   用户需求：轨迹 Trace 按 a 在左边显示所有 agent，并且回车进入
+        #   对应的 agent）。True = 左栏显示 agent 列表（主代理 + 全部子
+        #   代理：活跃 / 最近完成 / 轨迹存档）、右栏显示选中 agent 详情；
+        #   ``a`` / Esc / Ctrl+H 关闭面板回到当前轨迹台账。
+        self.trace_agent_panel: bool = False
+        # trace_agent_selected: 「全部 agent」面板当前选中的 agent 索引
+        #   （``build_trace_agents()`` 下标，0-based；打开面板时定位到当前
+        #   正在查看的 agent；Enter 进入该 agent 的轨迹）。
+        self.trace_agent_selected: int = 0
         # trace_tools_selected: 工具列表详情视图（fullscreen=="trace_tools"，
         #   主轨迹选中 #0 工具列表记录按 Enter 进入——2026-08-17 用户需求）
         #   当前选中的工具索引（schemas 下标，0-based；进入时置 0，导航写回
@@ -1240,6 +1250,10 @@ class AppModel(_ToolOutputMixin):
         # ★ 2026-08-16：清屏同时退出 subagent 轨迹（嵌套视图）——残留 label
         #   指向的 subagent 记录可能已随面板清空（无记录可显示）。
         self.trace_subagent_label = None
+        # ★ 2026-12-27（全部 agent 面板）：清屏同时复位面板开关与选中索引
+        #   （浏览临时态不跨清屏保留）。
+        self.trace_agent_panel = False
+        self.trace_agent_selected = 0
         # ★ 2026-08-17（工具列表详情视图）：清屏同时复位工具列表选中索引
         #   （fullscreen 已复位——工具列表视图随清屏退出；选中索引回到 0，
         #   避免残留索引指向已清空的工具 schema 列表）。
