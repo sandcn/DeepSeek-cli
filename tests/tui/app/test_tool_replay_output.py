@@ -132,6 +132,30 @@ def test_bash_opt_results_error_only_renders_error() -> None:
     assert format_tool_message_content("bash_opt", content) == "(缺少 ops 参数：需要 ops 数组)"
 
 
+def test_bash_opt_list_app_results_render_name_and_command() -> None:
+    """list_app 结果回放：每项一行「名称 [类别]: 命令 参数」，不出现原始 JSON。"""
+    content = json.dumps({
+        "results": [{
+            "op": "list_app", "ok": True, "count": 2,
+            "apps": [
+                {"name": "Notepad", "command": "/cygdrive/c/Windows/notepad.exe",
+                 "category": "editor", "source": "start_menu"},
+                {"name": "Calculator",
+                 "command": "/cygdrive/c/Windows/explorer.exe",
+                 "category": "other",
+                 "args": "shell:AppsFolder\\Calc!App"},
+            ],
+            "hint": "command 为可执行文件绝对路径",
+        }],
+    }, ensure_ascii=False)
+    text = format_tool_message_content("bash_opt", content)
+    assert text == (
+        "Notepad [editor]: /cygdrive/c/Windows/notepad.exe\n"
+        "Calculator [other]: /cygdrive/c/Windows/explorer.exe shell:AppsFolder\\Calc!App"
+    )
+    assert "{" not in text and '"apps"' not in text
+
+
 # ── 纯函数：subagent / subagent_opt / user_select ───────
 
 

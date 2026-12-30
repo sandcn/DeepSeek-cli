@@ -116,6 +116,15 @@ OP_GUIDE: dict[str, dict[str, str]] = {
         "usage": '{"ops":[{"op":"release"}]} 无需 task_id',
         "counter": "传 task_id 想续命/重启任务",
     },
+    "list_app": {
+        "usage": ('{"ops":[{"op":"list_app","app_type":"browser"}]} '
+                  '枚举本机已安装 GUI 应用（app_type 按类别过滤，省略=all；'
+                  '返回 name + command 绝对路径 + args + category）'),
+        "counter": ("手工翻开始菜单找 exe（先 list_app 拿 command 再用 bash "
+                    "启动）；app_type 写目录路径（只接受英文类别名：browser/"
+                    "editor/terminal/file_manager/media/image/office/"
+                    "communication/development/game/other/all）"),
+    },
 }
 
 
@@ -140,7 +149,7 @@ def _step_properties(INPUT_OPS: tuple) -> dict[str, Any]:
             "type": "string",
             "enum": ["read", "wait_all", "kill", "stdin",
                      "close_stdin", "keys", "screenshot",
-                     *INPUT_OPS],
+                     *INPUT_OPS, "list_app"],
             "description": "要执行的操作（见功能描述）",
         },
         "task_id": {
@@ -225,6 +234,14 @@ def _step_properties(INPUT_OPS: tuple) -> dict[str, Any]:
             "type": ["number", "string"],
             "description": "拖动终点 Y（像素整数，必填）",
         },
+        "filter": {
+            "type": "string",
+            "description": "list_app 按名称/命令子串过滤（忽略大小写；省略返回全部）",
+        },
+        "app_type": {
+            "type": "string",
+            "description": ("list_app 类别过滤（英文类别名见功能描述；省略=all，逗号分隔多个）"),
+        },
     }
 
 
@@ -254,7 +271,12 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "top+5 等语义坐标按输入参数非法拒绝）；截图不保存文件、直接作为"
                 "图片随结果返回（可 crop/screen）；GUI 窗口输入 op（click/move/"
                 "hover/drag/scroll/key/type）操作完成后自动截图并返回图片（固定截"
-                "目标窗口），release 除外。GUI 流程例："
+                "目标窗口），release 除外。list_app 枚举本机已安装 GUI 应用"
+                "（name、command 绝对路径、args、category；app_type 按类别过滤"
+                "——browser/editor/terminal/file_manager/media/image/office/"
+                "communication/development/game/other/all；filter 按名称/命令"
+                "子串过滤；无需 task_id）。"
+                "GUI 流程例："
                 "bash({\"command\": \"notepad.exe\", \"timeout\": -1}) 启动取得 "
                 "task_id → bash_opt({\"task_id\": \"bg-1\", \"ops\": [{\"op\": "
                 "\"screenshot\"}]}) "
@@ -268,7 +290,7 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "后台任务 ID（bg-xxx）；wait_all / release 与 screen 截图可省略",
+                        "description": "后台任务 ID（bg-xxx）；wait_all / release / list_app 与 screen 截图可省略",
                     },
                     "ops": {
                         "type": "array",

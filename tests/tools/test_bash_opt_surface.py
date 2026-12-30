@@ -41,6 +41,7 @@ def test_schema_only_exposes_retained_ops() -> None:
     assert enum == {
         "read", "wait_all", "kill", "stdin", "close_stdin", "keys", "screenshot",
         "click", "move", "hover", "drag", "scroll", "key", "type", "release",
+        "list_app",
     }
 
 
@@ -61,6 +62,8 @@ def test_schema_parameter_surface_is_trimmed() -> None:
         # 光标操作
         "x", "y", "button", "count", "direction", "amount",
         "from_x", "from_y", "to_x", "to_y",
+        # 已安装应用枚举过滤（list_app）
+        "filter", "app_type",
     }
 
 

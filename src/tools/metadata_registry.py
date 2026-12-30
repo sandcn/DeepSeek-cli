@@ -38,7 +38,7 @@ BUILTIN_TOOL_METADATA: Dict[str, dict] = {
         "parallel_safe": False, "requires_network": False, "requires_terminal": False,
         "timeout_estimate": 0, "category": "general", "priority": 30,
         "tool_category": "bash",
-        "description": "操作后台bash任务（窗口截图/鼠标键盘输入）",
+        "description": "操作后台bash任务（窗口截图/鼠标键盘输入）；list_app 枚举已安装GUI应用",
     },
     "blender": {
         "parallel_safe": False, "requires_network": False, "requires_terminal": False,

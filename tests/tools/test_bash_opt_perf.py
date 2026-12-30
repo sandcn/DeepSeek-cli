@@ -44,10 +44,11 @@ def test_input_ops_literal_matches_window_input() -> None:
 
 
 def test_bash_opt_import_does_not_load_gui_modules() -> None:
-    """加载 bash_opt 不应导入截图 / 窗口输入模块（启动省一次 GUI 依赖解析）。"""
+    """加载 bash_opt 不应导入截图 / 窗口输入 / 应用枚举模块（启动省依赖解析）。"""
     code = (
         "import sys, src.tools.bash_opt;"
-        "print([m for m in ('src.tools._screenshot', 'src.tools._window_input')"
+        "print([m for m in ('src.tools._screenshot', 'src.tools._window_input',"
+        " 'src.tools._app_listing')"
         " if m in sys.modules])"
     )
     completed = subprocess.run(
@@ -64,7 +65,7 @@ def test_schema_and_dispatch_still_expose_all_ops() -> None:
     assert "ops" in props
     item_props = props["ops"]["items"]["properties"]
     supported = ("read", "wait_all", "kill", "stdin", "close_stdin",
-                 "keys", "screenshot", *_INPUT_OPS_LITERAL)
+                 "keys", "screenshot", "list_app", *_INPUT_OPS_LITERAL)
     for op in supported:
         assert op in item_props["op"]["enum"], f"schema 缺少 op={op}"
 

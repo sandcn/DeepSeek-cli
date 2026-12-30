@@ -34,6 +34,20 @@ bash_opt — 按 task_id 顺序执行 ops 中的后台 bash / GUI 操作
             作为窗口级键盘消息注入该窗口，否则回退写入终端——跨平台
             ANSI/VT100 转义序列；支持 ctrl+c 等修饰键组合、esc/pageup 等
             别名、单个字符与 f1-f24）。无响应时用 op=kill
+- op=list_app  枚举当前系统已安装的 GUI 应用（无需 task_id / Agent 上下文，
+            只读、不接管任何任务）：返回 JSON ``count`` / ``apps``，每项含
+            ``name``（显示名）、``command``（可执行文件绝对路径，当前平台本地
+            路径形态，可直接交给 bash 启动）、``args``（默认启动参数，可空）、
+            ``category``（英文类别：browser / editor / terminal / file_manager /
+            media / image / office / communication / development / game /
+            other）、``source``（来源）；可选 ``app_type`` 按类别过滤（上述
+            类别名 + all，省略/all=全部，多个类别用逗号分隔），``filter``
+            按名称 / 命令子串过滤（忽略大小写）。拿到 command 后可用
+            ``bash(command=..., timeout=-1)`` 启动程序，再按 task_id 用
+            screenshot / 输入 op 操作窗口。Windows 枚举开始菜单快捷方式
+            （COM 解析 .lnk）、打包应用（explorer.exe +
+            shell:AppsFolder\<AppID>）与注册表 App Paths；macOS 枚举 .app 包；
+            Linux 枚举 XDG .desktop 条目
 
 典型 GUI 流程（先用 bash 后台启动程序，再用本工具操作）：
 
@@ -86,6 +100,9 @@ read 属**只读观察**：不接管任务生命周期——任务完成后的�
 stdin / close_stdin / keys / kill / wait_all 与窗口输入（click 等）——它们
 要么与任务交互、要么显式终止 / 批量取结果、要么向 GUI 注入输入，此后须由
 模型主动 wait_all 取最终输出。
+
+op=list_app 与任何后台任务无关（无需 task_id，可在没有 Agent 上下文时执行）：
+只读枚举本机已安装 GUI 应用。
 
 多窗口选择（window 参数，截图 / 输入 op 通用）：一个 GUI 程序往往同时存在
 多个顶层窗口（主窗口、弹出菜单、下拉浮层、文件对话框），因此 screenshot /
@@ -163,6 +180,12 @@ def _terminal_keys_api():
     """惰性导入终端按键映射（仅 op=keys 的终端回退使用）。"""
     from . import _terminal_keys
     return _terminal_keys
+
+
+def _app_listing_api():
+    """惰性导入已安装应用枚举能力（仅 op=list_app 使用）。"""
+    from . import _app_listing
+    return _app_listing
 
 
 def _parse_bash_fields(text: str):
@@ -322,6 +345,9 @@ class BashOptFunc(Func):
     _READ_MAX_LINES_DEFAULT: int = 1000
     #: op=close_stdin 关闭写端时的等待上限（秒）——管道对端不响应时不无限挂住
     _STDIN_CLOSE_TIMEOUT: float = 3.0
+    #: op=list_app 枚举系统已安装应用的硬超时（秒）——Windows 下要经 PowerShell
+    #: Get-StartApps 列打包应用（实测约 4 秒），系统卡死时兜底
+    _APP_LIST_TIMEOUT: float = 20.0
     #: stdin 的默认文本编码：跟随 bash 工具为子进程统一设置的 stdio 编码
     #: （见 :func:`default_stdin_encoding` 与
     #: ``_process_output.CHILD_STDIO_ENCODING``）。
@@ -341,9 +367,9 @@ class BashOptFunc(Func):
     )
     #: 与具体进程 / 窗口无关、**无需 task_id** 即可执行的 op（其余 op 仍需要
     #: 后台任务的进程句柄 / 窗口）。wait_all 批量操作所有后台 bash 任务，
-    #: 不按单个 task_id 定位；screenshot 的整屏形态见
-    #: :meth:`_can_run_without_task`。
-    _TASKLESS_OPS: tuple[str, ...] = ("release", "wait_all")
+    #: 不按单个 task_id 定位；list_app 枚举本机已安装 GUI 应用；screenshot 的
+    #: 整屏形态见 :meth:`_can_run_without_task`。
+    _TASKLESS_OPS: tuple[str, ...] = ("release", "wait_all", "list_app")
     #: 已结束后台任务的记忆条数（FIFO）——供再次操作同一 task_id 时给出
     #: 「已被 wait_all 取走结果 / 已被 kill 终止」这类精确提示，而不是误导性的
     #: 「任务不存在（请先用 bash 启动）」。
@@ -382,6 +408,18 @@ class BashOptFunc(Func):
         if op == "wait_all":
             # wait_all 批量操作所有后台任务，不使用 task_id（不展示它）
             return "'wait_all'"
+        if op == "list_app":
+            # list_app 枚举本机已安装 GUI 应用，不使用 task_id（不展示它）
+            parts = []
+            app_type = step.get("app_type")
+            if app_type:
+                parts.append(f"app_type={app_type}")
+            filt = step.get("filter")
+            if filt:
+                parts.append(str(filt))
+            if parts:
+                return f"'list_app {cls._sanitize_display(' '.join(parts))}'"
+            return "'list_app'"
         task_id = step.get("task_id") or default_task_id
         extra = ""
         if op == "stdin":
@@ -515,6 +553,9 @@ class BashOptFunc(Func):
         self.window = None
         # ── 整屏 / 多显示器截取 ──
         self.screen = None
+        # ── 已安装应用枚举过滤（list_app；省略 / 空 = 不过滤） ──
+        self.filter = None
+        self.app_type = None
 
     def _parse_steps(self) -> tuple[list[dict] | None, str | None]:
         """解析并校验 ``ops``：必须是非空数组，每项是含 op 字符串的对象。
@@ -583,6 +624,8 @@ class BashOptFunc(Func):
         self.count = step.get("count")
         self.direction = step.get("direction")
         self.amount = step.get("amount")
+        self.filter = step.get("filter")
+        self.app_type = step.get("app_type")
 
     @classmethod
     def _normalize_encoding(cls, encoding) -> str:
@@ -718,6 +761,11 @@ class BashOptFunc(Func):
         结束的 task_id），不再被任务生命周期绑死；其余 op 仍要求有效的
         ``bg-xxx`` 记录，并给出与「任务不存在 / 已结束」相符的提示。
         """
+        # list_app 枚举本机已安装 GUI 应用：与后台任务 / Agent 上下文无关
+        # （不查任务表、不接管任务生命周期），在任务前置校验之前直接分派。
+        if self.op == "list_app":
+            text = await self._op_list_app()
+            return text, not isinstance(text, _ToolError)
         agent = getattr(self, 'agent', None)
         if agent is None:
             return self._err("(后台任务操作需要关联 Agent 上下文，当前未关联)")
@@ -730,7 +778,7 @@ class BashOptFunc(Func):
             background_tasks = {}
 
         supported_ops = ("read", "wait_all", "kill", "stdin", "close_stdin",
-                         "keys", "screenshot", *_INPUT_OPS_LITERAL)
+                         "keys", "screenshot", "list_app", *_INPUT_OPS_LITERAL)
         if self.op not in supported_ops:
             return self._err(f"(未知操作: {self.op}。支持: {'/'.join(supported_ops)})")
 
@@ -755,7 +803,7 @@ class BashOptFunc(Func):
                     f"(错误：op={self.op} 需要 task_id（bash timeout=-1 "
                     f"返回的 'bg-xxx' 格式 ID）。subagent 后台任务请用 "
                     f"subagent_opt 操作。无需任务的 op 只有 wait_all、"
-                    f"release 与 screen=… 的 screenshot)")
+                    f"release、list_app 与 screen=… 的 screenshot)")
             reason = self._finished_reason(agent, self.task_id)
             if reason:
                 return self._err(
@@ -1536,6 +1584,71 @@ class BashOptFunc(Func):
         if text.startswith("(") and text.endswith(")"):
             return text[1:-1]
         return text
+
+    # ── op=list_app ──────────────────────────────────────
+
+    async def _op_list_app(self) -> str:
+        """枚举当前系统已安装的 GUI 应用（显示名 + 可执行文件绝对路径 + 类别）。
+
+        与后台任务无关：无需 task_id、不查任务表、不接管任何任务生命周期。
+        平台后端（Windows 开始菜单快捷方式 / 打包应用 / 注册表 App Paths；
+        macOS ``.app``；Linux ``.desktop``）在有阻塞系统调用（COM / PowerShell /
+        文件扫描）的线程里执行，并受 :data:`_APP_LIST_TIMEOUT` 保护。
+
+        返回 JSON：``{"op": "list_app", "count": N, "apps": [{name, command,
+        args?, category, source?}], "filter"?, "app_type"?, "hint"}``。
+        ``command`` 为绝对路径（当前平台本地路径形态），含空格时启动需加引号；
+        ``app_type`` 按类别过滤（英文类别名 browser / editor / terminal /
+        file_manager / media / image / office / communication / development /
+        game / other，加 all；多个类别逗号分隔，非法值返回可读错误并列出可用
+        类别）；``filter`` 按名称 / 命令子串过滤（忽略大小写）。
+        """
+        try:
+            listing = _app_listing_api()
+        except Exception as exc:  # noqa: BLE001 - 工具层转可读错误
+            logger.debug("加载 _app_listing 失败", exc_info=True)
+            return _ToolError(f"(list_app 不可用: 加载应用枚举模块失败: {exc})")
+        query = "" if self.filter is None else str(self.filter).strip()
+        app_type = "" if self.app_type is None else str(self.app_type).strip()
+        try:
+            apps = await asyncio.wait_for(
+                asyncio.to_thread(
+                    listing.list_installed_apps, query, app_type),
+                timeout=self._APP_LIST_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            # 线程中的系统调用无法被取消，超时只保证本轮工具调用不被挂住
+            return _ToolError(
+                f"(list_app 超时（超过 {self._APP_LIST_TIMEOUT:g} 秒）："
+                f"枚举系统已安装应用无响应)")
+        except listing.AppListingError as exc:
+            return _ToolError(f"(list_app 失败: {exc})")
+        except Exception as exc:  # noqa: BLE001 - 工具层转可读错误
+            logger.debug("list_app 枚举异常", exc_info=True)
+            return _ToolError(f"(list_app 失败: {exc})")
+        items = [app.to_dict() for app in apps]
+        payload: dict = {"op": "list_app", "count": len(items), "apps": items}
+        hint = ("command 为可执行文件绝对路径（含空格时启动请加引号）；"
+                "启动用 bash(command=..., timeout=-1) 取得 task_id，"
+                "再用 screenshot / 输入 op 操作窗口")
+        if app_type:
+            payload["app_type"] = app_type
+        if query:
+            payload["filter"] = query
+        if not items and app_type:
+            hint = (f"没有 app_type={app_type!r} 的已安装应用；"
+                    f"可用类别: {listing.category_names()}")
+            if query:
+                hint = (f"没有同时满足 app_type={app_type!r} 与 "
+                        f"filter={query!r} 的已安装应用；"
+                        f"可用类别: {listing.category_names()}")
+        elif not items and query:
+            hint = (f"没有名称或命令包含「{query}」的已安装应用；"
+                    f"去掉 filter 可查看全部")
+        elif not items:
+            hint = "未枚举到任何 GUI 应用（当前平台没有可用的应用目录 / 枚举来源）"
+        payload["hint"] = hint
+        return json.dumps(payload, ensure_ascii=False)
 
     # ── op=screenshot ────────────────────────────────────
 

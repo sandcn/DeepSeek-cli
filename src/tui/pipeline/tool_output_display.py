@@ -159,11 +159,35 @@ def _format_subagent_start(data: dict) -> str | None:
     return f"[后台 subagent 任务 {task_id} 已启动: {short}{suffix}]"
 
 
+def _format_apps_payload(item: dict) -> str:
+    """``list_app`` 结果（``apps`` 列表）的显示文本：每项一行 ``名称 [类别]: 命令 参数``。"""
+    apps = item.get("apps")
+    if not isinstance(apps, list):
+        return ""
+    lines: list[str] = []
+    for app in apps:
+        if not isinstance(app, dict):
+            continue
+        name = str(app.get("name") or "")
+        category = str(app.get("category") or "")
+        command = str(app.get("command") or "")
+        args = str(app.get("args") or "")
+        label = f"{name} [{category}]" if name and category else name
+        text = f"{label}: {command}" if label else command
+        if args:
+            text = f"{text} {args}" if text else args
+        if text:
+            lines.append(text)
+    return "\n".join(lines)
+
+
 def _format_bash_opt_item(item: dict) -> str:
     """单条 op 结果（``results`` 数组元素）的显示文本。"""
     if item.get("ok") is False:
         error = item.get("error")
         return "" if error is None else str(error)
+    if "apps" in item:
+        return _format_apps_payload(item)
     if _has_stdio(item):
         return _format_stdio_payload(item)
     if "output" in item:
