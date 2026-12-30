@@ -3,7 +3,10 @@ from pathlib import Path
 
 # 项目根目录（src/..），相对于 paths.py 位置定位。
 # 注：运行时数据不再写项目目录，保留该常量仅供需要定位源码树的调用方使用。
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# 入口脚本 chat.py 的绝对路径（退出提示的恢复命令使用，与当前工作目录无关）。
+CHAT_SCRIPT_PATH = PROJECT_ROOT / "chat.py"
 
 # 运行时数据根目录（用户主目录下，跨项目共用；首次写入时自动创建）
 CHAT_DIR = Path.home() / ".chat"

@@ -24,7 +24,7 @@ from typing import Any
 from ._unicode_text import sanitize_surrogates, sanitize_surrogates_deep
 from .core.session_title.normalize import derive_fallback_title, sanitize_title
 from .core.stats import get_token_stats
-from .paths import CHAT_MSGS_DIR, ensure_chat_msgs_dir
+from .paths import CHAT_MSGS_DIR, CHAT_SCRIPT_PATH, ensure_chat_msgs_dir
 
 _logger = logging.getLogger(__name__)
 
@@ -919,9 +919,17 @@ def delete_session(session_id: str) -> bool:
 
 
 # ── 获取恢复命令 ─────────────────────────────────────────
-def get_recover_cmd(session_id: str, script: str = "chat.py") -> str:
-    """获取恢复会话的命令行提示"""
-    return f"python {script} --load {session_id}"
+def get_recover_cmd(session_id: str, script: str | None = None) -> str:
+    """获取恢复会话的命令行提示。
+
+    ``script`` 缺省时使用入口脚本 ``chat.py`` 的**绝对路径**
+    （``paths.CHAT_SCRIPT_PATH``，随源码树位置解析，与当前工作目录无关），
+    因此在任意目录复制命令都能直接恢复会话；路径含空白字符时加双引号。
+    """
+    raw = str(CHAT_SCRIPT_PATH) if script is None else script
+    if any(ch.isspace() for ch in raw):
+        raw = f'"{raw}"'
+    return f"python {raw} --load {session_id}"
 
 
 # ── 重命名会话 ────────────────────────────────────────────
