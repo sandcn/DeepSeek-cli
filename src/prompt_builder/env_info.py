@@ -6,6 +6,13 @@ import os
 import platform
 import re
 
+from .hardware_info import (
+    detect_cpu,
+    detect_disk,
+    detect_gpu,
+    detect_memory_total,
+    detect_screen,
+)
 from .shell_info import detect_command_line, detect_gui_program
 
 
@@ -49,6 +56,14 @@ def build_environment_info(
         "# 当前执行环境",
         f"- 操作系统: {platform.system()} {platform.release()} ({platform.machine()})",
     ]
+    # ★ 硬件规格（CPU / GPU / 内存 / 硬盘 / 屏幕）：向模型声明宿主算力与资源
+    #   边界——由 hardware_info 跨平台检测（/proc、注册表、sysctl、xrandr /
+    #   GetSystemMetrics 等），进程内缓存；检测不到的项输出 unknown。
+    lines.append(f"- CPU: {detect_cpu()}")
+    lines.append(f"- GPU: {detect_gpu()}")
+    lines.append(f"- 内存: {detect_memory_total()}")
+    lines.append(f"- 硬盘: {detect_disk()}")
+    lines.append(f"- 屏幕: {detect_screen()}")
     lines.append(f"- 主机名: {platform.node()}")
     lines.append(f"- 日期: {today.year}年{today.month:02d}月{today.day:02d}日")
     # ★ 修复（review 方向）：使用参数 cwd（_resolve_cwd 解析）——修复前

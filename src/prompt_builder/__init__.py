@@ -16,6 +16,13 @@ from .builder import (
     reset_prompts_cache,
 )
 from .env_info import build_work_md
+from .hardware_info import (
+    detect_cpu,
+    detect_disk,
+    detect_gpu,
+    detect_memory_total,
+    detect_screen,
+)
 from .shell_info import (
     detect_command_line,
     detect_gui_program,
@@ -35,6 +42,11 @@ __all__ = [
     "build_subagent_system_prompt",
     "check_version_control",
     "detect_command_line",
+    "detect_cpu",
+    "detect_disk",
+    "detect_gpu",
+    "detect_memory_total",
+    "detect_screen",
     "detect_gui_program",
     "detect_gui_program_version",
     "detect_shell_version",
