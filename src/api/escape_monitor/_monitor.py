@@ -74,9 +74,15 @@ class EscapeMonitor:
         #   apply_monitor_settings 同持 ``termios_lock``——修复前两者的
         #   「读取 → 修改」序列可被其它持有者（如首帧 CPR 光标行查询）的
         #   「保存 → 临时 raw → 恢复」交错，导致 cbreak 被陈旧快照覆盖）。
+        # ★ 2026-12-30（启动期渲染错乱修复）：仅在**尚未捕获**时写入——
+        #   cbreak 已由 ``_bootstrap_runtime`` 提前（渲染线程启动前）经
+        #   ``apply_monitor_settings()`` 进入并捕获了原始终端设置，此时当前
+        #   状态已是 cbreak，不得覆盖原始终端设置（否则退出 / Ctrl+G 外部
+        #   编辑器恢复成 cbreak 而非 cooked/echo）。
         try:
             with termios_lock():
-                self._saved_original_settings = termios.tcgetattr(sys.stdin.fileno())
+                if self._saved_original_settings is None:
+                    self._saved_original_settings = termios.tcgetattr(sys.stdin.fileno())
         except Exception:
             _logger.debug("忽略异常（best-effort 路径）", exc_info=True)
         self.apply_monitor_settings()
@@ -153,7 +159,18 @@ class EscapeMonitor:
             try:
                 fd = sys.stdin.fileno()
                 with termios_lock():
-                    self._old_settings = termios.tcgetattr(fd)
+                    current = termios.tcgetattr(fd)
+                    # ★ 2026-12-30（启动期渲染错乱修复）：原始终端设置与
+                    #   恢复目标都只在**未保存时**捕获——cbreak 提前到渲染
+                    #   线程启动前进入后，``start()`` / ``resume()`` 再次调用
+                    #   本方法时终端已是 cbreak；若用当前（cbreak）快照覆盖
+                    #   ``_old_settings`` / ``_saved_original_settings``，
+                    #   ``restore_terminal_settings()``（退出 / Ctrl+G 外部
+                    #   编辑器）会把终端「恢复」成 cbreak 而非 cooked/echo。
+                    if self._saved_original_settings is None:
+                        self._saved_original_settings = current
+                    if self._old_settings is None:
+                        self._old_settings = current
                     tty.setcbreak(fd)
             except Exception as e:
                 _logger.warning("设置终端 cbreak 模式失败: %s", e)

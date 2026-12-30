@@ -81,8 +81,51 @@ class _RoundResult:
 
 # ── 会话初始化 ──
 
-def _setup_session(loaded_data: dict | None = None, chat_ui=None) -> tuple:
-    """初始化会话并加载历史消息（内核 sessions 服务优先）"""
+def _display_loaded_messages(session, chat_ui) -> None:
+    """显示 ``--load`` 恢复的历史消息（+ flush + retry 提示）。
+
+    ★ 2026-12-30（load 命令行：先品牌页、后消息内容）：「显示加载消息」
+    从 ``_setup_session`` 抽出为独立入口——交互模式（``push_splash=True``）
+    由 ``_setup_session_and_handlers`` 在 ``push_splash()`` 之后调用，保证
+    屏幕顺序 = 启动品牌页（欢迎卡）→ 历史消息。修复前在 ``_setup_session``
+    内先投递 ``DisplayMsgsCmd`` 并 flush（消息先上屏），``push_splash`` 的
+    ``SplashCmd`` 后追加在消息下方（品牌页跑到消息后面）。
+
+    输出路径统一（方向C 步骤4）：``ChatUIConsumer.display_messages`` →
+    ``DisplayMsgsCmd`` 管线（经 render_lock 保护）；``chat_ui=None`` 时跳过
+    并记 debug 日志（非 ChatUI 上下文）。
+
+    ``flush`` 保留：确保首屏渲染命令（品牌页 + 历史消息）在调用返回前
+    排空上屏，避免首屏顺序错乱。
+    """
+    if chat_ui is None:
+        _logger.debug(
+            "_display_loaded_messages: chat_ui 为 None，跳过恢复消息显示（非 ChatUI 上下文）",
+        )
+        return
+    non_system = _non_system_messages(session)
+    chat_ui.display_messages(non_system, speed=0)
+    chat_ui.flush()
+    if session.retry_pending:
+        chat_ui.write_line(f"  {DIM}  最后一条是用户消息，将自动继续生成回复…{RESET}")
+
+
+def _setup_session(
+    loaded_data: dict | None = None,
+    chat_ui=None,
+    *,
+    show_messages: bool = True,
+) -> tuple:
+    """初始化会话并加载历史消息（内核 sessions 服务优先）。
+
+    Args:
+        loaded_data: ``--load`` 恢复的会话数据（None=新会话）。
+        chat_ui: ChatUI 消费者（None=非 ChatUI 上下文，跳过消息显示）。
+        show_messages: 加载后是否**立即**显示历史消息（默认 True，保持旧
+            行为）。交互模式由 ``_setup_session_and_handlers`` 传 False 并
+            在 ``push_splash()``（品牌页）之后调 ``_display_loaded_messages``
+            ——屏幕顺序「先品牌页、后消息内容」。
+    """
     # 新会话 / 加载会话：Agent 新增输入的基线从头开始（首次请求计全量），
     # 避免沿用上一会话末尾的 input 得到一个无意义的差值。
     reset_agent_input_baseline()
@@ -101,23 +144,11 @@ def _setup_session(loaded_data: dict | None = None, chat_ui=None) -> tuple:
             if title:
                 from ..tui._screen import set_window_title
                 set_window_title(title)
-            non_system = _non_system_messages(session)
-            # 输出路径统一（方向C 步骤4）：--load 启动恢复消息经路径 A 渲染
-            # （ChatUIConsumer.display_messages → DisplayMsgsCmd 管线，经 render_lock 保护）。
-            # _setup_session 在交互模式必有 chat_ui；chat_ui=None 时跳过并 debug 日志
-            # （非 ChatUI 上下文，如单次模式）。
-            if chat_ui is not None:
-                chat_ui.display_messages(non_system, speed=0)
-                # P3-7：--load 启动恢复消息后 flush，确保首屏渲染命令在
-                # _setup_session 返回前排空（display_messages 走 DisplayMsgsCmd
-                # 管线，flush 驱动 engine 队列排空，避免首屏顺序错乱）。
-                chat_ui.flush()
-            else:
-                _logger.debug(
-                    "_setup_session: chat_ui 为 None，跳过恢复消息显示（非 ChatUI 上下文）",
-                )
-            if session.retry_pending and chat_ui is not None:
-                chat_ui.write_line(f"  {DIM}  最后一条是用户消息，将自动继续生成回复…{RESET}")
+            if show_messages:
+                # 输出路径统一（方向C 步骤4）：--load 启动恢复消息经路径 A
+                # 渲染（ChatUIConsumer.display_messages → DisplayMsgsCmd 管线，
+                # 经 render_lock 保护）。
+                _display_loaded_messages(session, chat_ui)
 
     return session, state
 

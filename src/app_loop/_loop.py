@@ -19,7 +19,7 @@ from ._utils import (
 from ._special_keys import make_special_key_callback
 from ._session_setup import (
     SessionState, _RoundResult,
-    _setup_session, _register_session_handlers,
+    _setup_session, _display_loaded_messages, _register_session_handlers,
 )
 from ._handlers import (
     _handle_retry_sentinel,
@@ -1061,11 +1061,25 @@ class InteractiveLoop:
     # ── UI 生命周期管理 ──────────────────────────────────
 
     def _setup_chat_ui(self):
-        """初始化 ChatUI 消费者并显示启动信息（内核 ui 服务优先）"""
+        """创建 ChatUI 消费者（不启动渲染线程；内核 ui 服务优先）。
+
+        ★ 2026-12-30（启动期一直按回车导致渲染错乱修复）：创建与启动拆开
+        ——``_bootstrap_runtime`` 在创建 EscapeMonitor 后先进入 cbreak
+        （关闭 ICANON/ECHO）再调 ``_start_chat_ui()`` 启动渲染线程。修复前
+        渲染线程创建后立即启动，而终端此时仍是规范+回显模式（直到
+        ``_setup_monitor`` 里 ``monitor.start()`` 才切 cbreak，中间隔着整个
+        会话创建，约 1s）：启动窗口内按 Enter 被行规程回显成 ``\\r\\n``
+        混进 TUI 输出流——屏幕被额外换行挤动而同期的渲染器屏幕记账并不
+        知情 → 渲染错乱（重复 banner、行错位）。
+        """
         from ._ui_factory import create_chat_ui
 
         self._chat_ui = create_chat_ui()
-        self._ui.start()
+
+    def _start_chat_ui(self):
+        """启动 ChatUI 渲染线程（须在终端进入 cbreak 之后调用）。"""
+        if self._chat_ui is not None:
+            self._ui.start()
 
     def _teardown_chat_ui(self):
         """停止 ChatUI 消费者"""
@@ -1183,7 +1197,15 @@ class InteractiveLoop:
             push_splash: 是否推送启动欢迎卡（交互模式 True；单次模式 False
                 ——保留「单次模式」标题行，不显示欢迎卡）。
         """
-        session, state = _setup_session(loaded_data, self._chat_ui)
+        # ★ 2026-12-30（load 命令行：先品牌页、后消息内容）：交互模式
+        #   （push_splash=True）下加载的历史消息不在 _setup_session 内立即
+        #   显示——延后到 push_splash()（品牌页欢迎卡）之后由
+        #   _display_loaded_messages 投递（SplashCmd 先入队，先上屏；随后
+        #   DisplayMsgsCmd 显示历史消息）。单次模式（push_splash=False）无
+        #   品牌页，保持「加载即显示」。
+        session, state = _setup_session(
+            loaded_data, self._chat_ui, show_messages=not push_splash,
+        )
         self._ui.bottom_bar.set_model_name(state.model)
         self._ui.setup_bottom_bar()
         # 启动欢迎卡须在模型名已知后推送：卡片内容与聊天区空态同源
@@ -1197,6 +1219,11 @@ class InteractiveLoop:
                     push()
                 except Exception:
                     _logger.debug("推送启动欢迎卡失败", exc_info=True)
+        # ★ 2026-12-30（load 命令行：先品牌页、后消息内容）：品牌页之后显示
+        #   加载的历史消息（push_splash 为 True 时上一步延迟了显示；单次
+        #   模式已在 _setup_session 内显示，不重复）。
+        if push_splash and loaded_data:
+            _display_loaded_messages(session, self._chat_ui)
         _register_session_handlers(session, self._monitor, self._loop_state, self._chat_ui)
         return session, state
 
@@ -1288,7 +1315,7 @@ class InteractiveLoop:
         self._direct_cmd_lock = asyncio.Lock()
         self._direct_tasks.clear()
 
-        # ── 初始化 ChatUI ──
+        # ── 初始化 ChatUI（仅创建；渲染线程延后到终端进入 cbreak 之后启动） ──
         self._setup_chat_ui()
 
         # ── 创建 EscapeMonitor 实例（需在 _setup_session_and_handlers 之前，
@@ -1297,6 +1324,19 @@ class InteractiveLoop:
         #   _setup_session_and_handlers → _setup_monitor 顺序为既有约束（注释强调），
         #   Builder 模式改造改动大且当前顺序已有注释约束 → **标记 P2 遗留**，保留现状。
         self._create_monitor()
+
+        # ★ 2026-12-30（启动期一直按回车导致渲染错乱修复）：渲染线程启动前
+        #   先把终端切到 cbreak（关闭 ICANON/ECHO）——修复前渲染线程先启动、
+        #   终端仍是规范+回显模式（直到 _setup_monitor 里 monitor.start() 才
+        #   切），启动窗口内按键被行规程回显（Enter → "\r\n"）混入 TUI 输出
+        #   流：屏幕被额外换行挤动而同期的渲染器屏幕记账并不知情 → 渲染错乱
+        #   （重复 banner、行错位）。cbreak 提前进入后启动期按键不再回显；
+        #   此前堆在输入队列里的按键字节由 monitor.start() 的 tty.setcbreak
+        #   （TCSAFLUSH）清掉（启动期按键丢弃，用户重按即可）。
+        self._monitor.apply_monitor_settings()
+
+        # ── 启动渲染线程（此后开始上屏） ──
+        self._start_chat_ui()
 
         # ── 初始化会话 ──
         session, state = self._setup_session_and_handlers(
