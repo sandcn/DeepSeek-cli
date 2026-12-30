@@ -479,6 +479,12 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         # 子解析递归深度（details/fenced div 正文的嵌套块解析）。
         self._sub_parse_depth: int = 0
 
+        # 活动行「完整行」子解析兜底缓存（见 ``_preview_block_start_fallback``）：
+        # key = stripped 行文本 → 预览 Token 列表 / None（有界，满则清空）。
+        self._preview_line_cache: dict = {}
+        # 活动行兜底解析的节流状态：(上次行文本, 上次结果)（见方法体）。
+        self._preview_line_throttle: tuple | None = None
+
     def _reset_normal_state(self):
         """重置 NORMAL 状态变量。"""
         self._pending_lines = []
@@ -839,8 +845,34 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         text = text.strip()
         if not text:
             return out
+        # ★ 表格分隔行的活动行（``|---`` / ``|---|---|`` / ``|:--|--:|``）：
+        #   分隔行属于表格语法（换行后并入表格、确定列数与对齐），不是正文
+        #   ——修复前按段落预览在表格下方显示 ``|—|—|``（行内排版把 ``--``
+        #   替成破折号），换行瞬间又消失。
+        if self._is_table_separator_tail(text):
+            return out
         out.append(Token(TokenType.PARAGRAPH, text, {"preview": True}))
         return out
+
+    @staticmethod
+    def _is_table_separator_tail(text: str) -> bool:
+        """活动行是否为（未输完的）表格分隔行：只含 ``|`` / ``-`` / ``:`` /
+        空白，且至少一个 ``-``。
+
+        覆盖完整分隔行（``|---|---|``）与输入过程中的前缀形态（``|-`` /
+        ``|:--`` / ``|---|``）——这类行换行后会被 ``_is_table_separator``
+        识别并建立表格，预览期间不应作为正文显示。不含 ``-`` 的行（单独的
+        ``|``）不匹配（仍是普通文本 / 表格行的开头）。
+        """
+        if not text or text[0] not in '|-:':
+            return False
+        saw_dash = False
+        for ch in text:
+            if ch == '-':
+                saw_dash = True
+            elif ch not in '|: \t':
+                return False
+        return saw_dash
 
     @staticmethod
     def _preview_pending_single_row(row: str) -> list[Token]:
@@ -1263,9 +1295,10 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
             if inner_text:
                 classified = self._classify_preview_block(
                     _strip_left(inner_text).rstrip(), inner_text)
-                if classified:
-                    self._mark_bq_depth(classified, 0, tail_depth)
-                    out.extend(classified)
+                if classified is not None:
+                    if classified:
+                        self._mark_bq_depth(classified, 0, tail_depth)
+                        out.extend(classified)
                 else:
                     out.append(Token(TokenType.BLOCKQUOTE_LINE, inner_text,
                                      {"depth": tail_depth, "preview": True}))
@@ -1614,7 +1647,9 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 meta["preview_dropped"] = dropped
             out.append(Token(TokenType.PARAGRAPH, "\n".join(tail_lines), meta))
         classified = self._classify_preview_line(tail) if tail else None
-        if classified:
+        if classified is not None:
+            # ``[]`` = 该活动行换行后会被解析器消费（定义行 / 注释行）——
+            # 预览同样不显示（修复前 falsy 判退化为显示字面原文）。
             out.extend(classified)
         elif tail:
             if out:
@@ -1719,8 +1754,11 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 if text:
                     inner_tokens = self._classify_preview_block(
                         _strip_left(text).rstrip(), text)
-                if inner_tokens:
-                    self._mark_bq_depth(inner_tokens, 0, depth)
+                if inner_tokens is not None:
+                    # ``[]`` = 引用内活动行换行后被解析器消费（定义行等）→
+                    # 预览不显示（修复前 falsy 判退化为显示 ``│ [a]: url``）。
+                    if inner_tokens:
+                        self._mark_bq_depth(inner_tokens, 0, depth)
                     return inner_tokens
                 return [
                     Token(TokenType.BLOCKQUOTE_OPEN, "",
@@ -1752,6 +1790,15 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                     and _is_code_fence_line(stripped)):
                 info = self._try_code_fence_start(stripped)
                 if info is not None:
+                    lang = str(info.get('lang') or '')
+                    # ★ 围栏语言为 mermaid（`` ```mermaid ``）时提交路径进入
+                    #   MERMAID 块（``_start_code_fence``）——活动行预览同样给
+                    #   空图表预览（修复前按代码围栏预览 `` ```mermaid [mermaid] ``
+                    #   ，换行瞬间变成 ``📊 (空图表)``）。
+                    if lang.lower().startswith('mermaid'):
+                        return [Token(TokenType.MERMAID_BLOCK_CLOSE, "", {
+                            "source": "", "lang": lang, "preview": True,
+                        })]
                     return [Token(TokenType.CODE_BLOCK, "", {
                         "lang": info.get('lang') or 'text',
                         "attrs": info.get('attrs', ""),
@@ -1827,7 +1874,177 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
                 })]
         except Exception:
             return None
-        return None
+        # ★ 其余块级起始语法的活动行预览兜底（HTML 开标签 / details / 告示 /
+        #   fenced div / 数学块 / 表格行 / 行块 / 定义行 / 注释行）——
+        #   未命中时返回 ``None``（调用方回退原有段落预览）。
+        return self._preview_block_start_fallback(stripped, line)
+
+    #: 活动行「完整行」子解析兜底可处理的块级起始首字符（HTML / 告示 /
+    #: fenced div / 数学 / 表格 / 行块 / 定义行 / 注释行）。
+    _PREVIEW_LINE_FALLBACK_CHARS = frozenset("<!?:$\\|[")
+
+    #: 活动行预览解析缓存条目上限（超限整体清空）。
+    _PREVIEW_LINE_CACHE_MAX = 64
+
+    #: 活动行兜底解析的帧成本节流起点（行字符数）：短于此值逐帧实时。
+    _PREVIEW_LINE_THROTTLE_MIN = 64
+
+    def _preview_block_start_fallback(self, stripped: str,
+                                      line: str) -> list[Token] | None:
+        """未换行活动行「块级起始语法」的预览兜底（与换行后的提交同源）。
+
+        把活动行当作**完整一行**交给隔离子解析器（``feed`` + ``peek_pending``），
+        取其 committed + 未闭合预览 Token——与「该行已收到换行」的预览一致。
+        修复前 ``_classify_preview_block`` 只覆盖列表 / 引用 / 分隔线 / 围栏 /
+        标题 / TOC，以下块级起始语法在活动行阶段以字面原文显示、换行瞬间变成
+        语义化块（形态跳变）：HTML 开标签（``<div>`` / ``<p>`` / ``<h1>`` /
+        ``<blockquote>`` / ``<pre>`` / ``<table>`` / ``<details>`` / ``<hr>`` /
+        空元素…）、告示（``!!!`` / ``???``）、fenced div（``:::``）、数学块
+        （``$$`` / ``$$...$$`` / ``\\[...\\]``）、表格行（``| a | b |``）、
+        行块（``| line block``）、定义行（``[a]: url`` / ``[^1]: note``）与
+        注释行（``[//]: ...``，换行后不显示）。
+
+        返回语义：
+
+          - ``None``：不是可确定的块级起始（普通文本行等）——调用方回退原有
+            段落预览逻辑（软换行合并语义不变）；
+          - ``[]``：该行换行后会被解析器消费（定义行 / 注释行）——活动行同样
+            不显示（修复前显示字面原文、换行瞬间消失）；
+          - 非空列表：对应的预览 Token（与换行后的预览同源）。
+
+        隔离：子解析器使用**影子 RenderContext**（拷贝 ref_map / fn_map /
+        fn_order / fn_blocks / abbr_map / 标题计数器等可变状态），预览解析的
+        登记（参考链接 / 脚注定义）不污染主上下文；结果按行文本缓存（有界），
+        返回**拷贝**（调用方会写 token.meta，如引用前缀），缓存对象不被原地修改。
+        """
+        if not stripped or stripped[0] not in self._PREVIEW_LINE_FALLBACK_CHARS:
+            return None
+        # 快速预筛：只对「首字符即可判定为块级起始」的行做子解析（普通文本行
+        # 不进入，避免每帧无谓的子解析成本）。
+        first = stripped[0]
+        if first == '!':
+            if stripped[:3] != '!!!':
+                return None
+        elif first == '?':
+            if stripped[:3] != '???':
+                return None
+        elif first == ':':
+            if not (stripped.startswith(':::')
+                    or (len(stripped) > 1 and stripped[1] in ' \t')):
+                return None
+        elif first == '$':
+            if len(stripped) < 2 or stripped[1] != '$':
+                return None
+        elif first == '|':
+            if not (_is_table_row(stripped) or stripped == '|'
+                    or stripped.startswith('| ')):
+                return None
+        elif first == '[':
+            if ']:' not in stripped:
+                return None
+        elif first == '<':
+            # HTML 块起始：details 或块级 HTML 标签（`<p>` / `<h1>` / `<div>` …）
+            if not (self._try_details_open(stripped)
+                    or self._try_block_html(stripped) is not None):
+                return None
+        cache = self._preview_line_cache
+        if stripped in cache:
+            cached = cache[stripped]
+            if cached is None:
+                return None
+            return [Token(t.type, t.content, dict(t.meta or {})) for t in cached]
+        # ★ 帧成本节流（超长活动行）：子解析是 O(行长) 的整行解析，逐字符
+        #   写入会退化为 O(n²)（3000 字符的 ``<div>…`` / ``$$…$$`` 逐字符
+        #   写入实测 0.5~0.9s）。短行（< 64 字符）逐帧实时；长行按增长步长
+        #   ``clamp(上次长度 // 8, 64, 512)`` 复用上次结果（刷新次数 ~O(log n)，
+        #   总成本与行长线性，滞后 ≤ 步长；提交路径不受影响）。
+        throttle = self._preview_line_throttle
+        if (throttle is not None
+                and len(stripped) >= self._PREVIEW_LINE_THROTTLE_MIN):
+            prev_key, prev_result = throttle
+            prev_len = len(prev_key)
+            if (len(stripped) >= prev_len
+                    and self._same_line_append(prev_key, stripped)):
+                step = prev_len // 8
+                if step < 64:
+                    step = 64
+                elif step > 512:
+                    step = 512
+                if len(stripped) - prev_len < step:
+                    if prev_result is None:
+                        return None
+                    return [Token(t.type, t.content, dict(t.meta or {}))
+                            for t in prev_result]
+        try:
+            sub = RegexFreeBlockParser(ctx=self._shadow_render_ctx())
+            tokens = list(sub.feed(stripped + "\n"))
+            pending = sub.peek_pending()
+            if pending:
+                tokens.extend(pending)
+            if not tokens:
+                # 消费型行（参考链接 / 脚注定义 / 注释行）
+                result: list[Token] | None = []
+            elif all(t.type is TokenType.PARAGRAPH for t in tokens):
+                # 普通文本行：``| `` 行块（``_handle_table`` 的 line block 分支）
+                # 与 HTML 块段落（``<p>x`` 的子解析结果是 PARAGRAPH）本身就是
+                # 块级语义，采用子解析结果；其余回退段落预览。
+                result = tokens if stripped[0] in '|<' else None
+            else:
+                result = tokens
+        except Exception:
+            _logger.debug("活动行预览子解析异常，回退段落预览", exc_info=True)
+            return None
+        materialized: list[Token] | None = None
+        if result is not None:
+            materialized = []
+            for t in result:
+                meta = dict(t.meta or {})
+                if t.type is TokenType.HTML_BLOCK_LINE:
+                    # 活动行 HTML 内容行走预览渲染的**尾部窗口化**
+                    # （``_window_html_line_token``）——超长单行每帧整行渲染
+                    # 会随行长线性累计（10000 字符单行逐字符写入实测 1.4s）。
+                    meta["preview"] = True
+                materialized.append(Token(t.type, t.content, meta))
+        if len(cache) >= self._PREVIEW_LINE_CACHE_MAX:
+            cache.clear()
+        cache[stripped] = materialized
+        self._preview_line_throttle = (stripped, materialized)
+        if materialized is None:
+            return None
+        return [Token(t.type, t.content, dict(t.meta or {})) for t in materialized]
+
+    @staticmethod
+    def _same_line_append(prev: str, curr: str) -> bool:
+        """``curr`` 是否为 ``prev``（同一活动行的）纯追加（O(1) 两端窗口比对）。
+
+        逐字符写入时每帧比较全文前缀是 O(行长)（累计 O(n²)）——只比首尾窗口
+        即可判定「同一行的追加」（行被换行 / 切换后起点或旧尾部不再一致）。
+        """
+        n = len(prev)
+        if n == 0 or len(curr) < n:
+            return False
+        if curr is prev:
+            return True
+        head = 16 if n > 16 else n
+        if prev[:head] != curr[:head]:
+            return False
+        tail = 32 if n > 32 else n
+        return prev[n - tail:] == curr[n - tail:n]
+
+    def _shadow_render_ctx(self) -> RenderContext:
+        """活动行预览子解析用的**影子** RenderContext（不污染主上下文）。"""
+        src = self._ctx
+        return RenderContext(
+            ref_map=dict(getattr(src, "ref_map", {}) or {}),
+            fn_map=dict(getattr(src, "fn_map", {}) or {}),
+            fn_order=list(getattr(src, "fn_order", ()) or []),
+            fn_blocks=set(getattr(src, "fn_blocks", ()) or set()),
+            abbr_map=dict(getattr(src, "abbr_map", {}) or {}),
+            fn_counter=int(getattr(src, "fn_counter", 0) or 0),
+            heading_numbering=bool(getattr(src, "heading_numbering", False)),
+            heading_counters=dict(getattr(src, "heading_counters", {}) or {}),
+            toc=getattr(src, "toc", None),
+        )
 
     def _classify_preview_nested(self, line: str) -> list[Token] | None:
         """列表项内**块级起始行**的预览 Token（带列表前缀元数据）。
@@ -1845,8 +2062,11 @@ class RegexFreeBlockParser(_BlockParserStreamMixin):
         if not inner_stripped:
             return None
         toks = self._classify_preview_block(inner_stripped, inner_line)
-        if not toks:
+        if toks is None:
             return None
+        if not toks:
+            # ``[]`` = 内层活动行换行后会被解析器消费（定义行 / 注释行）→ 不显示
+            return []
         depth = len(self._list_indents) or 1
         if toks[0].type is TokenType.LIST_ITEM:
             # 列表项内的**子列表**：层级 = 当前层 + 1（与提交路径

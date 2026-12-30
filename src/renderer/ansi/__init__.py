@@ -1729,7 +1729,9 @@ class AnsiStreamRenderer:
         dropped = int(token.meta.get("preview_dropped", 0) or 0)
         return self._render_container_preview(
             head, body, dropped, "admonition",
-            ("admonition", atype, title, collapsible, head_text),
+            # ★ 节流 / 行级缓存键须含**全部**头参数：修复前缺 ``collapsed``，
+            #   同类型同标题但折叠态不同的容器会复用旧预览头（``▶`` vs ``▾``）。
+            ("admonition", atype, title, collapsible, collapsed, head_text),
             _blocks.render_admonition_body_lines, indent="    ",
         )
 
@@ -1746,7 +1748,11 @@ class AnsiStreamRenderer:
             lambda: _blocks.render_details_head(summary, is_open))
         dropped = int(token.meta.get("preview_dropped", 0) or 0)
         return self._render_container_preview(
-            head, body, dropped, "details", ("details", summary),
+            head, body, dropped, "details",
+            # ★ 节流 / 行级缓存键须含 ``is_open``：修复前键只有 summary，
+            #   `<details open>` 与 `<details>` 同 summary 时复用旧头
+            #   （``▶`` / ``▼`` 错配）。
+            ("details", summary, is_open),
             _blocks.render_details_body_lines, indent="  ",
         )
 
@@ -1763,7 +1769,10 @@ class AnsiStreamRenderer:
             lambda: _blocks.render_fenced_div_head(dtype, head_text))
         dropped = int(token.meta.get("preview_dropped", 0) or 0)
         return self._render_container_preview(
-            head, body, dropped, "fenced_div", ("fenced_div", dtype),
+            head, body, dropped, "fenced_div",
+            # ★ 节流 / 行级缓存键须含 ``head_text``：修复前只有类型名，
+            #   ``::: warning`` 与 ``::: warning "标题"`` 复用旧头（标题滞后）。
+            ("fenced_div", dtype, head_text),
             _blocks.render_fenced_div_body_lines, indent="  ",
         )
 
