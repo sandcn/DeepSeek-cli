@@ -87,6 +87,39 @@ def _parse_bash_result_fields(result: str) -> tuple[str, str, "int | None"]:
     return (result, "", None)
 
 
+def _parse_bash_result_duration_ms(result: str) -> "int | None":
+    """解析 bash 工具结果 JSON 中的 ``duration_ms``（命令运行时长，毫秒）。
+
+    bash 工具返回给大模型的 JSON 为 ``{"stdout", "stderr", "returncode",
+    "duration_ms"}``；本函数从同一字符串取出 ``duration_ms``，供后台任务
+    记录、``_collect_done_background_messages`` 结果消息与 ``bash_opt``
+    ``op=wait_all`` 复用。
+
+    回退语义：空串 / 非 JSON / 非对象 / 无 ``duration_ms`` / 非数值时返回
+    ``None``（旧格式结果没有运行时长）；负数按 0 处理。
+
+    Args:
+        result: bash 工具结果字符串（三元 JSON + ``duration_ms``）。
+
+    Returns:
+        非负整数毫秒；无法解析时为 None。
+    """
+    if not result:
+        return None
+    try:
+        data = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("duration_ms")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return max(0, int(round(value)))
+
+
 def _serialize_tool_arguments(arguments: Any) -> str:
     """安全序列化 tool_call arguments 为 JSON 字符串。
 
@@ -718,10 +751,11 @@ class BaseAgent:
         """标记 bash 后台任务完成并写入命令输出（三元 JSON 结果）。
 
         result 为 bash 工具的三元 JSON 字符串（{"stdout", "stderr",
-        "returncode"}）；写入时同步解析展开为任务记录的独立字段
-        stdout / stderr / returncode，供 bash_opt wait_all 与
-        _collect_done_background_messages 直接读取（无需二次解析）。
-        解析失败（旧格式纯文本）时 stdout 取原文、returncode 为 None。
+        "returncode", "duration_ms"}）；写入时同步解析展开为任务记录的独立
+        字段 stdout / stderr / returncode / duration_ms，供 bash_opt
+        wait_all 与 _collect_done_background_messages 直接读取（无需二次
+        解析）。解析失败（旧格式纯文本）时 stdout 取原文、returncode 与
+        duration_ms 为 None。
 
         Args:
             task_id: 后台 bash 任务 ID
@@ -736,6 +770,9 @@ class BaseAgent:
             record["stdout"], record["stderr"], record["returncode"] = (
                 _parse_bash_result_fields(result)
             )
+            # 命令运行时长（毫秒；旧格式结果无该字段 → None），供
+            # _collect_done_background_messages / bash_opt wait_all 带上
+            record["duration_ms"] = _parse_bash_result_duration_ms(result)
             record["status"] = status
             record["done"] = True
         # TUI 模式行行首统计（bash · N · subagent · N；bash/subagent 分列）
@@ -940,10 +977,11 @@ class BaseAgent:
         """收集所有已完成 **bash** 后台任务的结果为 JSON 用户消息，并从 bash 表移除。
 
         每条消息格式：{"task_id": "...", "status": "...",
-        "stdout": "...", "stderr": "...", "returncode": N}——命令输出按
-        bash 三元 JSON 结构展开（stdout/stderr/returncode 分离）。
-        _complete_background_task 已把三字段写入任务记录，这里直接读取；
-        记录缺失字段（异常路径）时回退解析 result 原文。
+        "stdout": "...", "stderr": "...", "returncode": N,
+        "duration_ms": 毫秒}——命令输出按 bash 三元 JSON 结构展开
+        （stdout/stderr/returncode 分离）并带上命令运行时长 duration_ms。
+        _complete_background_task 已把三字段与 duration_ms 写入任务记录，
+        这里直接读取；记录缺失字段（异常路径）时回退解析 result 原文。
 
         ★ 被 bash_opt 工具管理的任务（managed_by_tool=True）只清理、不生成消息：
         其结果已由大模型通过 bash_opt wait_all 主动获取（或由 stdin/keys 交互管理），
@@ -969,8 +1007,15 @@ class BaseAgent:
                         stdout = record.get("stdout", "")
                         stderr = record.get("stderr", "")
                         returncode = record.get("returncode")
+                        duration_ms = record.get("duration_ms")
+                        if (isinstance(duration_ms, bool)
+                                or not isinstance(duration_ms, int)):
+                            duration_ms = _parse_bash_result_duration_ms(
+                                record.get("result", ""))
                     else:
                         stdout, stderr, returncode = _parse_bash_result_fields(
+                            record.get("result", ""))
+                        duration_ms = _parse_bash_result_duration_ms(
                             record.get("result", ""))
                     payload = {
                         "task_id": task_id,
@@ -978,6 +1023,7 @@ class BaseAgent:
                         "stdout": stdout,
                         "stderr": stderr,
                         "returncode": returncode,
+                        "duration_ms": duration_ms,
                     }
                     messages.append(json.dumps(payload, ensure_ascii=False))
                 done_ids.append(task_id)
@@ -1226,13 +1272,15 @@ class BaseAgent:
                             if not rec.get("managed_by_tool"):
                                 rec["managed_by_tool"] = True
                             # 任务仍在运行：result 尚无最终输出（空串），
-                            # 三元字段占位，完整结果由 bash_opt wait_all 获取
+                            # 三元字段占位（duration_ms 未完成 → None），
+                            # 完整结果由 bash_opt wait_all 获取
                             running_msgs.append(json.dumps({
                                 "task_id": task_id,
                                 "status": "running",
                                 "stdout": rec.get("stdout", ""),
                                 "stderr": rec.get("stderr", ""),
                                 "returncode": rec.get("returncode"),
+                                "duration_ms": None,
                             }, ensure_ascii=False))
                             break
                 if running_msgs:

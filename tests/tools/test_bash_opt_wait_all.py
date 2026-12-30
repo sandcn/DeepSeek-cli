@@ -318,3 +318,42 @@ async def test_wait_all_running_output_keeps_tail_lines() -> None:
             await rec["task"]
     assert payload["tasks"][0]["stdout"] == "line4\nline5\n"
     assert len(rec["read_buffer"]) == 1  # 缓冲未被消费
+
+
+# ── 命令运行时长 duration_ms ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_wait_all_includes_duration_ms_for_completed_task() -> None:
+    """wait_all 已完成任务项带 duration_ms（运行中为 None）。"""
+    agent = _FakeAgent()
+    done_rec = _make_rec(done=True, stdout="ok\n", returncode=0)
+    done_rec["duration_ms"] = 456
+    running_rec = _make_rec(output="run\n")
+    running_rec["task"] = asyncio.ensure_future(asyncio.sleep(30))
+    agent._background_tasks["bg-done"] = done_rec
+    agent._background_tasks["bg-run"] = running_rec
+    try:
+        payload = json.loads(await asyncio.wait_for(
+            _execute(_wait_all(timeout=30), agent), timeout=5))["results"][0]
+    finally:
+        running_rec["task"].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running_rec["task"]
+    by_id = {item["task_id"]: item for item in payload["tasks"]}
+    assert by_id["bg-done"]["duration_ms"] == 456
+    assert by_id["bg-run"]["duration_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_wait_all_duration_ms_falls_back_to_result_json() -> None:
+    """任务记录无 duration_ms 字段时回退解析 result 原文（旧记录兼容）。"""
+    agent = _FakeAgent()
+    rec = _make_rec(done=True, stdout="", returncode=0)
+    del rec["stdout"], rec["stderr"], rec["returncode"]
+    rec["result"] = json.dumps({
+        "stdout": "ok", "stderr": "", "returncode": 0, "duration_ms": 789,
+    })
+    agent._background_tasks["bg-old"] = rec
+    payload = await _run(_wait_all(timeout=1), agent)
+    assert payload["tasks"][0]["duration_ms"] == 789

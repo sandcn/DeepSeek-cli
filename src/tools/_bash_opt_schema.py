@@ -263,7 +263,7 @@ def build_bash_opt_schema() -> dict[str, Any]:
                 "read 为增量读取：读后清空、"
                 "立即返回、不接管任务生命周期（默认最后 1000 行，max_lines=0 "
                 "不限）；wait_all（无需 task_id）任一后台 bash 完成即返回所有"
-                "任务（已完成给 stdout/stderr/returncode 并移除，未完成给 "
+                "任务（已完成给 stdout/stderr/returncode/duration_ms 并移除，未完成给 "
                 "status=running 与实时输出，任务继续运行；timeout 默认 300、"
                 "0 不限）；kill 杀进程树并校验残留。GUI 只有"
                 "光标、截图、键盘：window 选目标窗口（缺省 main，可 #N/title:"

@@ -769,6 +769,73 @@ def test_syntax_hint_only_appended_on_failure() -> None:
     assert "环境提示" in failed["stdout"]
 
 
+# ═══════════════════════════════════════════════════════════════
+# 命令运行时长 duration_ms
+# ═══════════════════════════════════════════════════════════════
+
+def test_format_result_includes_duration_ms() -> None:
+    """bash 返回 JSON 带 duration_ms（命令运行时长，毫秒）；缺失/非法 → 0。"""
+    payload = json.loads(BashFunc._format_result({
+        "stdout": "ok", "stderr": "", "returncode": 0, "duration_ms": 123,
+    }))
+    assert payload["duration_ms"] == 123
+    for bad in (None, "12", True, float("nan"), float("inf"), -5):
+        payload = json.loads(BashFunc._format_result({
+            "stdout": "", "stderr": "", "returncode": 0, "duration_ms": bad,
+        }))
+        assert payload["duration_ms"] == 0
+
+
+def test_error_result_includes_duration_ms_zero() -> None:
+    """工具级错误（命令未运行）同样带 duration_ms=0。"""
+    payload = json.loads(BashFunc._error_result("(拒绝执行危险命令)"))
+    assert payload["returncode"] == -1
+    assert payload["duration_ms"] == 0
+
+
+@_needs_pty
+async def test_duration_ms_measures_command_runtime() -> None:
+    """真实执行：duration_ms 反映命令运行时长（sleep 0.3 → 至少 250ms）。"""
+    payload = json.loads(await BashFunc("sleep 0.3").execute())
+    assert payload["returncode"] == 0
+    assert payload["duration_ms"] >= 250
+    assert payload["duration_ms"] < 10000
+
+
+def test_background_result_carries_duration_ms() -> None:
+    """后台任务完成结果（对话轮次收集）带 duration_ms。"""
+    agent = base_agent_module.BaseAgent.__new__(base_agent_module.BaseAgent)
+    agent._background_tasks = {"bg-1": {
+        "task": None, "done": False, "status": "running", "result": "",
+    }}
+    agent._complete_background_task("bg-1", json.dumps({
+        "stdout": "ok", "stderr": "", "returncode": 0, "duration_ms": 321,
+    }))
+    assert agent._background_tasks["bg-1"]["duration_ms"] == 321
+    messages = base_agent_module.BaseAgent._collect_done_background_messages(agent)
+    assert len(messages) == 1
+    assert json.loads(messages[0])["duration_ms"] == 321
+
+
+def test_parse_bash_result_duration_ms_protocol() -> None:
+    """duration_ms 解析：正常数值 → 毫秒；旧格式 / 非法 → None。"""
+    parse = base_agent_module._parse_bash_result_duration_ms
+    assert parse(json.dumps({
+        "stdout": "", "stderr": "", "returncode": 0, "duration_ms": 45,
+    })) == 45
+    assert parse(json.dumps({
+        "stdout": "", "stderr": "", "returncode": 0, "duration_ms": -3,
+    })) == 0
+    assert parse(json.dumps({
+        "stdout": "", "stderr": "", "returncode": 0,
+    })) is None
+    assert parse(json.dumps({
+        "stdout": "", "stderr": "", "returncode": 0, "duration_ms": "45",
+    })) is None
+    assert parse("旧格式纯文本") is None
+    assert parse("") is None
+
+
 def test_display_params_respects_max_len() -> None:
     text = BashFunc.display_params({"command": "x" * 500})
     assert len(text) <= 80 + 2

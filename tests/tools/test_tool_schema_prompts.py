@@ -54,7 +54,9 @@ _DESC_LIMIT = 550
 #: 功能描述与用法例补充类别清单，约 +180 字符，当前 2929），预算相应上调。
 #: 2026-12（用户需求）：类别名改用英文标识（browser/editor/... 11 个英文名
 #: 替换中文短名，约 +121 字符，当前 3050），预算相应上调。
-_DESC_LIMITS = {"bash": 820, "bash_opt": 3100, "blender": 900, "subagent_opt": 800}
+#: 2026-12（用户需求）：``bash`` 结果 JSON 新增 ``duration_ms``（命令运行
+#: 时长，毫秒）说明，预算相应上调（仍为防回涨硬上限）。
+_DESC_LIMITS = {"bash": 880, "bash_opt": 3100, "blender": 900, "subagent_opt": 800}
 
 #: 全部工具 function.description 总字符上限（示例化后留余量）。
 #: 2026-10-24（用户需求）：文件 / 目录类工具统一补「不得用 bash 替代」正反例，
@@ -313,6 +315,7 @@ def test_tool_selection_guidance_present() -> None:
     assert "增量读取" in bash_opt_desc
     assert "任务继续运行" in bash_opt_desc
     assert "wait_all" in bash_opt_desc
+    assert "duration_ms" in bash_opt_desc
     # 2026-10-25（用户需求）：bash 提词必须要求「后台任务一定要用 bash_opt
     # 清理」（wait_all 收尾 / kill 终止），并明确不得用 bash 跑 kill/taskkill。
     bash_desc = schemas["bash"]["function"]["description"]
@@ -364,6 +367,7 @@ def test_key_function_contracts_after_trimming() -> None:
 
     bash_desc = schemas["bash"]["function"]["description"]
     assert "returncode" in bash_desc
+    assert "duration_ms" in bash_desc
     assert "task_id" in bash_desc
     assert "60 秒" in bash_desc
     # timeout 参数（前台等待秒数，默认 60 秒；到时自动转后台）在 schema 中声明

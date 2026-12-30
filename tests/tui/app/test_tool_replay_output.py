@@ -29,6 +29,14 @@ def test_bash_empty_output_returns_empty_text() -> None:
     assert format_tool_message_content("bash", _bash_json()) == ""
 
 
+def test_bash_duration_ms_not_shown_in_replay() -> None:
+    """duration_ms 只给模型看，历史回放正文仍只显示 stdout/stderr。"""
+    content = json.dumps({
+        "stdout": "hi\n", "stderr": "", "returncode": 0, "duration_ms": 42,
+    }, ensure_ascii=False)
+    assert format_tool_message_content("bash", content) == "hi"
+
+
 def test_bash_legacy_plain_text_unchanged() -> None:
     assert format_tool_message_content("bash", "旧格式纯文本") == "旧格式纯文本"
 

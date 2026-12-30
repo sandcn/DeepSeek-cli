@@ -2362,6 +2362,14 @@ def _is_ctrl_c_exit(returncode: "int | None") -> bool:
     return returncode == _SIGINT_RAW_RC or returncode == _WIN_CTRL_C_EXIT
 
 
+def _elapsed_ms(started: float) -> int:
+    """自 ``started``（``time.monotonic()``）到当前的耗时（毫秒，非负整数）。
+
+    bash 工具结果 JSON 的 ``duration_ms``（命令运行时长）由它计算。
+    """
+    return max(0, int(round((time.monotonic() - started) * 1000)))
+
+
 def _notify_pty_ready(callback, master_fd, resize_fn) -> None:
     """调用 ``pty_ready_fn``，兼容只接受 ``master_fd`` 的旧回调。
 
@@ -2418,7 +2426,8 @@ class BashFunc(Func):
                     "危险命令（rm -rf / sudo / mkfs / dd 等）会弹窗让用户确认是否执行，"
                     "取消/超时默认拒绝。"
                     "命令在伪终端中执行，stdout/stderr 合并到 stdout（stderr 通常为空）；"
-                    "returncode 为命令退出码（信号终止为 128+信号号，-1 表示未真正执行）。"
+                    "returncode 为命令退出码（信号终止为 128+信号号，-1 表示未真正执行）；"
+                    "结果 JSON 含 duration_ms（命令运行时长，毫秒）。"
                     "stdout 最多保留 1000 行（超出保留尾部并标注截断）；"
                     f"前台超过 timeout 秒（宽限 {cls._FRONT_WAIT_GRACE:g} 秒）"
                     f"未完成自动转后台（不终止进程，timeout 默认 {cls._AUTO_BG_TIMEOUT} 秒），"
@@ -2626,11 +2635,15 @@ class BashFunc(Func):
         return output
 
     # ── 三元 JSON 结果组装 ─────────────────────────────
-    # 返回给大模型的结构：{"stdout": ..., "stderr": ..., "returncode": N}
+    # 返回给大模型的结构：{"stdout": ..., "stderr": ..., "returncode": N,
+    #   "duration_ms": 毫秒}
     #   - stdout / stderr：各自截断（MAX_LINES 行，保留尾部）后输出
     #   - returncode：**命令的退出码（bash $? 语义）**——正常退出即 shell
     #     进程退出码；被信号杀死转换为 128+sig（如 SIGKILL → 137，与 bash
     #     一致）；-1 仅用于工具级错误（命令未真正执行：拒绝/取消/异常）
+    #   - duration_ms：**命令运行时长（毫秒整数）**——子进程启动到结束的
+    #     单调时钟差值（见 _run_pty / _run_conpty 的 _elapsed_ms）；
+    #     工具级错误（命令未真正执行）为 0
 
     @staticmethod
     def _bash_rc(returncode: "int | None") -> int:
@@ -2676,11 +2689,13 @@ class BashFunc(Func):
         转义）。
 
         Args:
-            res: {"stdout": str, "stderr": str, "returncode": int}
+            res: {"stdout": str, "stderr": str, "returncode": int,
+                  "duration_ms": int | None}
 
         Returns:
             JSON 字符串：stdout/stderr 分别截断（超 MAX_LINES 行保留尾部），
-            returncode 原样输出；stdout / stderr 中任一侧出现 PowerShell
+            returncode 原样输出，duration_ms 为命令运行时长（毫秒整数，
+            缺失 / 非法按 0）；stdout / stderr 中任一侧出现 PowerShell
             语法错误（``&&`` / ``||`` / ``1>&2``）时，在该字段末尾附上
             当前环境可用的改写方式（见 :meth:`_append_shell_syntax_hint`）。
         """
@@ -2701,7 +2716,17 @@ class BashFunc(Func):
             "stdout": stdout,
             "stderr": stderr,
             "returncode": res.get("returncode"),
+            "duration_ms": cls._normalize_duration_ms(res.get("duration_ms")),
         }, ensure_ascii=False)
+
+    @staticmethod
+    def _normalize_duration_ms(value) -> int:
+        """把命令运行时长规范化为非负整数毫秒（缺失 / 非法 / 负值 → 0）。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        if value != value or value in (float("inf"), float("-inf")):
+            return 0
+        return max(0, int(round(value)))
 
     @classmethod
     def _append_shell_syntax_hint(cls, text: str, returncode: "int | None" = None) -> str:
@@ -2764,6 +2789,8 @@ class BashFunc(Func):
             "stdout": "",
             "stderr": message,
             "returncode": -1,
+            # 命令未真正执行：无运行时长
+            "duration_ms": 0,
         }, ensure_ascii=False)
 
     # ── 共享读取循环 ─────────────────────────────────────
@@ -2947,7 +2974,8 @@ class BashFunc(Func):
                           供后台任务记录进程句柄（bash_opt 工具写入输入用）。
 
         Returns:
-            结构化结果 dict：{"stdout": str, "stderr": str, "returncode": int}
+            结构化结果 dict：{"stdout": str, "stderr": str, "returncode": int,
+            "duration_ms": int}
             （PTY 模式 stdout/stderr 物理合并到同一 master fd，无法分离，
             全部输出归入 stdout；stderr 恒为空——**例外**是命令被中断或读取
             输出流异常时，此时 stderr 放提示，便于模型区分「无输出正常退出」
@@ -2962,6 +2990,7 @@ class BashFunc(Func):
                            "Windows 需要 ConPTY（Windows 10 1809+），"
                            "POSIX 需要 pty.openpty / fcntl)"),
                 "returncode": -1,
+                "duration_ms": 0,
             }
         if os.name == "nt":
             # Windows：PTY 走 ConPTY（见 _conpty 模块）。POSIX 的 pty/fcntl
@@ -2971,6 +3000,8 @@ class BashFunc(Func):
                 pty_ready_fn=pty_ready_fn,
                 interactive_ready_fn=interactive_ready_fn,
             )
+        #: 命令运行时长起算点（结果 JSON 的 ``duration_ms``）
+        started = time.monotonic()
         import fcntl
         import pty
         import struct
@@ -3187,6 +3218,7 @@ class BashFunc(Func):
                 "stdout": stdout,
                 "stderr": f"(读取输出异常，命令已终止: {read_error})",
                 "returncode": -1,
+                "duration_ms": _elapsed_ms(started),
             }
         if _interrupted or _is_ctrl_c_exit(raw_returncode):
             # ★ 中断提示（2026-10-20 修复）：Ctrl+C / Esc 中断时旧实现返回
@@ -3194,12 +3226,13 @@ class BashFunc(Func):
             #   没有提示，模型只能靠退出码猜。这里保留已读到的输出，并像
             #   ConPTY 分支一样在 stderr 给出「(命令已被中断)」。
             return {"stdout": stdout, "stderr": "(命令已被中断)",
-                    "returncode": returncode}
+                    "returncode": returncode, "duration_ms": _elapsed_ms(started)}
         return {
             "stdout": stdout,
             # PTY 模式 stdout/stderr 合并到同一 master fd，无法分离
             "stderr": "",
             "returncode": returncode,
+            "duration_ms": _elapsed_ms(started),
         }
 
     async def _run_conpty(self, publish_line_fn=None, pty_ready_fn=None,
@@ -3227,8 +3260,11 @@ class BashFunc(Func):
         Returns:
             三元结果 dict（PTY 输出合并，``stderr`` 通常为空；被中断或读取
             输出流异常时 ``stderr`` 放提示，便于模型区分「无输出」与
-            「被中断 / 读流失败」）。
+            「被中断 / 读流失败」）；另含 ``duration_ms``（命令运行时长，
+            毫秒）。
         """
+        #: 命令运行时长起算点（结果 JSON 的 ``duration_ms``）
+        started = time.monotonic()
         shell = detect_shell() or ""
         env = self._get_subprocess_env(shell)
         env['TERM'] = 'xterm-256color'
@@ -3319,15 +3355,17 @@ class BashFunc(Func):
                 "stdout": stdout,
                 "stderr": f"(读取输出异常，命令已终止: {read_error})",
                 "returncode": -1,
+                "duration_ms": _elapsed_ms(started),
             }
         if interrupted or _is_ctrl_c_exit(raw_returncode):
             return {"stdout": stdout, "stderr": "(命令已被中断)",
-                    "returncode": returncode}
+                    "returncode": returncode, "duration_ms": _elapsed_ms(started)}
         return {
             "stdout": stdout,
             # ConPTY 只有一条输出流，stdout/stderr 物理合并
             "stderr": "",
             "returncode": returncode,
+            "duration_ms": _elapsed_ms(started),
         }
 
     async def _run_async(self, publish_line_fn=None):
@@ -3354,7 +3392,8 @@ class BashFunc(Func):
             publish_line_fn: 可选的行回调（display 用）
 
         Returns:
-            三元 JSON 字符串 {"stdout", "stderr", "returncode"}（已截断）；
+            三元 JSON 字符串 {"stdout", "stderr", "returncode", "duration_ms"}
+            （已截断；duration_ms 为命令运行时长毫秒）；
             超时转后台时返回 task_id JSON 字符串
         """
         # ★ 子进程句柄记录：自动转后台时写入任务记录，供 bash_opt 工具操作
@@ -3660,7 +3699,8 @@ class BashFunc(Func):
             publish_line_fn: 可选 async (text, is_stderr) -> None 行回调
 
         Returns:
-            三元 JSON 字符串 {"stdout", "stderr", "returncode"}（已截断）。
+            三元 JSON 字符串 {"stdout", "stderr", "returncode", "duration_ms"}
+            （已截断；duration_ms 为命令运行时长毫秒）。
             PTY 模式下 stdout/stderr 物理合并，输出归 stdout、stderr 通常为空。
         """
         try:
@@ -4141,7 +4181,8 @@ class BashFunc(Func):
     async def execute(self) -> str:
         """异步执行命令并返回三元 JSON 结果。
 
-        返回给大模型的结构：{"stdout": ..., "stderr": ..., "returncode": N}——
+        返回给大模型的结构：{"stdout": ..., "stderr": ..., "returncode": N,
+        "duration_ms": 毫秒}——
         命令统一在 PTY 中执行，stdout/stderr 物理合并（输出归 stdout，
         stderr 通常为空）；returncode 是**命令的退出码**
         （bash $? 语义：被信号杀死为 128+sig）；工具级错误（危险命令拒绝 /
@@ -4171,7 +4212,8 @@ class BashFunc(Func):
             on_line: 异步回调 async (text: str, is_stderr: bool) -> None
 
         Returns:
-            三元 JSON 字符串 {"stdout", "stderr", "returncode"}（已截断）；
+            三元 JSON 字符串 {"stdout", "stderr", "returncode", "duration_ms"}
+            （已截断；duration_ms 为命令运行时长毫秒）；
             超时转后台时返回 task_id JSON 字符串
         """
         # ── 后台模式：display 路径同样不等待命令完成 ──

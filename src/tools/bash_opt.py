@@ -16,7 +16,8 @@ bash_opt — 按 task_id 顺序执行 ops 中的后台 bash / GUI 操作
 - op=read   读取后台命令**当前已产生**的全部输出并清空缓冲，立即返回（不等待完成）
 - op=wait_all  等待任意一个后台 bash 任务完成即返回**所有**后台 bash 任务
             （无需 task_id；JSON：count/completed/running/timed_out/tasks，
-            tasks 每项含 task_id/status/stdout/stderr/returncode；超时同样
+            tasks 每项含 task_id/status/stdout/stderr/returncode/duration_ms
+             （命令运行时长，毫秒；运行中为 null）；超时同样
             返回所有任务并带 timed_out=true，任务继续运行）
 - op=kill   杀死后台命令的所有进程树（进程组 + 全部递归后代），杀完后
             **校验**进程是否真正退出（僵尸视为已终止）；仍有存活则**自动
@@ -196,6 +197,13 @@ def _parse_bash_fields(text: str):
     """
     from ..core.base_agent import _parse_bash_result_fields
     return _parse_bash_result_fields(text)
+
+
+def _parse_bash_duration_ms(text: str):
+    """惰性导入 bash 结果 ``duration_ms`` 解析（仅 wait_all 已完成任务回退用）。"""
+    from ..core.base_agent import _parse_bash_result_duration_ms
+    return _parse_bash_result_duration_ms(text)
+
 
 def default_stdin_encoding() -> str:
     """``op=stdin`` 的默认文本编码：跟随 bash 工具的 stdio 约定（``utf-8``）。
@@ -1011,6 +1019,20 @@ class BashOptFunc(Func):
             return rec.get("stdout", ""), rec.get("stderr", ""), rec.get("returncode")
         return _parse_bash_fields(rec.get("result", ""))
 
+    @classmethod
+    def _completed_duration_ms(cls, rec: dict) -> "int | None":
+        """读取已完成任务的命令运行时长（毫秒）。
+
+        优先读取任务记录 ``duration_ms``（_complete_background_task 写入），
+        缺失 / 非法时回退解析 result 原文（与 stdout/stderr/returncode 同一
+        口径）；旧格式结果没有该字段 → None。
+        """
+        value = rec.get("duration_ms")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if value == value and value not in (float("inf"), float("-inf")):
+                return max(0, int(round(value)))
+        return _parse_bash_duration_ms(rec.get("result", ""))
+
     def _running_task_output(self, rec: dict) -> str:
         """运行中任务已产生但尚未被 op=read 消费的实时输出（只读、不消费缓冲）。
 
@@ -1033,14 +1055,15 @@ class BashOptFunc(Func):
 
         返回 JSON：{"count": N, "completed": M, "running": K,
         "timed_out": bool, "tasks": [{task_id, status, stdout, stderr,
-        returncode}, ...]}：
+        returncode, duration_ms}, ...]}：
           - 已完成任务（``done``，与已删除的 op=wait 同一完成判据）：stdout/
-            stderr/returncode 为最终结果，返回后从后台任务表**移除**（避免对话
+            stderr/returncode 为最终结果、duration_ms 为命令运行时长
+            （毫秒），返回后从后台任务表**移除**（避免对话
             轮次重复插入用户消息），并记入「已结束任务」记忆（后续同 task_id
             操作给出精确提示）；
           - 运行中任务：status=running，stdout 为已产生但尚未被 op=read 消费的
-            实时输出（只读、不消费缓冲），stderr 为空、returncode 为 None；
-            记录保留在表中、任务继续运行；
+            实时输出（只读、不消费缓冲），stderr 为空、returncode 与
+            duration_ms 为 None；记录保留在表中、任务继续运行；
           - 进入时已有完成任务 → 不等待，立即返回所有；没有完成任务 →
             等到任意一个完成，或等到 timeout（默认 300 秒 / 0 表示无限）；
           - 等待超时（仍无任务完成）：timed_out=true，所有任务继续运行，可
@@ -1107,6 +1130,7 @@ class BashOptFunc(Func):
             rec = background_tasks.get(task_id, snapshot)
             if _completed(rec):
                 stdout, stderr, returncode = self._completed_result_fields(rec)
+                duration_ms = self._completed_duration_ms(rec)
                 status = rec.get("status") or "completed"
                 completed_ids.append(task_id)
             else:
@@ -1114,12 +1138,14 @@ class BashOptFunc(Func):
                 stdout = self._running_task_output(rec)
                 stderr = ""
                 returncode = None
+                duration_ms = None
             tasks_payload.append({
                 "task_id": task_id,
                 "status": status,
                 "stdout": stdout,
                 "stderr": stderr,
                 "returncode": returncode,
+                "duration_ms": duration_ms,
             })
 
         # 已完成任务：结果已由本工具返回，移除记录（避免对话轮次重复插入）
