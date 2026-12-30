@@ -869,7 +869,7 @@ class Input:
         self._dispatcher.set_mouse_fallback_callback(cb)
 
     def set_clear_screen_callback(self, cb) -> None:
-        """设置 Ctrl+L 清屏回调（委托 InputDispatcher，Claude TUI parity 3.1）。
+        """设置 Ctrl+L 全量重渲染回调（委托 InputDispatcher）。
 
         cb 签名: ``() -> None``（session.clear_screen）；None 可清除注入。
         """

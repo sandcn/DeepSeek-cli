@@ -430,10 +430,18 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
         #   历史再写一遍（长会话 scrollback 重复副本 + O(文档) 写入）。
         self._viewport_repaint_pending: bool = False
         # ★ 2026-10-23（game_loop 单次调用）：清屏请求标志——外部线程/渲染
-        #   线程内的 clear_screen/request_clear 只置位，由**帧内**统一执行
-        #   ``model.reset_display()`` + ``InkRenderer.full_clear()``（终端写入
-        #   与模型变更都收敛到 render 线程单次调用内）。
+        #   线程内的 request_clear（useApp().clear、suspend→resume）只置位，
+        #   由**帧内**统一执行 ``model.reset_display()`` +
+        #   ``InkRenderer.full_clear()``（终端写入与模型变更都收敛到 render
+        #   线程单次调用内）。
         self._clear_pending: bool = False
+        # ★ 2026-12-31（用户需求：Ctrl+L 像终端尺寸变化一样重新渲染所有 TUI）：
+        #   强制整篇重绘标志——``InkSession.clear_screen``（Ctrl+L）置位，帧内
+        #   消费后与「终端宽度变化」走同一路径（``reset(full=True)`` 清屏 +
+        #   全部文档行按当前宽度整篇重写、通知 useWindowSize 订阅者、resync
+        #   内容行基线）；**不清空**聊天内容/模型显示状态（区别于
+        #   ``_clear_pending`` 的 reset_display + full_clear）。
+        self._force_repaint_pending: bool = False
         # ★ 2026-10-20（用户需求：启动时从「当前光标下一行」开始渲染）：
         #   首帧尺寸基准同步标志。上方 ``_last_render_*`` 初始为 0，首帧必然
         #   看到「尺寸变化」——修复前该变化被当作 resize 处理
@@ -913,20 +921,25 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
         return self._exit_result
 
     def clear_screen(self) -> None:
-        """Ctrl+L 清屏（Claude TUI parity 步骤 3.1）。
+        """Ctrl+L：像终端尺寸变化一样全量重新渲染所有 TUI（2026-12-31 用户需求）。
 
-        清空模型显示状态（``model.reset_display()``，保留 status/输入）→
-        渲染器全帧清屏（``full_clear``）→ 立即重建空文档。scrollback 历史
-        保留；会话消息内存不受影响。调用方须保证非流式（生成中忽略）。
+        不再清空聊天内容（**不**调用 ``model.reset_display``）：置
+        ``_force_repaint_pending`` → 渲染线程下一帧与「终端宽度变化」走同一
+        路径——``reset(full=True)`` 清屏 + 全部文档行按当前宽度整篇重写（历史
+        消息全部重新上屏，含聊天区 / 浮窗 / 下屏 / 全屏视图 / 子代理面板等
+        所有 TUI 内容），同时通知 ``useWindowSize`` 订阅者重渲染并 resync
+        输出历史的内容行基线。用于屏幕被外部输出打乱 / 终端显示错乱时把全部
+        TUI 重新画一遍；会话消息内存与显示内容均保留。
 
-        ★ 2026-10-23（game_loop 单次调用）：模型重置 + 终端清屏 + 重建统一
-        收敛到 render 线程的**下一帧单次调用内**（``_clear_pending`` 标志由
-        ``_apply_pending_clear`` 消费）——非渲染线程不再直接改模型 / 写终端 /
+        ★ 2026-10-23（game_loop 单次调用）：请求统一收敛到 render 线程的
+        **下一帧单次调用内**（``_force_repaint_pending`` 由
+        ``_render_frame_impl`` 消费）——非渲染线程不直接改模型 / 写终端 /
         渲染帧。仅 render 线程未运行（suspend 期间）保留同步例外路径：此时
-        没有 game_loop 可用，交互工具仍需要一个立即可见的干净屏幕。
+        没有 game_loop 可用，交互工具仍需要立即重绘。
         """
-        self._clear_pending = True
+        self._force_repaint_pending = True
         self._dirty = True
+        self._idle_ok = False
         self._bottom_redraw_requested.set()
         self._cmd_event.set()
         if threading.current_thread() is self._render_thread:
@@ -934,13 +947,12 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
             # 不重入调和/渲染（避免嵌套帧与 router 替换）。
             return
         if self._render_running:
-            # 等下一帧完成清屏（正常 ≤1/60s；慢帧按超时降级，不永久阻塞）。
+            # 等下一帧完成全量重渲染（正常 ≤1/60s；慢帧按超时降级，不永久阻塞）。
             self._await_frame_advance(1, timeout=2.0)
             return
-        # 例外（render 线程未运行）：无 game_loop 驱动，同步完成清屏 + 重建。
-        self._apply_pending_clear()
+        # 例外（render 线程未运行）：无 game_loop 驱动，同步渲染一帧。
         try:
-            # 清屏后立即重建（显式渲染请求）→ 禁用空闲帧复用
+            # 显式渲染请求 → 禁用空闲帧复用
             self._idle_ok = False
             self._render_frame()
         except Exception:
@@ -948,13 +960,15 @@ class InkSession(_SessionQueueMixin, _SessionFrameMixin):
             #   恒定 60Hz（下一拍必渲染），补置脏标记保持等待方语义一致
             #   （配合 _drain_queue 既有指数退避防刷屏）。
             self._dirty = True
-            _logger.debug("clear_screen 重建空文档异常", exc_info=True)
+            _logger.debug("clear_screen 全量重渲染异常", exc_info=True)
 
     def _apply_pending_clear(self) -> None:
         """帧内消费清屏请求：重置模型显示 + 终端全帧清屏（幂等）。
 
-        调用时机：``_render_frame_impl`` 开头（render 线程单次调用内），或
-        render 线程未运行时的同步例外路径（``clear_screen``）。
+        调用时机：``_render_frame_impl`` 开头（render 线程单次调用内；消费
+        ``request_clear`` 置位的 ``_clear_pending``）。Ctrl+L 不走本路径——
+        它走 ``_force_repaint_pending``（保留内容的全量重渲染，见
+        ``clear_screen``）。
         """
         if not getattr(self, "_clear_pending", False):
             return

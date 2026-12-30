@@ -114,8 +114,11 @@ def test_clear_screen_while_running_defers_to_next_frame() -> None:
         session._render_running = False
 
     assert rendered == []
+    # 2026-12-31：Ctrl+L 改为「像终端尺寸变化一样全量重新渲染」（置
+    # ``_force_repaint_pending``，不再清空模型显示状态 ``_clear_pending``）。
     assert model.reset_calls == 0
-    assert session._clear_pending is True
+    assert session._force_repaint_pending is True
+    assert session._clear_pending is False
 
 
 def test_clear_screen_without_render_thread_keeps_sync_exception() -> None:
@@ -127,7 +130,10 @@ def test_clear_screen_without_render_thread_keeps_sync_exception() -> None:
     session.clear_screen()
 
     assert rendered == [1]
-    assert model.reset_calls == 1
+    # 同步例外路径不再 reset_display（Ctrl+L 保留内容，由渲染帧消费
+    # ``_force_repaint_pending`` 全量重绘；此处 _render_frame 被桩替换）。
+    assert model.reset_calls == 0
+    assert session._force_repaint_pending is True
     assert session._clear_pending is False
 
 

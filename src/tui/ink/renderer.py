@@ -57,7 +57,7 @@ RC ``tui_fixed_bottom_rows=false`` 回退整屏滚动（滚出内容保证进 sc
     视口，即文档末 ``height`` 行，不重写整篇历史，见 ``_write_full``）；
   - ``reset(full=True)``（**宽度变化** / 内容重放 CLEAR_MSGS——行宽或内容
     重建，整篇全量重写全部文档行，历史消息按新宽度重新上屏）。
-**其余所有帧一律走行级 diff 增量路径**——包括 Ctrl+L 清屏后、suspend/resume
+**其余所有帧一律走行级 diff 增量路径**——包括 request_clear 清屏后、suspend/resume
 （交互工具独占终端）后、文档高于屏幕的缩短/增长/等高
 （``_rewrite_drifted``/``_grow_drifted`` 物理映射）与缩短/增长/等高**进入屏幕内**
 （文档底部对齐可见区底部，负偏移模型 ``_effective_offset`` 供 place_cursor）。
@@ -817,7 +817,7 @@ class InkRenderer(_RendererContentMixin):
         #   修复前 ``_prev`` 为空帧（``full_clear`` / ``reset(full=False)`` /
         #   空文档首帧）时不满足 ``_prev is None``，落入增量「平移快路径」：
         #   文档从当前光标行（清屏后为第 1 行）逐行追加，**失去底部锚定**
-        #   ——Ctrl+L 后短文档停在屏幕顶部、底栏悬空，随后增长/缩短再切换到
+        #   ——full_clear 后短文档停在屏幕顶部、底栏悬空，随后增长/缩短再切换到
         #   底部对齐造成整屏跳动。空帧与「未渲染」等价，必须全量重写并由
         #   ``_write_full`` 统一执行启动/底部锚定。
         if self._prev is None or self._prev.height == 0:
@@ -2472,7 +2472,7 @@ class InkRenderer(_RendererContentMixin):
         self._placed_cursor = None
 
     def full_clear(self) -> None:
-        """全帧清屏（Claude TUI parity 步骤 3.1，Ctrl+L 清屏）。
+        """全帧清屏（``request_clear`` / ``useApp().clear``：清屏并软重置）。
 
         写入 ``clear_screen()``（``\\033[2J\\033[H``）并软重置 prev/光标——
         下一帧走增量 diff（与空帧比较 = 所有行变化 → 逐行写入，不清屏）。
@@ -2597,7 +2597,7 @@ class InkRenderer(_RendererContentMixin):
                   （CLEAR_MSGS，``_content_repaint_pending``）时使用——
                   整篇全量重写全部文档行，历史消息按新宽度重新上屏。
                   False = 软重置（``_prev=空帧``）——下一帧渲染器视同「未渲染」
-                  执行全量写入并重新底部锚定（Ctrl+L 等场景；修复前走平移
+                  执行全量写入并重新底部锚定（修复前走平移
                   快路径导致底栏悬空）。
             viewport_only: True = 完全重置，但下次全量写入**只重绘可见视口**
                    （文档末尾 ``height`` 行，不重写整篇文档）。★ 2026-11-02：

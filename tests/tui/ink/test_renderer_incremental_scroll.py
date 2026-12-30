@@ -226,7 +226,7 @@ def test_empty_frame_then_full_render_is_bottom_anchored() -> None:
 
     ★ 2026-11-30（ui 渲染审查修复）：修复前 ``full_clear`` 后 ``_prev`` 为
     空帧，下一帧不满足 ``_prev is None`` → 走增量「平移快路径」，文档从
-    屏幕第 1 行开始（失去底部锚定，Ctrl+L 后底栏悬空）。现空帧与「未渲染」
+    屏幕第 1 行开始（失去底部锚定，full_clear 后底栏悬空）。现空帧与「未渲染」
     等价：首帧全量写入并按底部锚定落位。
     """
     h = _Harness(height=30)

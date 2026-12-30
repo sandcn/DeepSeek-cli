@@ -125,6 +125,10 @@ class _SessionFrameMixin:
     #: 内容重放（CLEAR_MSGS：/editmsg 等清空后重新渲染历史）待消费：
     #: 下一帧**整篇全量重写**（reset(full=True)，所有历史行都刷新上屏）
     _content_repaint_pending: bool
+    #: 强制整篇重绘（Ctrl+L：像终端尺寸变化一样重新渲染所有 TUI）待消费：
+    #: 下一帧**整篇全量重写**（reset(full=True)）并通知窗口尺寸订阅者
+    #: （2026-12-31 用户需求；保留聊天内容，不清空模型显示状态）
+    _force_repaint_pending: bool
     #: 终端**行数单独变化**（宽度不变）待消费：只重绘可见视口（2026-11-02）
     _viewport_repaint_pending: bool
     #: 首帧尺寸基准同步标志（InkSession.__init__ 置 True，首帧渲染后置 False）
@@ -414,6 +418,7 @@ class _SessionFrameMixin:
             getattr(self, "_dirty", False)
             or getattr(self, "_resize_pending", False)
             or getattr(self, "_content_repaint_pending", False)
+            or getattr(self, "_force_repaint_pending", False)
             or getattr(self, "_viewport_repaint_pending", False)
         ):
             return False
@@ -591,7 +596,7 @@ class _SessionFrameMixin:
         build_ms = reconcile_ms = frame_build_ms = 0.0
         # ★ 2026-10-23（game_loop 单次调用）：清屏请求在帧内统一消费——
         #   模型 reset_display + 终端 full_clear 都发生在 render 线程本帧，
-        #   外部线程只置 ``_clear_pending``（见 InkSession.clear_screen）。
+        #   外部线程只置 ``_clear_pending``（见 InkSession.request_clear）。
         # ★ 2026-10-23（流式高度锁定）：清屏/resize 会重建文档坐标系，
         #   必须重置高度锁定高水位（否则下一帧按旧高水位补出大段空白）。
         lock_reset = bool(getattr(self, "_clear_pending", False))
@@ -622,6 +627,17 @@ class _SessionFrameMixin:
         #   （工具卡/布局不跟随窗口）。尺寸变化经下方 ``width !=
         #   _last_render_width`` 分支触发 reflow + 整篇全量重写。
         self._poll_terminal_size()
+        # ★ 2026-12-31（用户需求：Ctrl+L 像终端尺寸变化一样重新渲染所有 TUI）：
+        #   消费「强制整篇重绘」请求（``InkSession.clear_screen`` 置位）——
+        #   等价于终端宽度变化路径：本帧 ``reflow_committed`` 已按当前宽度重排，
+        #   下方 ``reset(full=True)`` 清屏 + 整篇重写全部文档行，并通知
+        #   useWindowSize 订阅者重渲染、resync 输出历史内容行基线。**不清空**
+        #   模型显示状态（区别于 ``_clear_pending`` 的 reset_display）。
+        #   必须在此处（模型判空之前）消费：即使 ``self._model is None`` 也要
+        #   清掉标志，避免标志残留导致空闲帧复用被永久拒绝。
+        force_repaint = bool(getattr(self, "_force_repaint_pending", False))
+        if force_repaint:
+            self._force_repaint_pending = False
         width = self._width_cache.get_width()
         if self._model is not None:
             # ★ 终端 resize：宽度变化时重排已提交历史（committed_lines 提交时
@@ -719,8 +735,11 @@ class _SessionFrameMixin:
                 if not getattr(self, "_first_frame_pending", False) and not width_changed:
                     self._viewport_repaint_pending = True
                 height_changed = True
-            size_changed = width_changed or height_changed
-            if width_changed or height_changed:
+            # ★ 2026-12-31（Ctrl+L 全量重渲染）：强制整篇重绘按「尺寸变化」
+            #   同等处理——内容行基线 resync（整篇重写重建文档行号空间）并
+            #   通知 useWindowSize 订阅者重渲染（全部 TUI 内容重画）。
+            size_changed = width_changed or height_changed or force_repaint
+            if width_changed or height_changed or force_repaint:
                 # ★ React Ink useWindowSize（方向 E）+ P3-19（review 方向）：
                 #   宽度/高度任一变化都通知订阅组件重渲染——修复前仅在宽度
                 #   分支调用 ``_notify_window_size()``：高度单独变化（resize
@@ -753,14 +772,16 @@ class _SessionFrameMixin:
         width_repaint = bool(getattr(self, "_resize_pending", False))
         if width_repaint:
             self._resize_pending = False
-        if content_repaint or width_repaint or getattr(
+        # ★ 2026-12-31（Ctrl+L）：强制整篇重绘与宽度变化 / 内容重放同级
+        #   （reset(full=True) 整篇全量重写，覆盖视口重绘）。
+        if content_repaint or width_repaint or force_repaint or getattr(
             self, "_viewport_repaint_pending", False
         ):
             self._viewport_repaint_pending = False
             # ★ 2026-10-23（流式高度锁定）：resize/清屏重建文档坐标系——
             #   重置高水位，避免按旧高度补出错误空白。
             lock_reset = True
-            if content_repaint or width_repaint:
+            if content_repaint or width_repaint or force_repaint:
                 self._ink_renderer.reset(full=True)
             else:
                 self._ink_renderer.reset(viewport_only=True)

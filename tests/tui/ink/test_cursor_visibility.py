@@ -5,7 +5,7 @@
 
 覆盖：
   1. ``InkRenderer`` 写帧前隐藏光标（首帧全量写入 / 增量 diff 写入 /
-     Ctrl+L 清屏 ``full_clear``），且渲染器自身从不显示光标；
+     ``request_clear`` 清屏 ``full_clear``），且渲染器自身从不显示光标；
   2. 帧内容完全一致（diff 为空、不写终端）时不写任何 DECTCEM 序列
      （避免空闲帧 60Hz 显隐抖动）；
   3. DECTCEM 状态跟踪：已隐藏时重复隐藏零输出；

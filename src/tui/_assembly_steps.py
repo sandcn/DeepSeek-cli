@@ -448,8 +448,8 @@ def create_framework(model, tui_config, line_tracker, input_instance):
     # ★ 空闲帧复用（2026-10-07 性能优化）：注入「静态状态」预测——宿主静态
     #   时本拍复用上一帧（帧号照常推进，恒定 60Hz 节拍不变），省空转 CPU。
     session.set_idle_frame_predicate(_make_idle_frame_predicate(model, session))
-    # Claude TUI parity 步骤 3.1：Ctrl+L 清屏（session.clear_screen；
-    # 未注入时 dispatcher 记 debug 跳过，测试兼容）
+    # Ctrl+L：全量重新渲染所有 TUI（像终端尺寸变化一样整篇重绘，保留会话
+    # 内容；session.clear_screen；未注入时 dispatcher 记 debug 跳过，测试兼容）
     input_instance.set_clear_screen_callback(session.clear_screen)
     # ★ 2026-08-19：Ctrl+H 轨迹视图开关（DSH 风格左台账 + 右检查器）——
     #   翻转 model.fullscreen（"trace" ↔ ""）+ 请求重绘（非全屏流动模型文档
@@ -638,7 +638,7 @@ def _make_trace_toggle_cb(model, session):
     2026-08-19：InputDispatcher 在 render 线程调用本回调——翻转
     ``model.trace_open``（= ``model.fullscreen``）并请求重绘（App 据此在
     消息区与 TraceView 间切换）。选中索引（``trace_selected``，-1=跟随尾部）
-    跨开关保留——重新打开时回到上次浏览位置；聊天内容清空（Ctrl+L
+    跨开关保留——重新打开时回到上次浏览位置；显示状态清空（/editmsg 重放等
     reset_display）时模型侧已复位为 -1。
     """
     return _make_fullscreen_toggle_cb(model, session, "trace")

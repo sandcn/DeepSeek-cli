@@ -169,8 +169,9 @@ class InputDispatcher:
         self._esc_cancel_input: bool = True
         self._active_status_fn = None
 
-        # ── Ctrl+L 清屏回调（Claude TUI parity 步骤 3.1，装配注入） ──
-        # 注入 session.clear_screen；未注入时 Ctrl+L 记 debug 跳过（测试兼容）。
+        # ── Ctrl+L 全量重渲染回调（装配注入） ──
+        # 注入 session.clear_screen（像终端尺寸变化一样整篇重绘所有 TUI）；
+        # 未注入时 Ctrl+L 记 debug 跳过（测试兼容）。
         self._clear_screen_callback = None
 
         # ── Ctrl+H 轨迹视图开关回调（2026-08-19，装配注入） ──
@@ -315,7 +316,8 @@ class InputDispatcher:
           - Ctrl+G/O → vim / editmsg
           - Ctrl+H → 轨迹视图开关（未注入回调时回退 backspace）
           - Ctrl+R → 反向历史搜索（配置门控）或 retry（重生成上一轮）
-          - Ctrl+L → 清屏（非流式时；未注入回调跳过）
+          - Ctrl+L → 全量重新渲染所有 TUI（像终端尺寸变化一样；生成中也可用；
+            未注入回调跳过）
           - Ctrl+D → EOF（空缓冲提交 exit；非空 no-op 防误退）
           - Ctrl+T → 思考模式开关（默认开启，关闭注入 thinking.type=disabled）
           - Ctrl+N → switch_model
@@ -352,9 +354,11 @@ class InputDispatcher:
             # 完全相同的 enter 分发（生成中插话；空闲/空缓冲回落普通 Enter）。
             self._interject_from_ctrl_key()
         elif action == "clear_screen":
-            # Ctrl+L → 清屏（流式保护：生成中忽略）
-            if not self._is_active_status():
-                self._handle_clear_screen()
+            # Ctrl+L → 全量重新渲染所有 TUI（2026-12-31 用户需求：像终端尺寸
+            #   变化一样整篇重绘；保留聊天内容）。不加流式保护——尺寸变化本身
+            #   在生成中同样触发整篇重写，Ctrl+L 与之语义一致（旧实现清空聊天
+            #   内容才需要「非流式」保护）。
+            self._handle_clear_screen()
         elif action == "ctrl_d":
             # Ctrl+D → EOF
             self._handle_ctrl_d()
@@ -376,7 +380,9 @@ class InputDispatcher:
             self._handle_special_key(action)
 
     def _handle_clear_screen(self) -> None:
-        """Ctrl+L 清屏：调用注入的 clear_screen 回调（未注入记 debug 跳过）。"""
+        """Ctrl+L 全量重新渲染所有 TUI：调用注入的 clear_screen 回调
+        （装配注入 ``InkSession.clear_screen``；未注入记 debug 跳过）。
+        """
         cb = self._clear_screen_callback
         if cb is None:
             _logger.debug("Ctrl+L: 未注入 clear_screen 回调，跳过")
@@ -1636,7 +1642,7 @@ class InputDispatcher:
         self.register_callback("active_status", fn)
 
     def set_clear_screen_callback(self, cb) -> None:
-        """设置 Ctrl+L 清屏回调（Claude TUI parity 步骤 3.1，装配注入）。
+        """设置 Ctrl+L 全量重渲染回调（装配注入）。
 
         cb 签名: ``() -> None``（session.clear_screen）；None 可清除注入。
         未注入时 Ctrl+L 记 debug 跳过（测试兼容）。

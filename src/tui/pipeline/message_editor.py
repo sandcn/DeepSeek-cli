@@ -728,7 +728,7 @@ class MessageEditor:
         #   也保证 editmsg_select + bottom_view 恢复（不残留弹窗/底部视图，
         #   输入区不消失）；与 tools/user_select.py 的 finally 清理模式对齐。
         # ★ P1-3：进入轮询前保存 es 引用——循环内每轮检测
-        #   ``model.editmsg_select is not es``（外部替换，如 Ctrl+L 清屏
+        #   ``model.editmsg_select is not es``（外部替换，如 /editmsg 重放 reset_display
         #   reset_display 重建实例）与输入中断标志，二者均视为取消立即退出，
         #   不再空转到 120s 超时挂起。
         es = model.editmsg_select

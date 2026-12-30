@@ -70,7 +70,8 @@ class _RendererContentMixin:
     def reset_content_lines(self) -> None:
         """内容区重建（清屏/重放）——基线归零。
 
-        ``CLEAR_MSGS``（Ctrl+L 清屏 / ``/editmsg`` 重放）清空
+        ``CLEAR_MSGS``（``/editmsg`` 重放等；Ctrl+L 全量重渲染不清空内容，
+        走 ``resync`` 而非归零）清空
         ``AppModel.committed_lines``：文档行号空间重建，旧基线失效。归零后
         后续提交内容自内容区起始行起重新累计回调（不补记清屏前已记录的行）。
         """

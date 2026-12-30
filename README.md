@@ -458,7 +458,7 @@ python chat.py clawbot --re-login   # 强制重新扫码登录
 | `↓` | 浏览输入历史（下一条） |
 | `Ctrl+R` | 反向历史搜索（配置门控；默认重试上一轮） |
 | `Ctrl+T` | 切换思考模式（Thinking）开关，默认开启；关闭后 DeepSeek V4 请求注入 `thinking.type=disabled`，状态栏模型名后显示 `[off]`（主题请用 `/theme` 切换） |
-| `Ctrl+L` | 清屏 |
+| `Ctrl+L` | 重新渲染全部界面（像改变终端大小一样整篇重绘，保留聊天内容） |
 | `Ctrl+D` | 退出程序（输入为空时） |
 | `Ctrl+Z` | 撤销输入编辑（连续同类编辑合并为一步） |
 | `Ctrl+Y` | 重做输入编辑 |
